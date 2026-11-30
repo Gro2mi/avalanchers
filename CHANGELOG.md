@@ -5,6 +5,17 @@ All notable changes to this project might be documented in this file.
 ## [Unreleased]
 
 ### Added
+- `k-epsilon` friction model (id 6, aliases `k-eps`, `keps`, `kepsilon`): a one-equation k-ε closure
+  of the basal stress, tau_b = mu sigma_b + rho c_mu^(1/2) k, with the depth-averaged turbulent
+  kinetic energy k in local equilibrium of production by the basal shear work and dissipation
+  c_mu^(3/4) k^(3/2) / l. The mixing length l = h sqrt(g / `drag_coefficient`) makes it exactly Voellmy
+  for `k_epsilon_contact_production` 0 (default) at any `k_epsilon_c_mu` (default 0.09); with a
+  positive share of the Coulomb work producing k the friction grows faster with speed. Follows the
+  critique of random kinetic energy friction by Issler, Jenkins & McElwaine (2017): friction
+  increases with the fluctuation energy, dissipation scales as k^(3/2), algebraic closure. Equations
+  and the reason for a diagnosed instead of transported epsilon in `docs/dampm_global-cartesian.md`;
+  `verification/run_k_epsilon_friction_test.py` checks an accelerating slab against the
+  sliding-block ODE (within 1 % at CFL 0.1).
 - Snow entrainment for the DAMPM global model with the erosion-energy law of AvaFrame com1DFA /
   SamosAT: the basal frictional power erodes q = tau_b |u| / `erosion_energy` (default 5000 J/kg)
   kg per m^2 and second, at most the remaining erodible snow `entrainment_density` (default

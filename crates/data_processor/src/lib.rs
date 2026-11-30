@@ -1401,6 +1401,8 @@ mod tests {
             mu0: Some(0.1),
             mu2: Some(0.3),
             grain_diameter: Some(0.5),
+            k_epsilon_c_mu: Some(0.07),
+            k_epsilon_contact_production: Some(0.25),
             internal_friction_angle: Some(30.0),
             basal_friction_angle: Some(45.0),
             batch_compute_steps: Some(100),
@@ -1501,6 +1503,8 @@ mod tests {
         assert_eq!(loaded.mu0, Some(0.1));
         assert_eq!(loaded.mu2, Some(0.3));
         assert_eq!(loaded.grain_diameter, Some(0.5));
+        assert_eq!(loaded.k_epsilon_c_mu, Some(0.07));
+        assert_eq!(loaded.k_epsilon_contact_production, Some(0.25));
         assert_eq!(loaded.internal_friction_angle, Some(30.0));
         assert_eq!(loaded.basal_friction_angle, Some(45.0));
         assert_eq!(loaded.bulk_modulus, Some(2e8));

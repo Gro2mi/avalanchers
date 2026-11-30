@@ -34,6 +34,8 @@ CALIBRATION_PARAMETER_DEFAULTS = {
     "mu0": 0.38,
     "mu2": 0.65,
     "grain_diameter": 0.002,
+    "k_epsilon_c_mu": 0.09,
+    "k_epsilon_contact_production": 0.0,
     "internal_friction_angle": 40.0,
     "basal_friction_angle": 25.0,
     "shear_modulus": 5.0e4,
@@ -132,6 +134,10 @@ _ENUM_ALIASES = {
         "mu-i": "mu-i",
         "mui": "mu-i",
         "mu(i)": "mu-i",
+        "k-epsilon": "k-epsilon",
+        "kepsilon": "k-epsilon",
+        "k-eps": "k-epsilon",
+        "keps": "k-epsilon",
     },
     "constitutive_model": {
         "drucker-prager": "drucker-prager",
@@ -166,7 +172,7 @@ _ENUM_ALIASES = {
 
 # integer ids that do not follow the alias order (friction model 4 is a stub)
 _ENUM_INDICES = {
-    "friction_model": ["coulomb", "voellmy", "voellmy-min-shear", "samosat", None, "mu-i"],
+    "friction_model": ["coulomb", "voellmy", "voellmy-min-shear", "samosat", None, "mu-i", "k-epsilon"],
 }
 
 

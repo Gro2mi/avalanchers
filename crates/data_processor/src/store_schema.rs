@@ -504,8 +504,8 @@ fn setting_attributes(name: &str) -> Attributes {
             "dampm_terrain_following dampm_curvilinear mpm_dac sliding_block dampm_global",
         )),
         "friction_model" => result.extend(flag_values(
-            &[0, 1, 2, 3, 5],
-            "coulomb voellmy voellmy_min_shear samos_at mu_i",
+            &[0, 1, 2, 3, 5, 6],
+            "coulomb voellmy voellmy_min_shear samos_at mu_i k_epsilon",
         )),
         "constitutive_model" => result.extend(flag_values(&[0, 1], "drucker_prager mu_i")),
         "entrainment_model" => result.extend(flag_values(

@@ -115,7 +115,7 @@ $$
 $$
 
 and gives $a_f = \tau_b / (\rho h)$. The factor $\chi$ is the [gully correction](#gully-confinement), one on
-open terrain. Four friction laws are implemented (`friction_model`):
+open terrain. Five friction laws are implemented (`friction_model`):
 
 - **Coulomb:** $\tau_b = \mu \sigma_b$.
 - **Voellmy** (Voellmy 1955):
@@ -140,10 +140,52 @@ open terrain. Four friction laws are implemented (`friction_model`):
 
   with grain diameter $d_g$, using the depth-averaged shear rate $5\lVert\mathbf{u}\rVert/(2h)$ of a Bagnold
   profile.
+- **k-ε** (one-equation turbulence closure): the bed carries the Coulomb stress plus the wall-function stress of
+  the depth-averaged turbulent (fluctuation) kinetic energy $k$ per unit mass,
+
+  $$
+  \tau_b = \mu \sigma_b + \rho\, c_\mu^{1/2} k ,
+  $$
+
+  and $k$ is in local equilibrium of production by the basal shear work and dissipation,
+
+  $$
+  P = \frac{\left(c_\mu^{1/2} k + \alpha_c \mu g_n \chi h\right)\lVert\mathbf{u}\rVert}{h}, \qquad
+  \varepsilon = \frac{c_\mu^{3/4} k^{3/2}}{\ell}, \qquad \ell = h\sqrt{g/\xi}, \qquad P = \varepsilon .
+  $$
+
+  The fraction $\alpha_c$ of the Coulomb work that also agitates the flow is `k_epsilon_contact_production`,
+  and $c_\mu$ is `k_epsilon_c_mu` (0.09). With $s = \sqrt{k}$ the equilibrium is the single positive root of
+  $s^3 - A s^2 - B = 0$, where $A = c_\mu^{-1/4}\sqrt{g/\xi}\,\lVert\mathbf{u}\rVert$ and
+  $B = \alpha_c \mu g_n \chi h \sqrt{g/\xi}\,\lVert\mathbf{u}\rVert / c_\mu^{3/4}$. It is solved by six Newton
+  steps from $A + B^{1/3}$, which approach the root monotonically from above.
+
+  The mixing length $\ell = h\sqrt{g/\xi}$ ties the closure to the Voellmy calibration. For $\alpha_c = 0$
+  the equilibrium is $\sqrt{k} = c_\mu^{-1/4}\sqrt{g/\xi}\,\lVert\mathbf{u}\rVert$, so
+  $\tau_b = \mu\sigma_b + \rho g \lVert\mathbf{u}\rVert^2/\xi$, which is exactly Voellmy for any $c_\mu$.
+  Voellmy's $\xi = g (h/\ell)^2$ is then a mixing length: $\xi = 2000$ m/s² is $\ell \approx 0.07 h$, and the
+  depth-averaged mixing length $\kappa h/6$ of a parabolic eddy viscosity gives $\xi \approx 2100$ m/s².
+  $c_\mu$ sets the turbulence level, $\sqrt{k} \approx 0.13 \lVert\mathbf{u}\rVert$, and its relaxation time
+  $k/\varepsilon = h/(c_\mu^{1/2}\lVert\mathbf{u}\rVert)$ (0.1–1 s), but not the friction. With $\alpha_c > 0$
+  the friction grows faster at low speed and tends to $(1 + 2\alpha_c)\mu g_n\chi + g\lVert\mathbf{u}\rVert^2/(\xi h)$
+  at high speed.
+
+  The dissipation $\varepsilon$ is diagnosed from the mixing length instead of transported. In a depth-averaged
+  model the production grows with $k$ as in homogeneous shear, so a transported $\varepsilon$ (or $\omega$)
+  gives no equilibrium: $k$ grows exponentially at $0.52\,S$ with the standard k-ε constants and at $0.33\,S$
+  with Wilcox's k-ω constants, where $S = c_\mu^{1/2}\lVert\mathbf{u}\rVert/h$. The flow depth bounds the
+  mixing length, which leaves this one-equation form. The closure answers the critique of random kinetic
+  energy friction models by Issler, Jenkins & McElwaine (2017, arXiv:1710.00524): friction grows with the
+  fluctuation energy and the speed, dissipation scales as $k^{3/2}$, the production is the basal shear work,
+  and the fast relaxation justifies an algebraic closure.
 
 ![Friction laws on a plane (g_n = g cos θ, χ = 1) with the default parameters, for h = 1 m (solid) and 3 m (dashed). (a) Friction deceleration against speed at θ = 35°; where it crosses g sin θ (dotted) the flow is steady. (b) Steady speed against slope angle; below the dotted angles the flow stops.](figures/method_friction_laws.png)
 
 *Friction laws on a plane (g_n = g cos θ, χ = 1) with the default parameters, for h = 1 m (solid) and 3 m (dashed). (a) Friction deceleration against speed at θ = 35°; where it crosses g sin θ (dotted) the flow is steady. (b) Steady speed against slope angle; below the dotted angles the flow stops.*
+
+![k-ε friction on a 35° plane with μ = 0.2, ξ = 2000 m/s² and c_μ = 0.09, for h = 1 m (solid) and 3 m (dashed). (a) Effective friction coefficient a_f/g_n; α_c = 0 lies on Voellmy (grey), the dotted line is tan θ. (b) Equilibrium turbulent kinetic energy k; for α_c = 0 it does not depend on h. (c) Relaxation time k/ε.](figures/method_friction_k_epsilon.png)
+
+*k-ε friction on a 35° plane with μ = 0.2, ξ = 2000 m/s² and c_μ = 0.09, for h = 1 m (solid) and 3 m (dashed). (a) Effective friction coefficient a_f/g_n; α_c = 0 lies on Voellmy (grey), the dotted line is tan θ. (b) Equilibrium turbulent kinetic energy k; for α_c = 0 it does not depend on h. (c) Relaxation time k/ε. The accelerating-slab test `verification/run_k_epsilon_friction_test.py` reproduces the sliding-block solution of these laws within 1 % at CFL 0.1.*
 
 ## Gully confinement
 
@@ -349,6 +391,8 @@ The simulation ends at the step limit or when
 | $\mu_s$, $\mu_2$ | $\mu(I)$ friction at $I \to 0$ and $I \to \infty$ | 0.38, 0.65 |
 | $I_0$              | Reference inertial number of $\mu(I)$                 | 0.29       |
 | $d_g$              | Grain diameter of $\mu(I)$                            | 2 mm       |
+| $c_\mu$            | k-ε turbulence constant                                 | 0.09       |
+| $\alpha_c$         | k-ε share of the Coulomb work producing $k$             | 0          |
 | $L_{\text{ref}}$   | Smoothing length of the reference surface               | 0 m (off)  |
 | $N_{\text{ppc}}$   | Particles per release cell                              | 4          |
 | $C_{\text{CFL}}$   | CFL number                                              | 0.9        |
