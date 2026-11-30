@@ -3185,6 +3185,9 @@ mod tests {
         );
         // Exercise the same accumulator as the production center-of-mass
         // dispatch, with synthetic records instead of a terrain reduction.
+        // Like production, every record gets its own dispatch: looping over
+        // the records in one invocation reads back stale sim_info fields on
+        // the Apple paravirtual Metal device of the macOS CI runners.
         let source = format!(
             "{}\n{}",
             compute_core::shaders::load_shader_source(
@@ -3194,9 +3197,8 @@ mod tests {
             r#"
 @compute @workgroup_size(1)
 fn test_trajectory() {
-    for (var index = 0u; index < arrayLength(&center_of_mass); index += 1u) {
-        update_trajectory(index);
-    }
+    update_trajectory(sim_info.timestep);
+    sim_info.timestep += 1u;
 }
 "#
         );
@@ -3248,7 +3250,9 @@ fn test_trajectory() {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(1, 1, 1);
+            for _ in records {
+                pass.dispatch_workgroups(1, 1, 1);
+            }
         }
         orchestrator.queue.submit(Some(encoder.finish()));
         block_on(orchestrator.get_sim_info()).expect("Failed to read accumulated trajectory")
