@@ -100,9 +100,14 @@ const state = {
     // Engine-touching background work (result fetching) that runs outside the
     // busy lock; the viewer must not borrow the engine while it is active.
     fetchingResults: 0,
-    // Key of the settings+sources currently baked into the engine. When it
-    // matches the next request, the engine is reused instead of rebuilt.
+    // What the last successful `applySources` left in the engine: when
+    // `lastAppliedKey` matches the next request, the engine is reused as it
+    // is; when only the settings differ, they are applied with
+    // `update_settings` instead of a rebuild — unless a key of
+    // `lastAppliedSettings` dropped out, see `applySources`.
     lastAppliedKey: null,
+    lastAppliedDataKey: null,
+    lastAppliedSettings: null,
 };
 
 const isMobileDevice = /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
@@ -362,16 +367,21 @@ function sourceIdentity(source) {
 }
 
 /**
- * Rebuilds the simulation from the current settings and re-applies the selected
- * sources — unless nothing changed since the last build. Reusing the engine
- * keeps the renderer attached, so re-running the same configuration does not
- * blank the 3D view or re-upload the DEM. The caller still has to `prepare`:
- * on an already-run engine that re-initializes the particles for a fresh run.
+ * Applies the current settings and selected sources to the engine — unless
+ * nothing changed since the last build. Other settings for the same data only
+ * need `update_settings`; anything else rebuilds the engine. Keeping it keeps
+ * the loaded data and the renderer attached, so re-running the same DEM does
+ * not blank the 3D view or reload the data. The caller still has to prepare
+ * the engine for the run (`prepareEngine`).
  */
 async function applySources() {
     const settings = getSettings();
-    const key = JSON.stringify([settings,
-        sourceIdentity(state.demSource), sourceIdentity(state.releaseSource)]);
+    // An example is loaded from the files its settings name; every other
+    // source is applied from memory, so the paths are not part of its data.
+    const dataKey = JSON.stringify(state.demSource?.kind === 'example'
+        ? [settings.dem_path, settings.release_areas_path]
+        : [sourceIdentity(state.demSource), sourceIdentity(state.releaseSource)]);
+    const key = JSON.stringify([settings, dataKey]);
     // Rebuilding the engine would discard any results from a previous run and
     // any background plotting still reading them.
     state.hasResults = false;
@@ -381,21 +391,50 @@ async function applySources() {
     await engineJob;
 
     if (key === state.lastAppliedKey && sim) return;
-    state.lastAppliedKey = key;
 
-    if (state.demSource?.kind === 'example') {
+    const patch = { ...settings };
+    delete patch.dem_path;
+    delete patch.release_areas_path;
+    // `update_settings` only overwrites the keys it is given, so a key that
+    // dropped out since the last build (the optional release thickness) needs
+    // the rebuild to fall back to its default.
+    const updatable = !!sim && dataKey === state.lastAppliedDataKey
+        && Object.keys(state.lastAppliedSettings).every(name => name in patch);
+    if (updatable) {
+        sim.update_settings(patch);
+    } else if (state.demSource?.kind === 'example') {
         await sim.create(settings);
     } else {
-        delete settings.dem_path;
-        delete settings.release_areas_path;
-        await sim.create(settings);
+        await sim.create(patch);
         await applyDem();
         await applyReleaseAreas();
     }
 
     // Show the freshly loaded DEM in the 3D view. Grid overlays and particles
     // bind once `prepare` runs; until then the terrain renders bare.
-    await refreshViewer();
+    if (!updatable || !sim.renderer_attached) await refreshViewer();
+
+    // Only a build that succeeded leaves the engine holding these; after a
+    // failed one the next attempt has to build it again.
+    state.lastAppliedKey = key;
+    state.lastAppliedDataKey = dataKey;
+    state.lastAppliedSettings = patch;
+}
+
+/**
+ * Prepares the engine for a fresh run and keeps the prepared particles, so
+ * that every further run restores them instead of preparing again. A restore
+ * repeats only the preparation stages that changed settings affect: other
+ * friction parameters neither reload the release areas nor seed particles
+ * again.
+ */
+async function prepareEngine() {
+    if (sim.has_initial_state) {
+        await sim.restore_initial_state();
+        return;
+    }
+    await sim.prepare();
+    await sim.store_initial_state();
 }
 
 async function applyDem() {
@@ -445,7 +484,10 @@ async function applyReleaseAreas() {
 /** Clears everything that depends on the current DEM. */
 function resetDependentState() {
     state.releaseSource = null;
-    state.lastAppliedKey = null; // force an engine rebuild for the new DEM
+    // force an engine rebuild for the new DEM
+    state.lastAppliedKey = null;
+    state.lastAppliedDataKey = null;
+    state.lastAppliedSettings = null;
     zarrSiteRow.classList.add('d-none');
     zarrScenarioDropdown.innerHTML = '';
     resetPlots();
@@ -624,7 +666,7 @@ async function loadReleaseFromEntries(entries) {
         zarrScenarioDropdown.value = '';
 
         await applySources();
-        await sim.prepare();
+        await prepareEngine();
         showReleaseAreas();
         setRunStatus('Release areas loaded. Ready to run.', 'ready');
     }, releaseStatus);
@@ -653,7 +695,7 @@ async function selectZarrScenario(scenario) {
 
         state.releaseSource = { kind: 'zarr', name: source.name, scenario, data };
         await applySources();
-        await sim.prepare();
+        await prepareEngine();
         showReleaseAreas();
         setRunStatus('Release areas loaded. Ready to run.', 'ready');
     }, releaseStatus);
@@ -667,7 +709,7 @@ async function calculateReleaseAreas() {
         zarrScenarioDropdown.value = '';
 
         await applySources();
-        await sim.prepare();
+        await prepareEngine();
         showReleaseAreas();
         setRunStatus('Release areas calculated. Ready to run.', 'ready');
     }, releaseStatus);
@@ -794,7 +836,7 @@ async function runSimulation() {
     try {
         setRunStatus('Running simulation…', 'running');
         await applySources();
-        await sim.prepare();
+        await prepareEngine();
 
         // Live path: step the engine from the viewer's frame loop and watch the
         // 3D view; fall back to the headless full-speed run when attaching fails.
@@ -874,7 +916,7 @@ async function prepareSimulation() {
     await withBusy(async () => {
         setRunStatus('Preparing simulation…', 'running');
         await applySources();
-        await sim.prepare();
+        await prepareEngine();
         await showVariable('slope_aspect');
         setRunStatus('Prepared. Ready to run.', 'ready');
     }, null);
@@ -1016,27 +1058,37 @@ if (viewerColumn?.parentElement) {
 }
 updateViewerPlacement();
 
-async function loadExampleCase(run) {
-    await withBusy(async () => {
-        const name = demDropdown.value;
-        localStorage.setItem('demDropdown', name);
+/** True when `name` is the example case the workflow currently holds. */
+function isExampleLoaded(name) {
+    return state.demSource?.kind === 'example' && state.demSource.name === name;
+}
 
+async function loadExampleCase(run) {
+    const name = demDropdown.value;
+    localStorage.setItem('demDropdown', name);
+
+    // Already loaded: the run prepares the engine afresh, so there is nothing
+    // to load and the button only runs the example.
+    if (run && isExampleLoaded(name)) {
+        await runSimulation();
+        return;
+    }
+
+    let loaded = false;
+    await withBusy(async () => {
         if (!run) {
             setLoadingScreenStatus('Engine ready.', `Loading example "${name}"…`);
         }
 
-        const alreadyLoaded = state.demSource?.kind === 'example'
-            && state.demSource.name === name;
-        if (!alreadyLoaded) {
-            resetDependentState();
-            state.demSource = { kind: 'example', name };
-            state.releaseSource = { kind: 'example' };
-            zarrSiteRow.classList.add('d-none');
-            setZoomRowVisible(false);
-        }
+        resetDependentState();
+        state.demSource = { kind: 'example', name };
+        state.releaseSource = { kind: 'example' };
+        zarrSiteRow.classList.add('d-none');
+        setZoomRowVisible(false);
 
         await applySources();
         setRunStatus('Example loaded.', 'ready');
+        loaded = true;
 
         if (!run) {
             setLoadingScreenStatus('Engine ready.', `Example "${name}" loaded.`);
@@ -1044,7 +1096,8 @@ async function loadExampleCase(run) {
         }
     }, demStatus);
 
-    if (run && state.demSource?.kind === 'example') {
+    // Never run on the engine a failed load left behind.
+    if (run && loaded) {
         await runSimulation();
     }
 }

@@ -52,6 +52,12 @@ All notable changes to this project might be documented in this file.
   panel. Tiles are cached in `ortho_cache/` and honour `AVALANCHERS_TILES_OFFLINE` and
   `AVALANCHERS_TILE_DELAY_MS`. `data_processor::orthophoto` fetches and resamples the imagery
   (new dependency `proj4rs`), and `Renderer::set_orthophoto` drapes any RGBA image.
+- Wasm `update_settings`: applies settings to the loaded simulation without reloading its data,
+  like the Python method; keys that are not set keep their value, input data keys are rejected.
+  Takes effect with the next `prepare()`.
+- Wasm `store_initial_state`, `restore_initial_state` and the `has_initial_state` getter, as in
+  Python: the kept particles start further runs, and only the preparation stages that settings
+  changed with `update_settings` affect run again.
 
 ### Changed
 - `enable_entrainment` now defaults to false (it had no effect before entrainment existed), and
@@ -69,8 +75,19 @@ All notable changes to this project might be documented in this file.
   `evaluate` only needs a finished simulation; the `PostProcessed` state is gone.
   The Python `evaluate` also takes `min_peak_flow_pressure` (Pa), a threshold on
   `density * peak_velocity**2` (default 0).
+- The web frontend applies changed settings with `update_settings` instead of rebuilding the
+  engine, so re-running an example or an uploaded DEM with other settings neither reloads the
+  data nor re-attaches the 3D view. "Load & run example" only runs when the selected example is
+  already loaded. Unsetting the release thickness override still rebuilds the engine, as a patch
+  cannot unset a key. Every run after the first on a data set restores the kept initial
+  particles, so an unchanged re-run or one with other friction parameters neither reloads the
+  release areas nor seeds particles again.
 
 ### Fixed
+- `prepare()` and a `run()` that seeds particles drop the state kept by `store_initial_state()`:
+  it described the particles of the previous seeding, and `restore_initial_state()` failed on
+  them with "No initial particles stored". Store again after preparing; `has_initial_state`
+  reports it.
 - GeoTIFF DEMs written by GDAL keep their no-data cells out of the simulation. The no-data tag
   (42113) is an ASCII string such as `"-9999"`, which was read as a number and ignored, so the
   cells counted as elevations of -9999 m and the flow fell off a 12 km cliff at the edge of the
