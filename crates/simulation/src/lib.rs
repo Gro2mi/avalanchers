@@ -1183,7 +1183,9 @@ impl Simulation {
 
     /// Runs the pre-simulation stages in order: terrain analysis, release-area
     /// determination (see `load_release_areas` for the source priority) and
-    /// particle initialization.
+    /// particle initialization. The newly seeded particles replace the ones
+    /// [`Self::store_initial_state`] kept, which drops that state; store it
+    /// again to keep restoring.
     pub async fn prepare(&mut self) -> Result<()> {
         self.analyze_terrain().await?;
         if !self.roi.is_empty() {
@@ -2358,6 +2360,9 @@ impl Simulation {
             bail!("The release areas contain no cells, so there are no particles to seed");
         }
         self.gpu_cache.reset_simulation_result();
+        // the kept initial state was taken from the particles of the previous
+        // seeding, which this one replaces
+        self.initial_state = None;
         // set parameters that depend on the number of particles
         self.orchestrator
             .run_initialize_particles(
@@ -3180,6 +3185,9 @@ mod tests {
         );
         // Exercise the same accumulator as the production center-of-mass
         // dispatch, with synthetic records instead of a terrain reduction.
+        // Like production, every record gets its own dispatch: looping over
+        // the records in one invocation reads back stale sim_info fields on
+        // the Apple paravirtual Metal device of the macOS CI runners.
         let source = format!(
             "{}\n{}",
             compute_core::shaders::load_shader_source(
@@ -3189,9 +3197,8 @@ mod tests {
             r#"
 @compute @workgroup_size(1)
 fn test_trajectory() {
-    for (var index = 0u; index < arrayLength(&center_of_mass); index += 1u) {
-        update_trajectory(index);
-    }
+    update_trajectory(sim_info.timestep);
+    sim_info.timestep += 1u;
 }
 "#
         );
@@ -3243,7 +3250,9 @@ fn test_trajectory() {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(1, 1, 1);
+            for _ in records {
+                pass.dispatch_workgroups(1, 1, 1);
+            }
         }
         orchestrator.queue.submit(Some(encoder.finish()));
         block_on(orchestrator.get_sim_info()).expect("Failed to read accumulated trajectory")
@@ -6031,6 +6040,76 @@ fn test_trajectory() {
         block_on(sim.restore_initial_state()).expect("Failed to restore");
         let (_, thickness_again, _) = run_and_collect(&mut sim);
         assert_same_run(&sim, &thickness, &thickness_again);
+    }
+
+    /// The browser frontend keeps no initial state: it applies changed
+    /// settings and calls `prepare()` again, which has to run with them.
+    #[test_log::test]
+    fn test_prepare_applies_updated_settings() {
+        fn has_buffer(sim: &Simulation, name: BufferName) -> bool {
+            sim.orchestrator.resources.get_buffer(&name).is_some()
+        }
+        let mut sim = setup_restore_sim(SimModel::SlidingBlock);
+        run_and_collect(&mut sim);
+
+        // the next preparation seeds with the changed settings: 64 cells of
+        // 5 m and 1 m on a 30 degree slope
+        sim.update_settings(&Settings {
+            density: Some(400.0),
+            ..Default::default()
+        })
+        .expect("Failed to update settings");
+        block_on(sim.prepare()).expect("Failed to prepare");
+        assert_eq!(sim.get_state(), SimulationState::ParticlesInitialized);
+        assert_close(
+            total_particle_mass(&mut sim),
+            400.0 * 25.0 * 64.0 / 30f32.to_radians().cos(),
+        );
+        let (_, thickness, _) = run_and_collect(&mut sim);
+        assert!(thickness.iter().any(|h| *h > 0.0));
+
+        // the seeding follows the particle density again
+        let number_particles = sim.number_particles();
+        sim.update_settings(&Settings {
+            released_particles_per_cell: Some(4),
+            ..Default::default()
+        })
+        .expect("Failed to update settings");
+        block_on(sim.prepare()).expect("Failed to prepare");
+        assert_eq!(sim.number_particles(), number_particles / 2);
+        run_and_collect(&mut sim);
+
+        // another model seeds its own particle buffers: the sliding block has
+        // no affine matrix, the curvilinear model does
+        assert!(!has_buffer(&sim, BufferName::ParticlesAffineMatrix));
+        sim.update_settings(&Settings {
+            sim_model: Some(SimModel::Curvilinear),
+            ..Default::default()
+        })
+        .expect("Failed to update settings");
+        block_on(sim.prepare()).expect("Failed to prepare");
+        assert!(has_buffer(&sim, BufferName::ParticlesAffineMatrix));
+        let (_, thickness, _) = run_and_collect(&mut sim);
+        assert!(thickness.iter().any(|h| *h > 0.0));
+    }
+
+    /// A full preparation seeds new particles, so the kept initial state no
+    /// longer describes the simulation and is dropped with the particles it
+    /// was taken from.
+    #[test_log::test]
+    fn test_prepare_drops_the_initial_state() {
+        let mut sim = setup_restore_sim(SimModel::SlidingBlock);
+        block_on(sim.store_initial_state()).expect("Failed to store initial state");
+        run_and_collect(&mut sim);
+        assert!(sim.has_initial_state());
+
+        block_on(sim.prepare()).expect("Failed to prepare");
+        assert!(!sim.has_initial_state());
+        assert!(block_on(sim.restore_initial_state()).is_err());
+
+        block_on(sim.store_initial_state()).expect("Failed to store initial state");
+        assert!(sim.has_initial_state());
+        run_and_collect(&mut sim);
     }
 
     #[test_log::test]

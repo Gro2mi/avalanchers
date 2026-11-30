@@ -44,6 +44,10 @@ Four figures:
 9. ``method_release_fraction``: release area fraction f (Eq.
    eq:release-fraction) against the outline area, from 100 m^2 (size 1) to the largest
    outline of the inventory, over the histogram of the outline areas.
+10. ``method_friction_k_epsilon``: the k-epsilon friction against speed for
+   contact production alpha_c 0 (identical to Voellmy), 0.5 and 1: effective
+   friction coefficient, equilibrium turbulent kinetic energy and its
+   relaxation time k / epsilon.
 
 Figures 1-3, 5 and 8 are schematic or analytical; 4, 6 and 7 run the engine.
 Figures 1-3 are schematic and need no data. Figure 4 needs the outline
@@ -73,7 +77,8 @@ OUTPUT_DIR = REPO_ROOT / "docs" / "figures"
 EVALUATION_DIR = REPO_ROOT.parent / "avalanchers_evaluation"
 OUTLINES_SUBDIR = pathlib.Path("data") / "single_avalanche_outlines_switzerland_2018"
 
-FIGURES = ("gully", "bed", "arc", "release", "mpm", "loss", "com", "friction", "fraction")
+FIGURES = ("gully", "bed", "arc", "release", "mpm", "loss", "com", "friction", "fraction",
+           "k_epsilon")
 
 G = 9.81
 # footprint threshold h_th of Eq. eq:footprint: the engine default
@@ -84,7 +89,7 @@ FOOTPRINT_THRESHOLD = 0.1
 LOSS_RUNS = ((0.35, 2500.0), (0.7, 500.0))
 # friction parameters of Table tab:flow-parameters
 FRICTION_PARAMETERS = {"mu": 0.2, "xi": 2000.0, "mu_s": 0.38, "mu_2": 0.65, "I_0": 0.29,
-                       "d_g": 0.002}
+                       "d_g": 0.002, "c_mu": 0.09, "alpha_c": 0.0}
 
 # release area estimation as in Table tab:release-parameters of the thesis
 RELEASE_SETTINGS = {
@@ -1167,7 +1172,35 @@ def friction_deceleration(law, speed, h, g_n, p=None):
         inertial = 2.5 * p["d_g"] * u / (h * math.sqrt(g_n * h))
         mu_i = p["mu_s"] + (p["mu_2"] - p["mu_s"]) / (p["I_0"] / np.maximum(inertial, 1e-12) + 1)
         return mu_i * g_n
+    if law == r"k-$\varepsilon$":
+        k = k_epsilon_equilibrium(u, h, g_n, p)
+        return p["mu"] * g_n + math.sqrt(p["c_mu"]) * k / h
     raise ValueError(law)
+
+
+def k_epsilon_equilibrium(speed, h, g_n, p=None):
+    """Equilibrium turbulent kinetic energy k (m^2/s^2) of the k-epsilon
+    friction, as k_epsilon_sqrt_k_equilibrium in friction.wgsl: the positive
+    root s = sqrt(k) of s^3 - A s^2 - B = 0 by Newton from A + B^(1/3)."""
+    p = dict(FRICTION_PARAMETERS, **(p or {}))
+    u = np.asarray(speed, float)
+    lam = math.sqrt(G / p["xi"])
+    a = lam * u / p["c_mu"] ** 0.25
+    b = p["alpha_c"] * p["mu"] * g_n * lam * h * u / p["c_mu"] ** 0.75
+    s = a + np.cbrt(b)
+    for _ in range(30):
+        df = s * (3.0 * s - 2.0 * a)
+        s = np.maximum(s - (s * s * (s - a) - b) / np.maximum(df, 1e-300), a)
+    return s * s
+
+
+def k_epsilon_relaxation_time(speed, h, g_n, p=None):
+    """Relaxation time k / epsilon (s) of the k-epsilon equilibrium."""
+    p = dict(FRICTION_PARAMETERS, **(p or {}))
+    k = k_epsilon_equilibrium(speed, h, g_n, p)
+    mixing_length = h * math.sqrt(G / p["xi"])
+    with np.errstate(divide="ignore"):
+        return mixing_length / (p["c_mu"] ** 0.75 * np.sqrt(k))
 
 
 def steady_speed(law, theta_deg, h, u_max=120.0):
@@ -1251,6 +1284,57 @@ def figure_friction(out_dir):
         fig.legend(handles=handles, loc="outside lower center", ncol=len(handles),
                    handlelength=1.8, columnspacing=1.2)
         ts.save(fig, out_dir, "method_friction_laws")
+
+
+def figure_k_epsilon(out_dir):
+    """k-epsilon friction on a 35 degree plane: (a) effective friction
+    coefficient a_f / g_n, (b) equilibrium turbulent kinetic energy and
+    (c) its relaxation time k / epsilon, for Voellmy and contact production
+    alpha_c 0 (identical to Voellmy), 0.5 and 1."""
+    import matplotlib.pyplot as plt
+    import thesis_style as ts
+
+    law = r"k-$\varepsilon$"
+    variants = ((0.0, ts.BLUE), (0.5, ts.ORANGE), (1.0, ts.PURPLE))
+    theta, depths = 35.0, (1.0, 3.0)
+    g_n = G * math.cos(math.radians(theta))
+    speed = np.linspace(0.1, 60.0, 400)
+
+    with ts.style():
+        fig, axes = plt.subplots(1, 3, figsize=ts.size(1.0, 0.36), layout="constrained")
+        for h, style in zip(depths, ("-", "--")):
+            voellmy = friction_deceleration("Voellmy", speed, h, g_n) / g_n
+            axes[0].plot(speed, voellmy, color=ts.BLACK, linestyle=style, linewidth=2.2,
+                         alpha=0.35)
+            for alpha_c, color in variants:
+                p = {"alpha_c": alpha_c}
+                axes[0].plot(speed, friction_deceleration(law, speed, h, g_n, p) / g_n,
+                             color=color, linestyle=style)
+                axes[1].plot(speed, k_epsilon_equilibrium(speed, h, g_n, p), color=color,
+                             linestyle=style)
+                axes[2].plot(speed, k_epsilon_relaxation_time(speed, h, g_n, p), color=color,
+                             linestyle=style)
+        axes[0].axhline(math.tan(math.radians(theta)), color="0.45", linewidth=0.8,
+                        linestyle=":")
+        axes[0].set_ylabel(r"$\mu_{\mathrm{eff}} = a_f / g_n$")
+        axes[0].set_ylim(0, 1.5)
+        axes[1].set_ylabel(r"$k$ (m$^2$ s$^{-2}$)")
+        axes[2].set_ylabel(r"$k/\varepsilon$ (s)")
+        axes[2].set_yscale("log")
+        for ax, label in zip(axes, "abc"):
+            ax.set_xlabel(r"speed $\Vert\mathbf{u}\Vert$ (m s$^{-1}$)")
+            ax.set_xlim(0, speed[-1])
+            ts.panel_label(ax, label)
+
+        from matplotlib.lines import Line2D
+        handles = [Line2D([], [], color=ts.BLACK, linewidth=2.2, alpha=0.35, label="Voellmy")]
+        handles += [Line2D([], [], color=color, label=rf"$\alpha_c = {alpha_c:g}$")
+                    for alpha_c, color in variants]
+        handles += [Line2D([], [], color=ts.NEUTRAL, linestyle=style, label=f"$h = {h:g}$ m")
+                    for h, style in zip(depths, ("-", "--"))]
+        fig.legend(handles=handles, loc="outside lower center", ncol=len(handles),
+                   handlelength=1.8, columnspacing=1.2)
+        ts.save(fig, out_dir, "method_friction_k_epsilon")
 
 
 def release_area_fraction(area):
@@ -1352,6 +1436,8 @@ def main():
         figure_friction(out_dir)
     if "fraction" in args.figures:
         figure_fraction(out_dir, args.evaluation_dir.resolve())
+    if "k_epsilon" in args.figures:
+        figure_k_epsilon(out_dir)
 
 
 if __name__ == "__main__":

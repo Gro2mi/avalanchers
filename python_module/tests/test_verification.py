@@ -103,6 +103,48 @@ def test_curvilinear_plane_acceleration_is_rotation_invariant(angle, friction):
     assert physical_speed == pytest.approx(dt * acceleration, abs=0.004)
 
 
+def k_epsilon_plane_run(sim_model, friction_model, steps=40, **overrides):
+    sim, _, _ = plane_simulation(
+        0.0,
+        sim_model=sim_model,
+        friction_model=friction_model,
+        friction_coefficient=0.2,
+        drag_coefficient=500.0,
+        velocity_threshold=0.1,
+        **overrides,
+    )
+    sim.run_n_steps(steps)
+    return np.asarray(sim.particles_velocity, dtype=np.float64)
+
+
+@pytest.mark.parametrize("sim_model", GRID_FLOW_MODELS)
+def test_k_epsilon_without_contact_production_is_voellmy(sim_model):
+    """With alpha_c = 0 the equilibrium k-epsilon friction is exactly Voellmy
+    (the mixing length is l = h sqrt(g / xi)) whatever c_mu, so whole runs
+    agree to float rounding; with alpha_c = 1 the Coulomb work agitates the
+    flow and the extra fluctuation stress slows it down. Single particles
+    differ between two identical runs (the order of the GPU atomic sums is not
+    fixed), so the runs are compared by their mean velocity and speed."""
+    speed = lambda velocity: np.linalg.norm(velocity, axis=1).mean()
+    voellmy = k_epsilon_plane_run(sim_model, "voellmy")
+    for c_mu in (0.09, 0.05):
+        k_epsilon = k_epsilon_plane_run(
+            sim_model, "k-epsilon", k_epsilon_c_mu=c_mu, k_epsilon_contact_production=0.0
+        )
+        np.testing.assert_allclose(k_epsilon.mean(axis=0), voellmy.mean(axis=0), rtol=1e-4, atol=1e-5)
+        assert speed(k_epsilon) == pytest.approx(speed(voellmy), rel=1e-5)
+    agitated = k_epsilon_plane_run(sim_model, "k-epsilon", k_epsilon_contact_production=1.0)
+    assert speed(agitated) < 0.99 * speed(voellmy)
+
+
+def test_k_epsilon_calibration_parameters():
+    for name in ("K-Eps", "k-epsilon", 6):
+        params = avalanchers.calibration_parameters({"friction_model": name})
+        assert params["friction_model"] == "k-epsilon"
+    assert params["k_epsilon_c_mu"] == 0.09
+    assert params["k_epsilon_contact_production"] == 0.0
+
+
 @pytest.mark.parametrize("angle", [0.0, 45.0, 135.0])
 def test_curvilinear_pressure_uses_normal_thickness_and_full_metric(angle):
     sim, slope, _ = plane_simulation(angle)

@@ -219,11 +219,20 @@ impl WasmSimulation {
             self.last_camera = Some(view.renderer.camera);
         }
     }
+
+    /// Rebinds the renderer to the orchestrator's buffers, which a preparation
+    /// that seeds particles again replaces. No-op without an attached view.
+    fn refresh_view_buffers(&mut self) {
+        if let Some(view) = self.view.as_mut() {
+            view.refresh_buffers(self.inner.orchestrator(), self.inner.number_particles());
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl WasmSimulation {
     fn invalidate_renderer(&mut self) {}
+    fn refresh_view_buffers(&mut self) {}
 }
 
 #[wasm_bindgen]
@@ -254,6 +263,17 @@ impl WasmSimulation {
         // Browser environment REQUIRES .await here. block_on() will panic.
         self.inner.create(settings).await.map_err(to_js_err)?;
         self.invalidate_renderer();
+        Ok(())
+    }
+
+    /// Applies settings to the loaded simulation without reloading its data;
+    /// keys that are not set keep their value. Takes effect with the next
+    /// `prepare()`. Input data keys (`dem_path`, `release_areas_path`, ...)
+    /// are rejected: load them with `create`. The DEM stays, so the renderer
+    /// stays attached.
+    pub fn update_settings(&mut self, val: JsValue) -> Result<(), JsValue> {
+        let patch: Settings = from_value(val).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.inner.update_settings(&patch).map_err(to_js_err)?;
         Ok(())
     }
 
@@ -356,10 +376,35 @@ impl WasmSimulation {
     pub async fn prepare(&mut self) -> Result<(), JsValue> {
         self.inner.prepare().await.map_err(to_js_err)?;
         // Re-preparing rebuilds buffers the renderer watches (e.g. new release areas).
-        #[cfg(target_arch = "wasm32")]
-        if let Some(view) = self.view.as_mut() {
-            view.refresh_buffers(self.inner.orchestrator(), self.inner.number_particles());
-        }
+        self.refresh_view_buffers();
+        Ok(())
+    }
+
+    /// Keeps the prepared particles on the GPU so that `restore_initial_state`
+    /// can start further runs without preparing again; call it after
+    /// `prepare()` and before the simulation runs.
+    pub async fn store_initial_state(&mut self) -> Result<(), JsValue> {
+        self.inner.store_initial_state().await.map_err(to_js_err)
+    }
+
+    /// Whether `store_initial_state` keeps particles for `restore_initial_state`.
+    #[wasm_bindgen(getter)]
+    pub fn has_initial_state(&self) -> bool {
+        self.inner.has_initial_state()
+    }
+
+    /// Resets the simulation to the particles kept by `store_initial_state`,
+    /// ready for the next run. Settings changed with `update_settings` take
+    /// effect and only the preparation stages they affect run again: a run
+    /// with other friction parameters neither reloads the release areas nor
+    /// seeds particles again. The renderer's buffers are rebound afterwards.
+    pub async fn restore_initial_state(&mut self) -> Result<(), JsValue> {
+        self.inner
+            .restore_initial_state()
+            .await
+            .map_err(to_js_err)?;
+        // the terrain and release stages seed particles again
+        self.refresh_view_buffers();
         Ok(())
     }
 

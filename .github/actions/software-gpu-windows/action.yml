@@ -1,0 +1,77 @@
+name: Software GPU (Windows)
+description: >
+  Installs Mesa's software Vulkan driver (lavapipe, from mesa-dist-win) and the
+  Vulkan loader on a GitHub-hosted Windows runner, the Windows counterpart of
+  software-gpu. The runner has no GPU, and its DX12 software renderer (WARP)
+  needs minutes to compile the shaders of every simulation. Pair it with the
+  job environment WGPU_BACKEND=vulkan; the action sets VK_ICD_FILENAMES.
+
+inputs:
+  mesa-version:
+    description: mesa-dist-win release
+    default: '26.2.6'
+  vulkan-runtime-version:
+    description: LunarG Vulkan runtime (loader) release
+    default: '1.4.357.0'
+
+runs:
+  using: composite
+  steps:
+    - name: Cache lavapipe
+      id: cache
+      uses: actions/cache@v5
+      with:
+        path: ${{ runner.temp }}/software-gpu
+        key: software-gpu-${{ runner.os }}-mesa${{ inputs.mesa-version }}-vulkan${{ inputs.vulkan-runtime-version }}
+
+    - name: Download lavapipe and the Vulkan loader
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        MESA: ${{ inputs.mesa-version }}
+        VULKAN: ${{ inputs.vulkan-runtime-version }}
+      run: |
+        set -euo pipefail
+        dir="$RUNNER_TEMP/software-gpu"
+        mkdir -p "$dir"
+        fetch() {
+          curl -fsSL --retry 6 --retry-all-errors --retry-delay 10 -o "$1" "$2"
+        }
+        fetch "$RUNNER_TEMP/mesa.7z" \
+          "https://github.com/pal1000/mesa-dist-win/releases/download/${MESA}/mesa3d-${MESA}-release-msvc.7z"
+        7z x "$RUNNER_TEMP/mesa.7z" -o"$dir/mesa" -y > /dev/null
+        fetch "$RUNNER_TEMP/vulkan-rt.zip" \
+          "https://sdk.lunarg.com/sdk/download/${VULKAN}/windows/VulkanRT-X64-${VULKAN}-Components.zip"
+        unzip -q "$RUNNER_TEMP/vulkan-rt.zip" -d "$dir/vulkan-rt"
+
+    - name: Use lavapipe
+      shell: bash
+      run: |
+        set -euo pipefail
+        dir="$RUNNER_TEMP/software-gpu"
+        icd=$(find "$dir/mesa" -path '*x64*' -name 'lvp_icd*.json' | head -n 1)
+        loader=$(find "$dir/vulkan-rt" -path '*x64*' -name 'vulkan-1.dll' | head -n 1)
+        if [ -z "$icd" ] || [ -z "$loader" ]; then
+          echo "::error::lavapipe ICD ('$icd') or Vulkan loader ('$loader') not found"
+          exit 1
+        fi
+        echo "ICD: $icd"
+        cat "$icd"
+        echo "Loader: $loader"
+        echo "VK_ICD_FILENAMES=$(cygpath -w "$icd")" >> "$GITHUB_ENV"
+        echo "LAVAPIPE_ICD=$(cygpath -w "$icd")" >> "$GITHUB_ENV"
+        cygpath -w "$(dirname "$loader")" >> "$GITHUB_PATH"
+
+    # The runner runs elevated, and the Vulkan loader ignores VK_ICD_FILENAMES
+    # in elevated processes, so register the driver system-wide as well.
+    - name: Register lavapipe
+      shell: pwsh
+      run: |
+        $key = 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers'
+        New-Item -Path $key -Force | Out-Null
+        New-ItemProperty -Path $key -Name $env:LAVAPIPE_ICD -PropertyType DWord -Value 0 -Force | Out-Null
+        Get-ItemProperty -Path $key
+
+    - name: Verify software GPU
+      shell: pwsh
+      run: vulkaninfo --summary

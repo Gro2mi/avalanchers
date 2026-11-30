@@ -188,6 +188,7 @@ mass-per-area `ρ·h`:
 | 2 | Voellmy min shear | Voellmy `+ 70 Pa / (ρ h)` |
 | 3 | SamosAT | velocity- and pressure-dependent saltation term |
 | 5 | µ(I) | `µ(I) · g_perp` with `I = 5/2 · d·|u| / (h √(g_perp h))` (Bagnold profile; parameters `i0, mu0, mu2, grain_diameter`, checked on load when selected) |
+| 6 | k-epsilon | `μ · g_perp + c_μ^½ · k / h` with the equilibrium turbulent kinetic energy `k` of a one-equation k-ε closure, mixing length `h √(g/ξ)` (parameters `k_epsilon_c_mu`, `k_epsilon_contact_production`; equals Voellmy for contact production 0), see [dampm_global-cartesian.md](dampm_global-cartesian.md#basal-friction) |
 
 `μ = friction_coefficient`, `ξ = drag_coefficient`.
 

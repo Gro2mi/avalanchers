@@ -245,6 +245,10 @@ struct SimSettings {
     critical_shear_stress: f32,
     shear_erosion_coefficient: f32,
     entrainment_velocity_coefficient: f32,
+    // k-epsilon basal friction (friction.wgsl, friction model 6): turbulence
+    // constant c_mu and the fraction of the Coulomb work producing k
+    k_epsilon_c_mu: f32,
+    k_epsilon_contact_production: f32,
 };
 
 @group(0) @binding(0) var<uniform> sim_settings: SimSettings;

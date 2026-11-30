@@ -237,6 +237,17 @@ pub struct SimSettings {
     /// Velocity-proportional law: dimensionless kappa of q = kappa rho_e |u|.
     #[serde(default = "default_entrainment_velocity_coefficient")]
     pub entrainment_velocity_coefficient: f32,
+    // k-epsilon basal friction ([`FrictionModel::KEpsilon`]), see
+    // friction.wgsl. Read only with that friction model.
+    /// Turbulence constant c_mu (-) of the one-equation k-epsilon closure:
+    /// the bed carries the fluctuation stress rho c_mu^(1/2) k (wall
+    /// function) and k dissipates at c_mu^(3/4) k^(3/2) / l.
+    #[serde(default = "default_k_epsilon_c_mu")]
+    pub k_epsilon_c_mu: f32,
+    /// Fraction alpha_c (0..1) of the Coulomb friction work that also
+    /// produces fluctuation energy; 0 makes the equilibrium exactly Voellmy.
+    #[serde(default)]
+    pub k_epsilon_contact_production: f32,
 }
 
 /// Hashes only the fields the selected simulation, friction and constitutive
@@ -283,6 +294,12 @@ impl Hash for SimSettings {
             Some(FrictionModel::Voellmy | FrictionModel::VoellmyMinShear) => {
                 hash_f32(self.friction_coefficient, state);
                 hash_f32(self.drag_coefficient, state);
+            }
+            Some(FrictionModel::KEpsilon) => {
+                hash_f32(self.friction_coefficient, state);
+                hash_f32(self.drag_coefficient, state);
+                hash_f32(self.k_epsilon_c_mu, state);
+                hash_f32(self.k_epsilon_contact_production, state);
             }
             Some(FrictionModel::MuI) | None => {}
         }
@@ -465,6 +482,14 @@ fn default_entrainment_velocity_coefficient() -> f32 {
     DEFAULT_ENTRAINMENT_VELOCITY_COEFFICIENT
 }
 
+/// Standard k-epsilon constant c_mu (Launder & Spalding 1974); c_mu^(1/2) =
+/// 0.3 is the wall-function ratio of shear stress to turbulent kinetic energy.
+pub const DEFAULT_K_EPSILON_C_MU: f32 = 0.09;
+
+fn default_k_epsilon_c_mu() -> f32 {
+    DEFAULT_K_EPSILON_C_MU
+}
+
 fn is_release_thickness(thickness: f32) -> bool {
     thickness.is_finite() && thickness > RELEASE_THICKNESS_THRESHOLD
 }
@@ -520,6 +545,11 @@ impl SimSettings {
     /// Length in steps of the no-new-cells rolling window, see sim_settings.wgsl.
     pub fn no_new_cells_window(&self) -> u32 {
         ((self.no_new_cells_travel / self.cfl).round() as u32).max(10)
+    }
+
+    /// Whether the k-epsilon basal friction is in use.
+    pub fn uses_k_epsilon(&self) -> bool {
+        self.friction_model == FrictionModel::KEpsilon.as_int()
     }
 
     /// Whether the mu(I) rheology is in use, either as the basal friction
@@ -646,6 +676,27 @@ impl SimSettings {
                 ));
             }
         }
+        if self.uses_k_epsilon() {
+            // the drag coefficient sets the mixing length l = h sqrt(g / xi)
+            if !(self.drag_coefficient.is_finite() && self.drag_coefficient > 0.0) {
+                return Err(format!(
+                    "k-epsilon: `drag_coefficient` must be positive, got {}",
+                    self.drag_coefficient
+                ));
+            }
+            if !(self.k_epsilon_c_mu > 0.0 && self.k_epsilon_c_mu < 1.0) {
+                return Err(format!(
+                    "k-epsilon: `k_epsilon_c_mu` must be in (0, 1), got {}",
+                    self.k_epsilon_c_mu
+                ));
+            }
+            if !(0.0..=1.0).contains(&self.k_epsilon_contact_production) {
+                return Err(format!(
+                    "k-epsilon: `k_epsilon_contact_production` must be in [0, 1], got {}",
+                    self.k_epsilon_contact_production
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -738,6 +789,8 @@ impl SimSettings {
             critical_shear_stress: DEFAULT_CRITICAL_SHEAR_STRESS,
             shear_erosion_coefficient: DEFAULT_SHEAR_EROSION_COEFFICIENT,
             entrainment_velocity_coefficient: DEFAULT_ENTRAINMENT_VELOCITY_COEFFICIENT,
+            k_epsilon_c_mu: DEFAULT_K_EPSILON_C_MU,
+            k_epsilon_contact_production: 0.0,
         }
     }
 
@@ -904,6 +957,12 @@ impl SimSettings {
         if let Some(val) = patch.entrainment_velocity_coefficient {
             settings.entrainment_velocity_coefficient = val;
         }
+        if let Some(val) = patch.k_epsilon_c_mu {
+            settings.k_epsilon_c_mu = val;
+        }
+        if let Some(val) = patch.k_epsilon_contact_production {
+            settings.k_epsilon_contact_production = val;
+        }
         if let Some(val) = patch.enable_curvature {
             if val {
                 settings.flags |= 1 << 0;
@@ -1064,6 +1123,10 @@ pub enum FrictionModel {
     SamosAT,
     /// rate-dependent mu(I) basal friction (model 5; model 4 is a stub)
     MuI,
+    /// Coulomb friction plus the basal stress of the fluctuation energy k of
+    /// a one-equation k-epsilon closure in equilibrium (model 6); with
+    /// `k_epsilon_contact_production` 0 it equals Voellmy.
+    KEpsilon,
 }
 
 impl FrictionModel {
@@ -1074,6 +1137,7 @@ impl FrictionModel {
             2 => Some(FrictionModel::VoellmyMinShear),
             3 => Some(FrictionModel::SamosAT),
             5 => Some(FrictionModel::MuI),
+            6 => Some(FrictionModel::KEpsilon),
             _ => None,
         }
     }
@@ -1085,6 +1149,7 @@ impl FrictionModel {
             FrictionModel::VoellmyMinShear => 2,
             FrictionModel::SamosAT => 3,
             FrictionModel::MuI => 5,
+            FrictionModel::KEpsilon => 6,
         }
     }
 }
@@ -1099,6 +1164,7 @@ impl FromStr for FrictionModel {
             "voellmyminshear" | "voellmy-min-shear" => Ok(Self::VoellmyMinShear),
             "samosat" | "samos-at" => Ok(Self::SamosAT),
             "mu-i" | "mui" | "mu(i)" => Ok(Self::MuI),
+            "k-epsilon" | "kepsilon" | "k-eps" | "keps" => Ok(Self::KEpsilon),
             _ => Err(format!("unknown friction model: {value}")),
         }
     }
@@ -1112,6 +1178,7 @@ impl fmt::Display for FrictionModel {
             Self::VoellmyMinShear => "voellmy-min-shear",
             Self::SamosAT => "samos-at",
             Self::MuI => "mu-i",
+            Self::KEpsilon => "k-epsilon",
         })
     }
 }
@@ -1603,6 +1670,16 @@ pub struct Settings {
     pub mu0: Option<f32>,
     pub mu2: Option<f32>,
     pub grain_diameter: Option<f32>,
+    /// k-epsilon friction: turbulence constant c_mu (defaults to 0.09). It
+    /// sets the fluctuation energy level and its relaxation time
+    /// h / (c_mu^(1/2) |u|), not the equilibrium friction at
+    /// `k_epsilon_contact_production` 0, which is Voellmy with
+    /// `drag_coefficient` = g (h / l)^2.
+    pub k_epsilon_c_mu: Option<f32>,
+    /// k-epsilon friction: fraction 0..1 of the Coulomb friction work that
+    /// also produces fluctuation energy (defaults to 0, which makes the
+    /// equilibrium friction exactly Voellmy).
+    pub k_epsilon_contact_production: Option<f32>,
     pub internal_friction_angle: Option<f32>,
     pub basal_friction_angle: Option<f32>,
 
@@ -1954,6 +2031,8 @@ mod tests {
             mu0: Some(0.1),
             mu2: Some(0.3),
             grain_diameter: Some(0.5),
+            k_epsilon_c_mu: Some(0.07),
+            k_epsilon_contact_production: Some(0.25),
             internal_friction_angle: Some(30.0),
             basal_friction_angle: Some(45.0),
             batch_compute_steps: Some(100),
@@ -2050,6 +2129,8 @@ mod tests {
         assert_eq!(sim_settings.mu0, 0.1);
         assert_eq!(sim_settings.mu2, 0.3);
         assert_eq!(sim_settings.grain_diameter, 0.5);
+        assert_eq!(sim_settings.k_epsilon_c_mu, 0.07);
+        assert_eq!(sim_settings.k_epsilon_contact_production, 0.25);
         assert_eq!(sim_settings.internal_friction_angle, 30.0);
         assert_eq!(sim_settings.basal_friction_angle, 45.0);
         assert_eq!(
@@ -2300,6 +2381,8 @@ mod tests {
         }
         assert_eq!(FrictionModel::from_int(5), Some(FrictionModel::MuI));
         assert_eq!(FrictionModel::MuI.as_int(), 5);
+        assert_eq!(FrictionModel::from_int(6), Some(FrictionModel::KEpsilon));
+        assert_eq!(FrictionModel::KEpsilon.as_int(), 6);
         assert_eq!(FrictionModel::from_int(99), None);
     }
 
@@ -2394,6 +2477,7 @@ mod tests {
             FrictionModel::VoellmyMinShear,
             FrictionModel::SamosAT,
             FrictionModel::MuI,
+            FrictionModel::KEpsilon,
         ];
 
         for model in models {
@@ -2414,8 +2498,10 @@ mod tests {
         );
         assert_eq!(FrictionModel::from_int(3), Some(FrictionModel::SamosAT));
         assert_eq!(FrictionModel::from_int(5), Some(FrictionModel::MuI));
+        assert_eq!(FrictionModel::from_int(6), Some(FrictionModel::KEpsilon));
 
         assert_eq!(FrictionModel::from_int(4), None);
+        assert_eq!(FrictionModel::from_int(7), None);
         assert_eq!(FrictionModel::from_int(u32::MAX), None);
     }
 
@@ -2427,6 +2513,7 @@ mod tests {
             (FrictionModel::VoellmyMinShear, "voellmy-min-shear"),
             (FrictionModel::SamosAT, "samos-at"),
             (FrictionModel::MuI, "mu-i"),
+            (FrictionModel::KEpsilon, "k-epsilon"),
         ];
 
         for (model, string) in models {
@@ -2486,6 +2573,86 @@ mod tests {
         );
 
         assert_eq!(FrictionModel::from_str("mu(I)"), Ok(FrictionModel::MuI));
+
+        for value in ["K-Epsilon", "kepsilon", "k-eps", "KEPS"] {
+            assert_eq!(FrictionModel::from_str(value), Ok(FrictionModel::KEpsilon));
+        }
+    }
+
+    #[test]
+    fn k_epsilon_parameters_validated_only_when_selected() {
+        let invalid = SimSettings {
+            k_epsilon_c_mu: 0.0,
+            k_epsilon_contact_production: 2.0,
+            ..SimSettings::new()
+        };
+        // Voellmy basal friction ignores them
+        assert!(invalid.validate().is_ok());
+
+        let k_epsilon = SimSettings {
+            friction_model: FrictionModel::KEpsilon.as_int(),
+            ..SimSettings::new()
+        };
+        assert!(k_epsilon.validate().is_ok(), "defaults must be valid");
+        for broken in [
+            SimSettings {
+                k_epsilon_c_mu: 0.0,
+                ..k_epsilon
+            },
+            SimSettings {
+                k_epsilon_c_mu: 1.0,
+                ..k_epsilon
+            },
+            SimSettings {
+                k_epsilon_c_mu: f32::NAN,
+                ..k_epsilon
+            },
+            SimSettings {
+                k_epsilon_contact_production: -0.1,
+                ..k_epsilon
+            },
+            SimSettings {
+                k_epsilon_contact_production: 1.1,
+                ..k_epsilon
+            },
+            SimSettings {
+                k_epsilon_contact_production: f32::NAN,
+                ..k_epsilon
+            },
+            SimSettings {
+                drag_coefficient: 0.0,
+                ..k_epsilon
+            },
+            SimSettings {
+                drag_coefficient: f32::INFINITY,
+                ..k_epsilon
+            },
+        ] {
+            assert!(broken.validate().is_err(), "{broken:?}");
+        }
+    }
+
+    #[test]
+    fn k_epsilon_settings_load_from_json() {
+        let settings = Settings::loads(
+            r#"{"friction_model": "k-epsilon", "k_epsilon_c_mu": 0.08,
+                "k_epsilon_contact_production": 0.5}"#,
+        )
+        .unwrap();
+        assert_eq!(settings.friction_model, Some(FrictionModel::KEpsilon));
+        let mut sim_settings = SimSettings::new();
+        sim_settings.apply_patch(&settings);
+        assert_eq!(sim_settings.friction_model, 6);
+        assert_eq!(sim_settings.k_epsilon_c_mu, 0.08);
+        assert_eq!(sim_settings.k_epsilon_contact_production, 0.5);
+        // serialized SimSettings written before the k-epsilon fields existed
+        let mut json: serde_json::Value = serde_json::to_value(SimSettings::new()).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        fields.remove("k_epsilon_c_mu");
+        fields.remove("k_epsilon_contact_production");
+        let old: SimSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(old.k_epsilon_c_mu, DEFAULT_K_EPSILON_C_MU);
+        assert_eq!(old.k_epsilon_contact_production, 0.0);
     }
 
     #[test]
@@ -2735,6 +2902,8 @@ mod tests {
         assert!(unchanged(|s| s.constitutive_model = 1));
         assert!(unchanged(|s| s.internal_friction_angle = 30.0));
         assert!(unchanged(|s| s.flags |= SimFlags::WEAK_PRESSURE));
+        assert!(unchanged(|s| s.k_epsilon_c_mu = 0.05));
+        assert!(unchanged(|s| s.k_epsilon_contact_production = 0.5));
 
         assert!(!unchanged(|s| s.drag_coefficient = 1000.0));
         assert!(!unchanged(|s| s.reference_surface_length = 20.0));
@@ -2756,6 +2925,21 @@ mod tests {
         assert_eq!(mu_i.calculate_hash(), changed.calculate_hash());
         changed.mu0 = 0.3;
         assert_ne!(mu_i.calculate_hash(), changed.calculate_hash());
+
+        let mut k_epsilon = SimSettings::new();
+        k_epsilon.friction_model = FrictionModel::KEpsilon.as_int();
+        let mut changed = k_epsilon;
+        changed.mu0 = 0.3;
+        assert_eq!(k_epsilon.calculate_hash(), changed.calculate_hash());
+        for change in [
+            |s: &mut SimSettings| s.drag_coefficient = 1000.0,
+            |s: &mut SimSettings| s.k_epsilon_c_mu = 0.05,
+            |s: &mut SimSettings| s.k_epsilon_contact_production = 0.5,
+        ] {
+            let mut changed = k_epsilon;
+            change(&mut changed);
+            assert_ne!(k_epsilon.calculate_hash(), changed.calculate_hash());
+        }
 
         let mut mpmdac = SimSettings::new();
         mpmdac.sim_model = SimModel::MpmDaC.as_int();

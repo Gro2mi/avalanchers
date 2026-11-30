@@ -466,6 +466,14 @@ fn create_instance_with(backends: Backends) -> Instance {
     // build defaults (validation in debug builds), overridable with wgpu's
     // environment variables such as WGPU_VALIDATION=0 or WGPU_DEBUG=0
     descriptor.flags = wgpu::InstanceFlags::from_build_config().with_env();
+    // DX12 only with DXC (dxcompiler.dll on the DLL search path, e.g. from the
+    // Windows SDK). wgpu's default falls back to FXC, which miscompiles the
+    // simulation shaders - particles never move and every peak field stays
+    // zero - and needs minutes per shader. Without DXC the DX12 backend fails
+    // to start, so the search skips it instead of silently giving wrong
+    // results. WGPU_DX12_COMPILER (e.g. `fxc`) overrides this.
+    descriptor.backend_options.dx12.shader_compiler =
+        wgpu::Dx12Compiler::default_dynamic_dxc().with_env();
     Instance::new(descriptor)
 }
 
@@ -875,8 +883,16 @@ impl ComputeOrchestrator {
                     .await;
             }
 
-            let adapter = fallback_adapter
-                .map_err(|error| anyhow!("No GPU found, not even a software renderer: {error}"))?;
+            let adapter = fallback_adapter.map_err(|error| {
+                let hint = if cfg!(windows) {
+                    " (on Windows, DX12 needs dxcompiler.dll from the Windows SDK or \
+                         https://github.com/microsoft/DirectXShaderCompiler/releases on the \
+                         PATH; or install a Vulkan driver)"
+                } else {
+                    ""
+                };
+                anyhow!("No GPU found, not even a software renderer{hint}: {error}")
+            })?;
             (instance, adapter)
         };
 
@@ -4574,25 +4590,44 @@ mod tests {
         // info!("{:#?}", test_output.iter().take(50).collect::<Vec<_>>());
     }
 
-    /// Dispatches the friction test shader and verifies all basal friction
-    /// models against the same formula evaluated on the CPU for a fixed test
-    /// case (g_eff = 9.81 m/s^2, density = 200 kg/m^3, speed = 10 m/s, h = 1 m).
-    #[test_log::test]
-    fn test_friction_models() {
+    /// Equilibrium sqrt(k) of the k-epsilon friction (friction.wgsl), solved
+    /// independently of the shader by bisection in f64.
+    fn k_epsilon_sqrt_k_reference(
+        sim_settings: &settings::SimSettings,
+        speed: f64,
+        g_n: f64,
+        h: f64,
+    ) -> f64 {
+        let c_mu = sim_settings.k_epsilon_c_mu as f64;
+        let lambda = (9.81 / sim_settings.drag_coefficient as f64).sqrt();
+        let a = lambda * speed / c_mu.powf(0.25);
+        let b = sim_settings.k_epsilon_contact_production as f64
+            * sim_settings.friction_coefficient as f64
+            * g_n
+            * lambda
+            * h
+            * speed
+            / c_mu.powf(0.75);
+        // the root of s^3 - a s^2 - b lies in [a, a + b^(1/3)]
+        let (mut low, mut high) = (a, a + b.cbrt());
+        for _ in 0..200 {
+            let mid = 0.5 * (low + high);
+            if mid * mid * (mid - a) - b > 0.0 {
+                high = mid;
+            } else {
+                low = mid;
+            }
+        }
+        0.5 * (low + high)
+    }
+
+    /// Dispatches the friction test shader once and returns the deceleration
+    /// of every friction model for `sim_settings`.
+    fn run_friction_test_shader(sim_settings: &settings::SimSettings) -> Vec<f32> {
         let mut orchestrator: ComputeOrchestrator =
             block_on(ComputeOrchestrator::new()).expect("Failed to create ComputeOrchestrator");
-        let sim_settings = settings::SimSettings {
-            velocity_threshold: 0.1,
-            friction_coefficient: 0.1,
-            drag_coefficient: 1000.0,
-            grain_diameter: 0.01,
-            i0: 0.05,
-            mu0: 0.1,
-            mu2: 0.4,
-            ..Default::default()
-        };
         orchestrator
-            .create_buffers_and_texture_descriptions(&sim_settings)
+            .create_buffers_and_texture_descriptions(sim_settings)
             .unwrap();
         block_on(orchestrator.write_buffer(BufferName::SimSettings, sim_settings.as_bytes()))
             .expect("Failed to write simulation settings");
@@ -4604,15 +4639,34 @@ mod tests {
 
         block_on(orchestrator.run_shader(&ShaderName::TestFriction, 1, 1, 1))
             .expect("Failed to run friction test shader");
-        let test_output =
-            block_on(orchestrator.read_buffer::<f32>(BufferName::TestOutput)).expect("msg");
+        block_on(orchestrator.read_buffer::<f32>(BufferName::TestOutput)).expect("msg")
+    }
+
+    /// Dispatches the friction test shader and verifies all basal friction
+    /// models against the same formula evaluated on the CPU for a fixed test
+    /// case (g_eff = 9.81 m/s^2, density = 200 kg/m^3, speed = 10 m/s, h = 1 m).
+    #[test_log::test]
+    fn test_friction_models() {
+        let sim_settings = settings::SimSettings {
+            velocity_threshold: 0.1,
+            friction_coefficient: 0.1,
+            drag_coefficient: 1000.0,
+            grain_diameter: 0.01,
+            i0: 0.05,
+            mu0: 0.1,
+            mu2: 0.4,
+            k_epsilon_c_mu: 0.09,
+            k_epsilon_contact_production: 1.0,
+            ..Default::default()
+        };
+        let test_output = run_friction_test_shader(&sim_settings);
 
         let (g_eff, density, proposed_speed, h) = (9.81f32, 200.0f32, 10.0f32, 1.0f32);
         let mass_per_area = density * h.max(1e-3);
         let normal_stress = g_eff * mass_per_area;
         assert!(normal_stress > 0.0);
 
-        for model in 0..6u32 {
+        for model in 0..7u32 {
             let shear_stress = match model {
                 0..=2 => sim_settings.friction_coefficient * normal_stress,
                 3 => {
@@ -4640,6 +4694,16 @@ mod tests {
                             / (sim_settings.i0 / inertial_number + 1.0);
                     mu_i * normal_stress
                 }
+                6 => {
+                    let sqrt_k = k_epsilon_sqrt_k_reference(
+                        &sim_settings,
+                        proposed_speed as f64,
+                        g_eff as f64,
+                        h as f64,
+                    ) as f32;
+                    sim_settings.friction_coefficient * normal_stress
+                        + density * sim_settings.k_epsilon_c_mu.sqrt() * sqrt_k * sqrt_k
+                }
                 _ => unreachable!(),
             };
             let mut shear_stress = shear_stress;
@@ -4665,7 +4729,40 @@ mod tests {
             "mu(I) deceleration {} != 2.7905",
             test_output[5]
         );
-        let preview = &test_output[..test_output.len().min(6)];
+        // independent reference: lambda = sqrt(9.81 / 1000) = 0.09905,
+        // A = lambda * 10 / 0.09^(1/4) = 1.8083, B = 0.1 * 9.81 * lambda * 10
+        // / 0.09^(3/4) = 5.9132, root of s^3 - A s^2 - B: s = 2.6502,
+        // k = 7.0236, deceleration = 0.1 * 9.81 + 0.3 * k = 3.0881
+        assert!(
+            (test_output[6] - 3.0881).abs() < 1e-3,
+            "k-epsilon deceleration {} != 3.0881",
+            test_output[6]
+        );
+
+        // without contact production the k-epsilon equilibrium is Voellmy
+        let voellmy_limit = run_friction_test_shader(&settings::SimSettings {
+            k_epsilon_contact_production: 0.0,
+            ..sim_settings
+        });
+        assert!(
+            (voellmy_limit[6] - voellmy_limit[1]).abs() <= voellmy_limit[1] * 1e-5,
+            "k-epsilon with alpha_c = 0 ({}) must equal Voellmy ({})",
+            voellmy_limit[6],
+            voellmy_limit[1]
+        );
+        // and c_mu then only changes k, not the friction
+        let other_c_mu = run_friction_test_shader(&settings::SimSettings {
+            k_epsilon_contact_production: 0.0,
+            k_epsilon_c_mu: 0.05,
+            ..sim_settings
+        });
+        assert!(
+            (other_c_mu[6] - voellmy_limit[1]).abs() <= voellmy_limit[1] * 1e-5,
+            "k-epsilon with alpha_c = 0 and c_mu = 0.05 ({}) must equal Voellmy ({})",
+            other_c_mu[6],
+            voellmy_limit[1]
+        );
+        let preview = &test_output[..test_output.len().min(7)];
         println!("{:#?}", preview)
     }
     #[test_log::test]

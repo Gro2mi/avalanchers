@@ -5,9 +5,9 @@
 // given the effective bed-normal acceleration g_eff (m/s^2), the flow density
 // (kg/m^3), the proposed flow speed (m/s) and the flow depth h (m).
 // model: 0 coulomb, 1 voellmy, 2 voellmy minshear, 3 samosAT,
-// 4 voellmy with cohesion (stub), 5 mu(I)
+// 4 voellmy with cohesion (stub), 5 mu(I), 6 k-epsilon
 fn basal_friction_acceleration(g_eff: f32, density: f32, proposed_speed: f32, h: f32, model: u32) -> f32 {
-    if proposed_speed < sim_settings.velocity_threshold || model >= 6u {
+    if proposed_speed < sim_settings.velocity_threshold || model >= 7u {
         return 0.0;
     }
     // normal stress is a magnitude: some callers (curvilinear) pass the
@@ -53,6 +53,13 @@ fn basal_friction_acceleration(g_eff: f32, density: f32, proposed_speed: f32, h:
         let mu_i = mu0 + (mu2 - mu0) / (i0 / max(inertial_number, 1e-9) + 1.0);
         shear_stress = mu_i * normal_stress;
     }
+    // k-epsilon: Coulomb friction plus the fluctuation stress of the
+    // equilibrium turbulent kinetic energy (see k_epsilon_sqrt_k_equilibrium)
+    else if model == 6u {
+        let h_clamped = max(h, 1e-3);
+        let sqrt_k = k_epsilon_sqrt_k_equilibrium(proposed_speed, g_eff_magnitude, h_clamped);
+        return k_epsilon_deceleration(g_eff_magnitude, h_clamped, sqrt_k * sqrt_k);
+    }
 
     // Voellmy-style turbulent drag contribution
     if model == 1u || model == 2u {
@@ -64,6 +71,57 @@ fn basal_friction_acceleration(g_eff: f32, density: f32, proposed_speed: f32, h:
     }
 
     return shear_stress / max(mass_per_area, 1e-6);
+}
+
+// One-equation k-epsilon closure of the basal stress (friction model 6).
+// k (m^2/s^2) is the depth-averaged turbulent (fluctuation) kinetic energy
+// per unit mass. The bed carries the Coulomb stress plus the wall-function
+// fluctuation stress,
+//   tau_b = mu rho g_n h + rho c_mu^(1/2) k,
+// and k obeys Dk/Dt = P - eps with the basal shear work as production and
+// the k-epsilon dissipation of mixing length l = lambda h,
+//   P   = (c_mu^(1/2) k + alpha_c mu g_n h) |u| / h,
+//   eps = c_mu^(3/4) k^(3/2) / l,
+// alpha_c = k_epsilon_contact_production. eps is diagnosed from l instead of
+// transported: depth-averaged, a transported eps (or omega) gives no
+// equilibrium, since P grows with k as in homogeneous shear; the flow depth
+// caps l. lambda = sqrt(g / xi) with the Voellmy drag coefficient xi makes
+// the equilibrium with alpha_c = 0 exactly Voellmy for any c_mu.
+
+// mixing length l / h of the k-epsilon closure: Voellmy xi = g (h / l)^2
+fn k_epsilon_length_ratio() -> f32 {
+    return sqrt(g / sim_settings.drag_coefficient);
+}
+
+// sqrt(k) of the local equilibrium P = eps at speed `speed`, bed-normal
+// acceleration g_n and depth h: the positive root of s^3 - A s^2 - B = 0 with
+//   A = c_mu^(-1/4) lambda U,  B = alpha_c mu g_n lambda h U / c_mu^(3/4).
+// It is unique (one sign change) and at least A. Newton from
+// s0 = A + B^(1/3), where f(s0) >= 0 and f is convex for s >= A, decreases
+// monotonically onto it.
+fn k_epsilon_sqrt_k_equilibrium(speed: f32, g_n: f32, h: f32) -> f32 {
+    let c_mu = sim_settings.k_epsilon_c_mu;
+    let lambda = k_epsilon_length_ratio();
+    let a = lambda * speed / sqrt(sqrt(c_mu));
+    let b = sim_settings.k_epsilon_contact_production * sim_settings.friction_coefficient
+        * g_n * lambda * h * speed / pow(c_mu, 0.75);
+    if b <= 0.0 {
+        return a;
+    }
+    var s = a + pow(b, 1.0 / 3.0);
+    for (var i = 0; i < 6; i++) {
+        let f = s * s * (s - a) - b;
+        let df = s * (3.0 * s - 2.0 * a);
+        s = max(s - f / max(df, 1e-12), a);
+    }
+    return s;
+}
+
+// basal friction deceleration (m/s^2) of the k-epsilon closure for the
+// fluctuation energy k (m^2/s^2)
+fn k_epsilon_deceleration(g_n: f32, h: f32, k: f32) -> f32 {
+    return sim_settings.friction_coefficient * g_n
+        + sqrt(sim_settings.k_epsilon_c_mu) * k / h;
 }
 
 // Gully confinement: snow filling a gully presses its walls (inclined by beta

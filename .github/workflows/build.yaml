@@ -6,6 +6,8 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
+  # run by hand to test the macOS and Windows jobs without tagging a release
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -294,29 +296,65 @@ jobs:
           path: staging/
           retention-days: 3
 
-  # macOS and Windows are only built for releases: tests, CLI binary and wheel.
-  release-platforms:
-    name: Release build on ${{ matrix.os }}
-    if: startsWith(github.ref, 'refs/tags/v')
+  # macOS and Windows are only built for releases (or by hand), split like the Linux build
+  # into parallel jobs: Rust tests, Python wheel and CLI binary.
+  release-tests:
+    name: "${{ matrix.platform }}: Rust tests"
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - platform: macOS
+            os: macos-latest
             backend: metal
             test-args: -p compute_core -p data_processor -p simulation
-            cli: target/release/cli
-          - os: windows-latest
-            backend: dx12
-            test-args: -p compute_core -p data_processor
-            test-threads: --test-threads=1
-            cli: target/release/cli.exe
+          - platform: Windows
+            os: windows-latest
+            # software Vulkan (lavapipe) like on Linux: the runner has no GPU
+            # and its DX12 software renderer (WARP) needs minutes to compile
+            # the shaders of every simulation
+            backend: vulkan
+            test-args: -p compute_core -p data_processor -p simulation
     env:
       WGPU_BACKEND: ${{ matrix.backend }}
     steps:
       - uses: actions/checkout@v5
+
+      - if: runner.os == 'Windows'
+        uses: ./.github/actions/software-gpu-windows
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Rust tests
+        run: cargo test ${{ matrix.test-args }} --release
+
+  release-python:
+    name: "${{ matrix.platform }}: Python package"
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macOS
+            os: macos-latest
+            backend: metal
+          - platform: Windows
+            os: windows-latest
+            backend: vulkan
+    env:
+      WGPU_BACKEND: ${{ matrix.backend }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - if: runner.os == 'Windows'
+        uses: ./.github/actions/software-gpu-windows
 
       - uses: actions/setup-python@v6
         with:
@@ -328,34 +366,58 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Rust tests
-        run: cargo test ${{ matrix.test-args }} --release -- ${{ matrix.test-threads }}
-
-      - name: Build CLI binary
-        run: cargo build -p cli --release
-
       - name: Build wheel
         uses: PyO3/maturin-action@v1
         with:
           command: build
           args: --release --out dist
 
-      - name: Python tests
+      - name: Install wheel and test dependencies
         shell: bash
-        run: |
-          pip install dist/*.whl pytest pandas pyarrow scipy matplotlib
-          pytest ./python_module/tests
+        run: pip install dist/*.whl pytest pandas pyarrow scipy matplotlib
 
-      - name: Stage artifacts
+      - name: Python tests
+        timeout-minutes: 20
+        run: pytest ./python_module/tests
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: artifacts-wheel-${{ matrix.os }}
+          path: dist/*.whl
+          retention-days: 3
+
+  release-cli:
+    name: "${{ matrix.platform }}: CLI"
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macOS
+            os: macos-latest
+          - platform: Windows
+            os: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build CLI binary
+        run: cargo build -p cli --release
+
+      - name: Stage CLI artifacts
         shell: bash
         run: |
           mkdir -p staging
           ext="${{ runner.os == 'Windows' && '.exe' || '' }}"
-          cp "${{ matrix.cli }}" "staging/avalanchers-cli-${{ matrix.os }}$ext"
-          cp dist/*.whl staging/
+          cp "target/release/cli$ext" "staging/avalanchers-cli-${{ matrix.os }}$ext"
 
       - uses: actions/upload-artifact@v6
         with:
-          name: artifacts-${{ matrix.os }}
+          name: artifacts-cli-${{ matrix.os }}
           path: staging/
           retention-days: 3

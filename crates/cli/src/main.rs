@@ -164,6 +164,12 @@ struct Args {
     mu2: Option<f32>,
     #[arg(long)]
     grain_diameter: Option<f32>,
+    /// k-epsilon friction: turbulence constant c_mu (default 0.09)
+    #[arg(long)]
+    k_epsilon_c_mu: Option<f32>,
+    /// k-epsilon friction: fraction 0..1 of the Coulomb work producing k (default 0)
+    #[arg(long)]
+    k_epsilon_contact_production: Option<f32>,
     #[arg(long)]
     internal_friction_angle: Option<f32>,
     #[arg(long)]
@@ -413,6 +419,12 @@ impl Args {
         if let Some(value) = self.grain_diameter {
             settings.grain_diameter = Some(value);
         }
+        if let Some(value) = self.k_epsilon_c_mu {
+            settings.k_epsilon_c_mu = Some(value);
+        }
+        if let Some(value) = self.k_epsilon_contact_production {
+            settings.k_epsilon_contact_production = Some(value);
+        }
         if let Some(value) = self.internal_friction_angle {
             settings.internal_friction_angle = Some(value);
         }
@@ -657,6 +669,13 @@ fn print_summary(simulation: &mut Simulation, peak_velocity: &[f32]) -> Result<(
         Some(model @ (FrictionModel::Voellmy | FrictionModel::VoellmyMinShear)) => format!(
             "{model} (μ {}, ξ {} m/s²)",
             settings.friction_coefficient, settings.drag_coefficient
+        ),
+        Some(model @ FrictionModel::KEpsilon) => format!(
+            "{model} (μ {}, ξ {} m/s², c_μ {}, α_c {})",
+            settings.friction_coefficient,
+            settings.drag_coefficient,
+            settings.k_epsilon_c_mu,
+            settings.k_epsilon_contact_production
         ),
         Some(model) => model.to_string(),
         None => settings.friction_model.to_string(),
@@ -914,6 +933,8 @@ mod tests {
             mu0: None,
             mu2: None,
             grain_diameter: None,
+            k_epsilon_c_mu: None,
+            k_epsilon_contact_production: None,
             internal_friction_angle: None,
             basal_friction_angle: None,
             constitutive_model: None,

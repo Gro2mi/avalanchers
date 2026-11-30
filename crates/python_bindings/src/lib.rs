@@ -819,7 +819,8 @@ impl PySimulation {
     ///         sim.run()
     ///         result = sim.evaluate()
     ///
-    /// Must be called before the simulation runs.
+    /// Must be called before the simulation runs. A :meth:`prepare` that seeds
+    /// particles again drops the kept state; store it again afterwards.
     pub fn store_initial_state(&mut self, py: Python<'_>) -> PyResult<()> {
         let inner = &mut self.inner;
         py.detach(|| inner.store_initial_state().block_on())
