@@ -466,6 +466,14 @@ fn create_instance_with(backends: Backends) -> Instance {
     // build defaults (validation in debug builds), overridable with wgpu's
     // environment variables such as WGPU_VALIDATION=0 or WGPU_DEBUG=0
     descriptor.flags = wgpu::InstanceFlags::from_build_config().with_env();
+    // DX12 only with DXC (dxcompiler.dll on the DLL search path, e.g. from the
+    // Windows SDK). wgpu's default falls back to FXC, which miscompiles the
+    // simulation shaders - particles never move and every peak field stays
+    // zero - and needs minutes per shader. Without DXC the DX12 backend fails
+    // to start, so the search skips it instead of silently giving wrong
+    // results. WGPU_DX12_COMPILER (e.g. `fxc`) overrides this.
+    descriptor.backend_options.dx12.shader_compiler =
+        wgpu::Dx12Compiler::default_dynamic_dxc().with_env();
     Instance::new(descriptor)
 }
 
@@ -875,8 +883,16 @@ impl ComputeOrchestrator {
                     .await;
             }
 
-            let adapter = fallback_adapter
-                .map_err(|error| anyhow!("No GPU found, not even a software renderer: {error}"))?;
+            let adapter = fallback_adapter.map_err(|error| {
+                let hint = if cfg!(windows) {
+                    " (on Windows, DX12 needs dxcompiler.dll from the Windows SDK or \
+                         https://github.com/microsoft/DirectXShaderCompiler/releases on the \
+                         PATH; or install a Vulkan driver)"
+                } else {
+                    ""
+                };
+                anyhow!("No GPU found, not even a software renderer{hint}: {error}")
+            })?;
             (instance, adapter)
         };
 
