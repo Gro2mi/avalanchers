@@ -59,4 +59,19 @@ runs:
         cat "$icd"
         echo "Loader: $loader"
         echo "VK_ICD_FILENAMES=$(cygpath -w "$icd")" >> "$GITHUB_ENV"
+        echo "LAVAPIPE_ICD=$(cygpath -w "$icd")" >> "$GITHUB_ENV"
         cygpath -w "$(dirname "$loader")" >> "$GITHUB_PATH"
+
+    # The runner runs elevated, and the Vulkan loader ignores VK_ICD_FILENAMES
+    # in elevated processes, so register the driver system-wide as well.
+    - name: Register lavapipe
+      shell: pwsh
+      run: |
+        $key = 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers'
+        New-Item -Path $key -Force | Out-Null
+        New-ItemProperty -Path $key -Name $env:LAVAPIPE_ICD -PropertyType DWord -Value 0 -Force | Out-Null
+        Get-ItemProperty -Path $key
+
+    - name: Verify software GPU
+      shell: pwsh
+      run: vulkaninfo --summary
