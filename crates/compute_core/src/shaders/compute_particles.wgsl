@@ -288,10 +288,17 @@ fn compute_particles(
 }
 
 fn get_bed_curvature(position: vec3f, velocity: vec3f) -> f32 {
+    // a particle at rest has no flow direction: normalize(0) is undefined in
+    // WGSL (NaN on llvmpipe), and max(0, NaN) in the caller then gives 0 on
+    // some drivers and NaN on others
+    let speed = length(velocity);
+    if speed < 1e-6 {
+        return 0.0;
+    }
     let uv = position_to_uv(position.xy);
     // Hessian (B_xx, B_xy, B_yy) as written by analyze_terrain.wgsl
     let hessian = textureSampleLevel(curvature_texture, tex_sampler, uv, 0.0).xyz;
-    let t_hat = normalize(velocity);
+    let t_hat = velocity / speed;
     return hessian_quadratic_form(hessian, t_hat.xy);
 }
 fn force_local_to_world(
