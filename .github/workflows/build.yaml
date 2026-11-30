@@ -6,6 +6,8 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
+  # run by hand to test the macOS and Windows jobs without tagging a release
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -294,11 +296,11 @@ jobs:
           path: staging/
           retention-days: 3
 
-  # macOS and Windows are only built for releases, split like the Linux build
+  # macOS and Windows are only built for releases (or by hand), split like the Linux build
   # into parallel jobs: Rust tests, Python wheel and CLI binary.
   release-tests:
     name: "${{ matrix.platform }}: Rust tests"
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -311,31 +313,29 @@ jobs:
             test-args: -p compute_core -p data_processor -p simulation
           - platform: Windows
             os: windows-latest
-            backend: dx12
-            # The runner has no GPU and WARP (software DX12) is too slow for
-            # the simulation tests.
-            test-args: -p compute_core -p data_processor
-            test-threads: --test-threads=1
+            # software Vulkan (lavapipe) like on Linux: the runner has no GPU
+            # and its DX12 software renderer (WARP) needs minutes to compile
+            # the shaders of every simulation
+            backend: vulkan
+            test-args: -p compute_core -p data_processor -p simulation
     env:
       WGPU_BACKEND: ${{ matrix.backend }}
     steps:
       - uses: actions/checkout@v5
 
-      # without DXC, wgpu's DX12 backend falls back to FXC, which miscompiles
-      # the simulation shaders and needs minutes per shader
       - if: runner.os == 'Windows'
-        uses: ./.github/actions/dxc
+        uses: ./.github/actions/software-gpu-windows
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Rust tests
-        run: cargo test ${{ matrix.test-args }} --release -- ${{ matrix.test-threads }}
+        run: cargo test ${{ matrix.test-args }} --release
 
   release-python:
     name: "${{ matrix.platform }}: Python package"
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -347,16 +347,14 @@ jobs:
             backend: metal
           - platform: Windows
             os: windows-latest
-            backend: dx12
+            backend: vulkan
     env:
       WGPU_BACKEND: ${{ matrix.backend }}
     steps:
       - uses: actions/checkout@v5
 
-      # without DXC, wgpu's DX12 backend falls back to FXC, which miscompiles
-      # the simulation shaders and needs minutes per shader
       - if: runner.os == 'Windows'
-        uses: ./.github/actions/dxc
+        uses: ./.github/actions/software-gpu-windows
 
       - uses: actions/setup-python@v6
         with:
@@ -390,7 +388,7 @@ jobs:
 
   release-cli:
     name: "${{ matrix.platform }}: CLI"
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
