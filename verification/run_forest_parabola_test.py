@@ -118,22 +118,33 @@ BATCH_STEPS = 200
 
 def parabola(x):
     x = np.asarray(x, dtype=float)
-    return np.where(x < VERTEX_X, BOTTOM + DROP / VERTEX_X**2 * (VERTEX_X - x) ** 2, BOTTOM)
+    return np.where(
+        x < VERTEX_X, BOTTOM + DROP / VERTEX_X**2 * (VERTEX_X - x) ** 2, BOTTOM
+    )
 
 
 def build_case():
     """DEM, release thickness and forest cover; row 0 = south (y = 0)."""
-    nx = int(round(LENGTH / CELL_SIZE))
-    ny = int(round(WIDTH / CELL_SIZE))
+    nx = round(LENGTH / CELL_SIZE)
+    ny = round(WIDTH / CELL_SIZE)
     x = (np.arange(nx) + 0.5) * CELL_SIZE
     y = (np.arange(ny) + 0.5) * CELL_SIZE
     xx, yy = np.meshgrid(x, y)
     dem = parabola(xx).astype(np.float32)
     release = np.where(
-        (xx >= RELEASE_X[0]) & (xx < RELEASE_X[1]) & (yy >= RELEASE_Y[0]) & (yy < RELEASE_Y[1]),
-        RELEASE_THICKNESS, 0.0).astype(np.float32)
-    in_forest = ((xx >= FOREST_X[0]) & (xx < FOREST_X[1])
-                 & (yy >= FOREST_Y[0]) & (yy < FOREST_Y[1]))
+        (xx >= RELEASE_X[0])
+        & (xx < RELEASE_X[1])
+        & (yy >= RELEASE_Y[0])
+        & (yy < RELEASE_Y[1]),
+        RELEASE_THICKNESS,
+        0.0,
+    ).astype(np.float32)
+    in_forest = (
+        (xx >= FOREST_X[0])
+        & (xx < FOREST_X[1])
+        & (yy >= FOREST_Y[0])
+        & (yy < FOREST_Y[1])
+    )
     cover = np.where(in_forest, COVER, 0.0).astype(np.float32)
     return x, y, dem, release, cover
 
@@ -141,8 +152,13 @@ def build_case():
 def breaking_product(settings):
     """u h_eff (m^2/s) at which the bending moment reaches the rupture moment."""
     d = settings["forest_trunk_diameter"]
-    return math.sqrt(settings["forest_modulus_of_rupture"] * math.pi * d * d
-                     / (8.0 * settings["density"] * settings["forest_drag_coefficient"]))
+    return math.sqrt(
+        settings["forest_modulus_of_rupture"]
+        * math.pi
+        * d
+        * d
+        / (8.0 * settings["density"] * settings["forest_drag_coefficient"])
+    )
 
 
 def run(name, settings, cover):
@@ -151,8 +167,9 @@ def run(name, settings, cover):
     x, y, dem, release, _ = build_case()
     sim = avalanchers.PySimulation.new()
     sim.create(settings)
-    sim.set_dem_with_bounds(np.ascontiguousarray(dem), CELL_SIZE,
-                            0.0, LENGTH, 0.0, WIDTH, 1.0)
+    sim.set_dem_with_bounds(
+        np.ascontiguousarray(dem), CELL_SIZE, 0.0, LENGTH, 0.0, WIDTH, 1.0
+    )
     sim.set_release_areas(np.ascontiguousarray(release))
     if cover is not None:
         sim.set_forest_cover(np.ascontiguousarray(cover))
@@ -173,11 +190,20 @@ def run(name, settings, cover):
     forest_half = y >= FOREST_Y[0]
     runout = runout_x(x, peak_h[forest_half])
     runout_open = runout_x(x, peak_h[~forest_half])
-    print(f"{name:<24} {info.timestep:6d} steps, t = {info.grid_elapsed_time:6.1f} s, runout x "
-          f"{runout:7.1f} m (forest half) {runout_open:7.1f} m (open half)")
-    return {"peak_h": peak_h, "peak_u": peak_u, "standing": standing, "runout": runout,
-            "runout_open": runout_open, "steps": int(info.timestep),
-            "time": float(info.grid_elapsed_time), "stopped": bool(info.flags & SIM_INFO_STOPPED)}
+    print(
+        f"{name:<24} {info.timestep:6d} steps, t = {info.grid_elapsed_time:6.1f} s, runout x "
+        f"{runout:7.1f} m (forest half) {runout_open:7.1f} m (open half)"
+    )
+    return {
+        "peak_h": peak_h,
+        "peak_u": peak_u,
+        "standing": standing,
+        "runout": runout,
+        "runout_open": runout_open,
+        "steps": int(info.timestep),
+        "time": float(info.grid_elapsed_time),
+        "stopped": bool(info.flags & SIM_INFO_STOPPED),
+    }
 
 
 def runout_x(x, peak_h, threshold=0.1):
@@ -188,9 +214,13 @@ def runout_x(x, peak_h, threshold=0.1):
 
 def check(results, settings, cover):
     checks = {}
-    a, b, c, d = (results[k] for k in ("no_forest", "unbreakable", "breakable", "zero_cover"))
+    a, b, c, d = (
+        results[k] for k in ("no_forest", "unbreakable", "breakable", "zero_cover")
+    )
     checks["forest shortens the runout (b < a)"] = b["runout"] < a["runout"]
-    checks["forested half stops short of the open half (c)"] = c["runout"] < c["runout_open"]
+    checks["forested half stops short of the open half (c)"] = (
+        c["runout"] < c["runout_open"]
+    )
     checks["destruction weakens the forest (b < c)"] = b["runout"] < c["runout"]
     checks["destroyed forest still brakes (c < a)"] = c["runout"] < a["runout"]
     # repeated identical runs scatter on the GPU (atomic summation order, up
@@ -200,11 +230,15 @@ def check(results, settings, cover):
     du = np.abs(a["peak_u"] - d["peak_u"])
     checks["zero cover reproduces no forest"] = (
         a["runout"] == d["runout"]
-        and dh.max() < 0.1 and np.percentile(dh, 99.9) < 5e-3
-        and du.max() < 0.1 and np.percentile(du, 99.9) < 1e-2)
+        and dh.max() < 0.1
+        and np.percentile(dh, 99.9) < 5e-3
+        and du.max() < 0.1
+        and np.percentile(du, 99.9) < 1e-2
+    )
     forested = cover > 0
     checks["unbreakable forest stays standing"] = bool(
-        np.allclose(b["standing"][forested], cover[forested]))
+        np.allclose(b["standing"][forested], cover[forested])
+    )
 
     product = c["peak_u"] * np.minimum(c["peak_h"], settings["forest_tree_height"])
     threshold = breaking_product(settings)
@@ -213,10 +247,12 @@ def check(results, settings, cover):
     broken = destroyed > 0.05
     checks["the breakable forest breaks somewhere"] = bool(broken.any())
     checks["stems break only where u h_eff reaches the breaking load"] = bool(
-        np.all(product[destroyed > 0.0] >= 0.999 * threshold))
+        np.all(product[destroyed > 0.0] >= 0.999 * threshold)
+    )
     far_below = forested & (product < 0.5 * threshold)
     checks["stems far below the breaking load keep their cover"] = bool(
-        np.all(destroyed[far_below] == 0.0))
+        np.all(destroyed[far_below] == 0.0)
+    )
     stats = {
         "breaking_u_h_eff_m2_s": threshold,
         "forested_cells": int(forested.sum()),
@@ -242,25 +278,50 @@ def plot(x, y, dem, cover, results, destroyed, settings):
     }
     fig, axes = plt.subplots(4, 1, figsize=(10, 11), sharex=True)
     axes[0].plot(x, dem[row], color="0.3")
-    axes[0].fill_between(x, dem[row], BOTTOM - 20, where=cover[row] > 0, color="tab:green",
-                         alpha=0.3, label=f"forest, cover {COVER}")
+    axes[0].fill_between(
+        x,
+        dem[row],
+        BOTTOM - 20,
+        where=cover[row] > 0,
+        color="tab:green",
+        alpha=0.3,
+        label=f"forest, cover {COVER}",
+    )
     axes[0].set_ylabel("elevation [m]")
     axes[0].legend(loc="upper right")
-    colors = {"no_forest": "tab:blue", "unbreakable": "tab:orange", "breakable": "tab:green"}
+    colors = {
+        "no_forest": "tab:blue",
+        "unbreakable": "tab:orange",
+        "breakable": "tab:green",
+    }
     for key, label in labels.items():
         r = results[key]
         axes[1].plot(x, r["peak_h"][row], label=label, color=colors[key])
         axes[2].plot(x, r["peak_u"][row], label=label, color=colors[key])
         axes[1].axvline(r["runout"], lw=0.8, ls="--", color=colors[key])
     # the same run beside the forest: the open half of c)
-    axes[1].plot(x, results["breakable"]["peak_h"][open_row], color="0.4", lw=0.9, ls="-.",
-                 label="c) open half")
-    axes[2].plot(x, results["breakable"]["peak_u"][open_row], color="0.4", lw=0.9, ls="-.",
-                 label="c) open half")
+    axes[1].plot(
+        x,
+        results["breakable"]["peak_h"][open_row],
+        color="0.4",
+        lw=0.9,
+        ls="-.",
+        label="c) open half",
+    )
+    axes[2].plot(
+        x,
+        results["breakable"]["peak_u"][open_row],
+        color="0.4",
+        lw=0.9,
+        ls="-.",
+        label="c) open half",
+    )
     axes[1].set_ylabel("peak flow thickness [m]")
     axes[2].set_ylabel("peak velocity [m/s]")
     for key in ("unbreakable", "breakable"):
-        axes[3].plot(x, results[key]["standing"][row], label=labels[key], color=colors[key])
+        axes[3].plot(
+            x, results[key]["standing"][row], label=labels[key], color=colors[key]
+        )
     axes[3].plot(x, cover[row], "k--", lw=0.8, label="initial cover")
     axes[3].set_ylabel("standing cover [-]")
     axes[3].set_xlabel("x [m]")
@@ -268,18 +329,29 @@ def plot(x, y, dem, cover, results, destroyed, settings):
         ax.legend(loc="upper right")
         for xf in FOREST_X:
             ax.axvline(xf, color="tab:green", lw=0.8, ls=":")
-    fig.suptitle(f"Forest model on a parabolic slope (forest half y = {y[row]:.0f} m, open "
-                 f"half y = {y[open_row]:.0f} m, "
-                 f"D = {settings['forest_trunk_diameter']} m, d_c = {settings['forest_crown_diameter']} m)")
+    fig.suptitle(
+        f"Forest model on a parabolic slope (forest half y = {y[row]:.0f} m, open "
+        f"half y = {y[open_row]:.0f} m, "
+        f"D = {settings['forest_trunk_diameter']} m, d_c = {settings['forest_crown_diameter']} m)"
+    )
     fig.tight_layout()
     fig.savefig(OUT_DIR / "forest_parabola_profiles.png", dpi=150)
     plt.close(fig)
 
     fig, ax = plt.subplots(figsize=(10, 3.6))
     extent = (0.0, LENGTH, 0.0, WIDTH)
-    image = ax.imshow(np.where(cover > 0, destroyed, np.nan), origin="lower", extent=extent,
-                      cmap="YlOrBr", vmin=0.0, vmax=1.0, aspect="equal")
-    ax.contour(x, y, results["breakable"]["peak_h"], levels=[0.1], colors="k", linewidths=0.6)
+    image = ax.imshow(
+        np.where(cover > 0, destroyed, np.nan),
+        origin="lower",
+        extent=extent,
+        cmap="YlOrBr",
+        vmin=0.0,
+        vmax=1.0,
+        aspect="equal",
+    )
+    ax.contour(
+        x, y, results["breakable"]["peak_h"], levels=[0.1], colors="k", linewidths=0.6
+    )
     fig.colorbar(image, ax=ax, label="destroyed cover fraction")
     ax.set_xlabel("x [m]")
     ax.set_ylabel("y [m]")
@@ -301,7 +373,8 @@ def export_testcase():
     Image.fromarray(rgba, mode="RGBA").save(out / f"{CASE}.png")
     half = CELL_SIZE / 2.0
     (out / f"{CASE}.aabb").write_text(
-        f"{half:.1f}\n{half:.1f}\n{LENGTH - half:.1f}\n{WIDTH - half:.1f}\n")
+        f"{half:.1f}\n{half:.1f}\n{LENGTH - half:.1f}\n{WIDTH - half:.1f}\n"
+    )
 
     def alpha_png(values, path):
         image = np.zeros((ny, nx, 4), dtype=np.uint8)
@@ -319,13 +392,16 @@ def export_testcase():
     }
     path = REPO_ROOT / "verification" / "forest_parabola_settings.json"
     path.write_text(json.dumps(settings, indent=2) + "\n")
-    print(f"wrote data/avaframe/{CASE}{{.png,.aabb,releaseTexture.png,forestCover.png}} and {path.name}")
+    print(
+        f"wrote data/avaframe/{CASE}{{.png,.aabb,releaseTexture.png,forestCover.png}} and {path.name}"
+    )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--export", action="store_true",
-                        help="also write the live viewer test case")
+    parser.add_argument(
+        "--export", action="store_true", help="also write the live viewer test case"
+    )
     args = parser.parse_args()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     if args.export:
@@ -333,13 +409,18 @@ def main():
 
     x, y, dem, _, cover = build_case()
     settings = dict(SETTINGS)
-    print(f"=== Forest on a parabolic slope: {len(x)} x {len(y)} cells of {CELL_SIZE} m, "
-          f"forest x = {FOREST_X[0]:.0f}..{FOREST_X[1]:.0f} m, cover {COVER}, "
-          f"breaking at u h_eff = {breaking_product(settings):.1f} m^2/s ===")
+    print(
+        f"=== Forest on a parabolic slope: {len(x)} x {len(y)} cells of {CELL_SIZE} m, "
+        f"forest x = {FOREST_X[0]:.0f}..{FOREST_X[1]:.0f} m, cover {COVER}, "
+        f"breaking at u h_eff = {breaking_product(settings):.1f} m^2/s ==="
+    )
     results = {
         "no_forest": run("a) no forest", settings, None),
-        "unbreakable": run("b) unbreakable forest",
-                           {**settings, "forest_modulus_of_rupture": UNBREAKABLE}, cover),
+        "unbreakable": run(
+            "b) unbreakable forest",
+            {**settings, "forest_modulus_of_rupture": UNBREAKABLE},
+            cover,
+        ),
         "breakable": run("c) breakable forest", settings, cover),
         "zero_cover": run("d) zero cover", settings, np.zeros_like(cover)),
     }
@@ -356,10 +437,17 @@ def main():
         "forest_x": FOREST_X,
         "forest_y": FOREST_Y,
         "cover": COVER,
-        "runs": {k: {"runout_x_forest_half": r["runout"], "runout_x_open_half": r["runout_open"],
-                     "steps": r["steps"], "time_s": r["time"],
-                     "stopped": r["stopped"], "max_peak_velocity": float(r["peak_u"].max())}
-                 for k, r in results.items()},
+        "runs": {
+            k: {
+                "runout_x_forest_half": r["runout"],
+                "runout_x_open_half": r["runout_open"],
+                "steps": r["steps"],
+                "time_s": r["time"],
+                "stopped": r["stopped"],
+                "max_peak_velocity": float(r["peak_u"].max()),
+            }
+            for k, r in results.items()
+        },
         "checks": {k: bool(v) for k, v in checks.items()},
         "stats": stats,
     }

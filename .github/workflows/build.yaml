@@ -50,7 +50,7 @@ jobs:
         run: cargo clippy -q -p wasm_bindings --target wasm32-unknown-unknown --all-targets -- -D warnings
 
       - name: Python linting
-        run: pipx run ruff check ./python_module
+        run: pipx run ruff check .
 
       - uses: actions/setup-node@v5
         with:

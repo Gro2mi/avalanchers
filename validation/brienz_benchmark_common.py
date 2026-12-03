@@ -112,13 +112,19 @@ def format_duration(seconds: float) -> str:
     return f"{seconds / 3600:.2f} h"
 
 
-def print_comparison(label: str, seconds: float, paper_runtimes: dict[str, float]) -> None:
+def print_comparison(
+    label: str, seconds: float, paper_runtimes: dict[str, float]
+) -> None:
     """Prints the measured time next to the paper's, with factors relative to avalanchers."""
     print(f"{'Model':<28}{label:>12}{'vs avalanchers':>16}")
     print(f"{'avalanchers (this run)':<28}{format_duration(seconds):>12}{'1.0x':>16}")
     for name, paper_seconds in paper_runtimes.items():
-        print(f"{name:<28}{format_duration(paper_seconds):>12}{paper_seconds / seconds:>15.1f}x")
-    print(f"Note: the paper's times are on an {PAPER_HARDWARE}; avalanchers ran on the adapter above.")
+        print(
+            f"{name:<28}{format_duration(paper_seconds):>12}{paper_seconds / seconds:>15.1f}x"
+        )
+    print(
+        f"Note: the paper's times are on an {PAPER_HARDWARE}; avalanchers ran on the adapter above."
+    )
 
 
 def adapter_description(avalanchers, gpu) -> str:

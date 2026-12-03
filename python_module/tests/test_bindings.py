@@ -114,7 +114,6 @@ def test_simulation_binding_smoke():
     assert elevations.ndim == 1
     assert stopped.ndim == 1
 
-    
     positions_xy = sim.particles_position_xy
     velocities_xy = sim.particles_velocity_xy
 
@@ -251,7 +250,9 @@ def test_evaluate_peak_flow_pressure_threshold():
     unthresholded = sim.evaluate(min_peak_flow_thickness=0.1)
     # rho * v^2 >= p is the same mask as v >= sqrt(p / rho)
     pressure = 0.5 * density * float(velocity.max()) ** 2
-    by_pressure = sim.evaluate(min_peak_flow_thickness=0.1, min_peak_flow_pressure=pressure)
+    by_pressure = sim.evaluate(
+        min_peak_flow_thickness=0.1, min_peak_flow_pressure=pressure
+    )
     by_velocity = sim.evaluate(
         min_peak_flow_thickness=0.1, min_peak_velocity=(pressure / density) ** 0.5
     )
@@ -269,19 +270,23 @@ def test_evaluate_peak_flow_pressure_threshold():
 
 def friction_map_simulation():
     sim = avalanchers.PySimulation.new()
-    sim.create({
-        "sim_model": "dampm-global-cartesian",
-        "friction_model": "voellmy",
-        "friction_coefficient": 0.6,
-        "drag_coefficient": 300.0,
-        "velocity_threshold": 0.0,
-        "no_new_cells_travel": 0.0,
-        "max_time": 3.0,
-        "max_steps": 100_000,
-    })
+    sim.create(
+        {
+            "sim_model": "dampm-global-cartesian",
+            "friction_model": "voellmy",
+            "friction_coefficient": 0.6,
+            "drag_coefficient": 300.0,
+            "velocity_threshold": 0.0,
+            "no_new_cells_travel": 0.0,
+            "max_time": 3.0,
+            "max_steps": 100_000,
+        }
+    )
     n = 48
-    y, x = np.mgrid[:n, :n] * 5.0
-    dem = np.ascontiguousarray((1000.0 - np.tan(np.radians(30.0)) * x).astype(np.float32))
+    _y, x = np.mgrid[:n, :n] * 5.0
+    dem = np.ascontiguousarray(
+        (1000.0 - np.tan(np.radians(30.0)) * x).astype(np.float32)
+    )
     release = np.zeros((n, n), dtype=np.float32)
     release[20:28, 6:14] = 2.0
     sim.set_dem_with_bounds(dem, 5.0, 0.0, n * 5.0, 0.0, n * 5.0, 1.0)
@@ -297,7 +302,9 @@ def test_friction_map_replaces_the_settings_per_cell():
 
     # a uniform low-friction map reaches further than the settings
     sim, shape = friction_map_simulation()
-    sim.set_friction_map(np.full(shape, 0.1, np.float32), np.full(shape, 4000.0, np.float32))
+    sim.set_friction_map(
+        np.full(shape, 0.1, np.float32), np.full(shape, 4000.0, np.float32)
+    )
     sim.store_initial_state()
     sim.run()
     low = sim.peak_flow_thickness.copy()
@@ -347,7 +354,9 @@ def test_gpu_pass_times():
         pytest.skip(f"no timestamp queries: {error}")
     sim.run()
     times = sim.gpu_pass_times
-    assert {"mark_active_tiles", "reset_grid", "p2g", "grid_physics", "g2p"} <= set(times)
+    assert {"mark_active_tiles", "reset_grid", "p2g", "grid_physics", "g2p"} <= set(
+        times
+    )
     assert all(ms >= 0.0 and count > 0 for ms, count in times.values())
     sim.reset_gpu_pass_times()
     assert sim.gpu_pass_times == {}

@@ -12,18 +12,26 @@ from avalanchers import AvalanchersOutput
 
 @pytest.mark.parametrize(
     "model",
-    ["terrain-following", "curvilinear", "mpmdac", "sliding-block", "dampm-global-cartesian"],
+    [
+        "terrain-following",
+        "curvilinear",
+        "mpmdac",
+        "sliding-block",
+        "dampm-global-cartesian",
+    ],
 )
 @pytest.mark.parametrize("batched", [False, True])
 def test_every_simulation_model_saves_3d_travel_length(tmp_path, model, batched):
     sim = avalanchers.PySimulation.new()
-    sim.create({
-        "sim_model": model,
-        "max_steps": 20,
-        "cfl": 0.1,
-        "released_particles_per_cell": 4,
-        "enable_center_of_mass": True,
-    })
+    sim.create(
+        {
+            "sim_model": model,
+            "max_steps": 20,
+            "cfl": 0.1,
+            "released_particles_per_cell": 4,
+            "enable_center_of_mass": True,
+        }
+    )
     x = np.arange(32, dtype=np.float32) * 4.0
     dem = np.ascontiguousarray(
         np.tile(1000.0 + x * np.tan(np.deg2rad(35.0)), (32, 1)), dtype=np.float32
@@ -44,17 +52,31 @@ def test_every_simulation_model_saves_3d_travel_length(tmp_path, model, batched)
     assert np.isfinite(summary["travel_length_2d"])
     assert np.isfinite(summary["travel_length_3d"])
     assert summary["travel_length_3d"] >= summary["travel_length_2d"] - 1e-4
-    for name in ("travel_length_2d", "travel_length_3d", "travel_vertical_drop", "travel_angle"):
+    for name in (
+        "travel_length_2d",
+        "travel_length_3d",
+        "travel_vertical_drop",
+        "travel_angle",
+    ):
         assert summary[name] == pytest.approx(getattr(info, name))
         assert info[name] == pytest.approx(summary[name])
 
     path = str(tmp_path / "run.zarr")
     saved = sim.save(path)
-    scenario = AvalanchersOutput(path).get_site(saved["site"]).get_scenario(saved["scenario"])
+    scenario = (
+        AvalanchersOutput(path).get_site(saved["site"]).get_scenario(saved["scenario"])
+    )
     stored = scenario.dataset
-    for name in ("travel_length_2d", "travel_length_3d", "travel_vertical_drop", "travel_angle"):
+    for name in (
+        "travel_length_2d",
+        "travel_length_3d",
+        "travel_vertical_drop",
+        "travel_angle",
+    ):
         assert stored[name].isel(run=0).item() == pytest.approx(summary[name])
-        assert stored[name].attrs["units"] == ("degrees" if name == "travel_angle" else "m")
+        assert stored[name].attrs["units"] == (
+            "degrees" if name == "travel_angle" else "m"
+        )
     assert "travel_length" not in stored
 
 
@@ -116,8 +138,14 @@ def test_calibration_parameters_enum_normalization():
     assert params["sim_model"] == "mpmdac"
     assert params["friction_model"] == "voellmy-min-shear"
     assert params["constitutive_model"] == "mu-i"
-    assert avalanchers.calibration_parameters({"sim_model": 3})["sim_model"] == "sliding-block"
-    assert avalanchers.calibration_parameters({"sim_model": "block"})["sim_model"] == "sliding-block"
+    assert (
+        avalanchers.calibration_parameters({"sim_model": 3})["sim_model"]
+        == "sliding-block"
+    )
+    assert (
+        avalanchers.calibration_parameters({"sim_model": "block"})["sim_model"]
+        == "sliding-block"
+    )
     assert params["release_fill_method"] == "geodesic"
     assert (
         avalanchers.calibration_parameters({"release_fill_method": "Slope_Weighted"})[
@@ -228,7 +256,9 @@ def test_simulation_save():
     assert_dataarray_shape(ds, "peak_flow_thickness", 87, 70)
     assert_dataarray_shape(ds, "release_area", 87, 70)
     assert ds.sizes["run"] == 2
-    assert np.isclose(ds.release_volume_m3.isel(run=1).item(), 7283.78076171875, atol=0.4)
+    assert np.isclose(
+        ds.release_volume_m3.isel(run=1).item(), 7283.78076171875, atol=0.4
+    )
     assert np.isclose(ds.friction_coefficient.isel(run=1).item(), 0.2)
     assert np.isclose(ds.drag_coefficient.isel(run=1).item(), 2000.0)
     assert ds.released_particles_per_cell.isel(run=1).item() > 0
@@ -242,9 +272,9 @@ def test_simulation_save():
     # The step that stops a run advances the clock without adding a record.
     remaining = ds.simulated_time.isel(run=1).item() - time[-1]
     assert 0 <= remaining <= 1.01 * (time[-1] - time[-2])
-    assert scenario.software_versions[ds.software_version.isel(run=1).item()].startswith(
-        avalanchers.__version__
-    )
+    assert scenario.software_versions[
+        ds.software_version.isel(run=1).item()
+    ].startswith(avalanchers.__version__)
     assert np.issubdtype(ds.created_at.dtype, np.datetime64)
     # x and y are cell centers, so they are spaced by exactly one cell
     assert np.allclose(np.diff(ds.x.values), ds.cell_size.isel(run=1).item())
@@ -311,7 +341,9 @@ def test_runs_are_told_apart_by_their_label(tmp_path):
     assert (first["scenario"], second["scenario"]) == (third["scenario"],) * 2
     assert [first["run"], second["run"], third["run"]] == [0, 1, 2]
 
-    scenario = AvalanchersOutput(path).get_site(first["site"]).get_scenario(first["scenario"])
+    scenario = (
+        AvalanchersOutput(path).get_site(first["site"]).get_scenario(first["scenario"])
+    )
     assert scenario.run_labels == ["cma_best", "predicted", ""]
     assert scenario.labels == ["cma_best", "predicted", ""]
     assert scenario.runs_labeled("predicted") == [1]
@@ -343,7 +375,9 @@ def test_build_info_names_the_commit_written_to_stores(tmp_path):
     assert avalanchers.__git_commit__ == info["git_commit"]
     if info["git_commit"] != "unknown":
         assert len(info["git_commit"]) == 40
-        assert info["software_version"].split("+")[1].startswith(info["git_commit"][:12])
+        assert (
+            info["software_version"].split("+")[1].startswith(info["git_commit"][:12])
+        )
 
     path = str(tmp_path / "build.zarr")
     sim = avalanchers.PySimulation.new()

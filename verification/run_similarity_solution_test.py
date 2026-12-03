@@ -78,18 +78,18 @@ SETTINGS = {
 # ---------------------------------------------------------------------------
 SIMI_SOL_CFG = {
     "grav_acc": 9.81,
-    "l_x": 80.0,          # heap main axis along the slope [m]
-    "l_y": 80.0,          # heap main axis across the slope [m]
-    "rel_th": 4.0,        # release thickness at the heap center [m]
-    "zeta": 35.0,         # plane inclination [deg] (None = measure from DEM)
-    "delta": 25.0,        # bed friction angle [deg] (10 deg excess over zeta)
-    "phi": 25.0,          # internal friction angle [deg]
+    "l_x": 80.0,  # heap main axis along the slope [m]
+    "l_y": 80.0,  # heap main axis across the slope [m]
+    "rel_th": 4.0,  # release thickness at the heap center [m]
+    "zeta": 35.0,  # plane inclination [deg] (None = measure from DEM)
+    "delta": 25.0,  # bed friction angle [deg] (10 deg excess over zeta)
+    "phi": 25.0,  # internal friction angle [deg]
     "flag_earth": False,  # earth pressure coefficients (ini: False)
-    "t_end": 20.0,        # simulated end time [s]
-    "save_interval": 1.0, # field sampling interval [s]
-    "t_save": 15.0,       # time highlighted in the plots [s]
+    "t_end": 20.0,  # simulated end time [s]
+    "save_interval": 1.0,  # field sampling interval [s]
+    "t_save": 15.0,  # time highlighted in the plots [s]
     "relative_error": True,  # ini: relativError = True
-    "scale_coef": 1.02,      # ini: scaleCoef = 1.02
+    "scale_coef": 1.02,  # ini: scaleCoef = 1.02
     "plot_sequence": False,  # ini: plotSequence - per-time-step figures
 }
 
@@ -109,8 +109,9 @@ def build_release(header, cfg):
     cos_z = math.cos(math.radians(cfg["zeta"]))
     x1 = (x_map - xc) / cos_z
     y1 = y_map - yc
-    thickness = cfg["rel_th"] * (1.0 - x1 * x1 / cfg["l_x"] ** 2
-                                 - y1 * y1 / cfg["l_y"] ** 2)
+    thickness = cfg["rel_th"] * (
+        1.0 - x1 * x1 / cfg["l_x"] ** 2 - y1 * y1 / cfg["l_y"] ** 2
+    )
     # zero out sliver thicknesses: the loader counts cells above 1e-3 m while
     # the particle initializer skips cells at or below 0.01 m (see
     # avalanchers_ana1_tests.py)
@@ -141,16 +142,24 @@ def run_simulation(settings, cfg):
     sim.create(settings)
     dem = np.asarray(sim.dem, dtype=float)
     xmin, xmax, ymin, ymax = (float(v) for v in sim.dem_bounds)
-    header = {"cellsize": float(sim.cell_size), "ncols": dem.shape[1],
-              "nrows": dem.shape[0], "xmin": xmin, "xmax": xmax,
-              "ymin": ymin, "ymax": ymax}
+    header = {
+        "cellsize": float(sim.cell_size),
+        "ncols": dem.shape[1],
+        "nrows": dem.shape[0],
+        "xmin": xmin,
+        "xmax": xmax,
+        "ymin": ymin,
+        "ymax": ymax,
+    }
 
     # heap centered at the map origin (the similarity solution's frame)
     cfg["center"] = (0.0, 0.0)
     measured = measured_plane_angle_deg(dem, header)
     if abs(measured - cfg["zeta"]) > 0.5:
-        print(f"WARNING: DEM slope is {measured:.2f} deg, config says "
-              f"{cfg['zeta']:.2f} deg - using the DEM angle")
+        print(
+            f"WARNING: DEM slope is {measured:.2f} deg, config says "
+            f"{cfg['zeta']:.2f} deg - using the DEM angle"
+        )
         cfg["zeta"] = measured
     settings["friction_coefficient"] = math.tan(math.radians(cfg["delta"]))
     mu = settings["friction_coefficient"]
@@ -158,29 +167,43 @@ def run_simulation(settings, cfg):
     release, _, _ = build_release(header, cfg)
     sim.set_release_areas(np.ascontiguousarray(release.astype(np.float32)))
 
-    sim_name = "%s_%s_%s_delta%g" % (pathlib.Path(settings["dem_path"]).stem,
-                                     settings["sim_model"],
-                                     settings["friction_model"],
-                                     cfg["delta"])
+    sim_name = "{}_{}_{}_delta{:g}".format(
+        pathlib.Path(settings["dem_path"]).stem,
+        settings["sim_model"],
+        settings["friction_model"],
+        cfg["delta"],
+    )
     if cfg["flag_earth"]:
         sim_name += "_earth"
     print(f"=== Similarity solution test (Hutter et al. 1993) - {sim_name} ===")
     print(f"DEM: {settings['dem_path']}")
-    print(f"plane {cfg['zeta']:.2f} deg, bed friction {cfg['delta']:.2f} deg "
-          f"(mu={mu:.6f}), L_x={cfg['l_x']} m, L_y={cfg['l_y']} m, "
-          f"relTh={cfg['rel_th']} m, t_end={cfg['t_end']} s")
+    print(
+        f"plane {cfg['zeta']:.2f} deg, bed friction {cfg['delta']:.2f} deg "
+        f"(mu={mu:.6f}), L_x={cfg['l_x']} m, L_y={cfg['l_y']} m, "
+        f"relTh={cfg['rel_th']} m, t_end={cfg['t_end']} s"
+    )
 
     # orientation sanity check: the heap is centered on map (0, 0)
     sim.prepare()
     pos = np.asarray(sim.particles_position_xy, dtype=np.float64)
     pos = pos[np.isfinite(pos).all(axis=1)]
-    print(f"particles: {len(pos)}, heap centroid on map: "
-          f"({pos[:, 0].mean() + xmin:+.1f}, {pos[:, 1].mean() + ymin:+.1f}) m "
-          f"- expected (+0.0, +0.0)")
+    print(
+        f"particles: {len(pos)}, heap centroid on map: "
+        f"({pos[:, 0].mean() + xmin:+.1f}, {pos[:, 1].mean() + ymin:+.1f}) m "
+        f"- expected (+0.0, +0.0)"
+    )
 
-    sol = sst.similarity_solution(cfg["zeta"], cfg["delta"], cfg["phi"],
-                                  cfg["flag_earth"], cfg["l_x"], cfg["l_y"],
-                                  cfg["rel_th"], cfg["grav_acc"], cfg["t_end"])
+    sol = sst.similarity_solution(
+        cfg["zeta"],
+        cfg["delta"],
+        cfg["phi"],
+        cfg["flag_earth"],
+        cfg["l_x"],
+        cfg["l_y"],
+        cfg["rel_th"],
+        cfg["grav_acc"],
+        cfg["t_end"],
+    )
 
     density = settings["density"]
     cs = header["cellsize"]
@@ -194,32 +217,71 @@ def run_simulation(settings, cfg):
     surface_velocity = settings["sim_model"].lower() in sst.SURFACE_VELOCITY_MODELS
     three_d = sst.is_three_d(settings["sim_model"])
     if three_d:
-        print("DAMPM global model: momentum compared in x, y AND z "
-              "(grid_momentum + grid_momentum_z)")
+        print(
+            "DAMPM global model: momentum compared in x, y AND z "
+            "(grid_momentum + grid_momentum_z)"
+        )
 
-    samples = {"t": [], "h": [], "u": [], "v": [], "vx": [], "vy": [], "speed": [],
-               "vz": [] if three_d else None}
-    errors = {k: [] for k in ("h_l2", "h_l2rel", "h_lmax", "h_lmaxrel",
-                              "vh_l2", "vh_l2rel", "vh_lmax", "vh_lmaxrel",
-                              "vhz_l2", "vhz_l2rel", "vhz_lmax", "vhz_lmaxrel")}
-    save_times = sorted({min(t, cfg["t_end"]) for t in np.arange(
-        cfg["save_interval"], cfg["t_end"] + 1e-6, cfg["save_interval"])})
+    samples = {
+        "t": [],
+        "h": [],
+        "u": [],
+        "v": [],
+        "vx": [],
+        "vy": [],
+        "speed": [],
+        "vz": [] if three_d else None,
+    }
+    errors = {
+        k: []
+        for k in (
+            "h_l2",
+            "h_l2rel",
+            "h_lmax",
+            "h_lmaxrel",
+            "vh_l2",
+            "vh_l2rel",
+            "vh_lmax",
+            "vh_lmaxrel",
+            "vhz_l2",
+            "vhz_l2rel",
+            "vhz_lmax",
+            "vhz_lmaxrel",
+        )
+    }
+    save_times = sorted(
+        {
+            min(t, cfg["t_end"])
+            for t in np.arange(
+                cfg["save_interval"], cfg["t_end"] + 1e-6, cfg["save_interval"]
+            )
+        }
+    )
 
     def record(info):
         """Sample the grid fields, compare to the analytic solution."""
         t = info.grid_elapsed_time
-        field = sst.fields_from_grid(sim, dem.shape, cs, density, jac,
-                                     surface_velocity, three_d)
+        field = sst.fields_from_grid(
+            sim, dem.shape, cs, density, jac, surface_velocity, three_d
+        )
         samples["t"].append(t)
         for key in ("h", "u", "v", "vx", "vy", "speed", "vz"):
             if samples[key] is not None:
                 samples[key].append(field[key])
         h = field["h"]
-        h_ana = sst.similarity_fields(sol, t, x1_grid, y1_grid, cfg["l_x"],
-                                      cfg["l_y"], cfg["rel_th"], cfg["zeta"],
-                                      cfg["delta"], cfg["grav_acc"])
-        h_l2, h_l2rel, h_lmax, h_lmaxrel = sst.norm_l2_scal(
-            h_ana["h"], h, cs, cos_z)
+        h_ana = sst.similarity_fields(
+            sol,
+            t,
+            x1_grid,
+            y1_grid,
+            cfg["l_x"],
+            cfg["l_y"],
+            cfg["rel_th"],
+            cfg["zeta"],
+            cfg["delta"],
+            cfg["grav_acc"],
+        )
+        h_l2, h_l2rel, h_lmax, h_lmaxrel = sst.norm_l2_scal(h_ana["h"], h, cs, cos_z)
         if three_d:
             # full Cartesian momentum vector (AvaFrame normL2Vect with fz)
             vh_ana = tuple(h_ana["h"] * h_ana[k] for k in ("vx", "vy", "vz"))
@@ -231,83 +293,132 @@ def run_simulation(settings, cfg):
             vh_ana = (h_ana["h"] * h_ana["u"], h_ana["h"] * h_ana["v"])
             vh_sim = (h * field["u"], h * field["v"])
             vhz = (float("nan"),) * 4
-        vh_l2, vh_l2rel, vh_lmax, vh_lmaxrel = sst.norm_l2_vect(vh_ana, vh_sim, cs, cos_z)
-        for key, value in zip(errors, (h_l2, h_l2rel, h_lmax, h_lmaxrel,
-                                       vh_l2, vh_l2rel, vh_lmax, vh_lmaxrel) + tuple(vhz)):
+        vh_l2, vh_l2rel, vh_lmax, vh_lmaxrel = sst.norm_l2_vect(
+            vh_ana, vh_sim, cs, cos_z
+        )
+        for key, value in zip(
+            errors,
+            (h_l2, h_l2rel, h_lmax, h_lmaxrel, vh_l2, vh_l2rel, vh_lmax, vh_lmaxrel)
+            + tuple(vhz),
+        ):
             errors[key].append(value)
         total_h = float(np.nansum(h))
-        x_com_sim = float(np.nansum(h * x_map) / total_h) if total_h > 0 else float("nan")
-        return (t, h_l2rel, h_lmaxrel, vh_l2rel, vh_lmaxrel, vhz[1], x_com_sim,
-                h_ana["x_center"])
+        x_com_sim = (
+            float(np.nansum(h * x_map) / total_h) if total_h > 0 else float("nan")
+        )
+        return (
+            t,
+            h_l2rel,
+            h_lmaxrel,
+            vh_l2rel,
+            vh_lmaxrel,
+            vhz[1],
+            x_com_sim,
+            h_ana["x_center"],
+        )
 
     info = sim.run_n_steps(1)
-    first = sst.fields_from_grid(sim, dem.shape, cs, density, jac, surface_velocity,
-                                 three_d)
+    first = sst.fields_from_grid(
+        sim, dem.shape, cs, density, jac, surface_velocity, three_d
+    )
     sst.check_grid_mass_consistency(
-        sim, first["mass"], np.asarray(sim.particles_mass, dtype=np.float64))
+        sim, first["mass"], np.asarray(sim.particles_mass, dtype=np.float64)
+    )
     last_step = -1
     idx_time = 0
 
     print()
-    print(f"{'t [s]':>6} {'steps':>6} {'hL2rel':>10} {'hLMaxrel':>10} "
-          f"{'huL2rel':>10} {'huLMaxrel':>10}"
-          + (f" {'huzL2rel':>10}" if three_d else "")
-          + f" {'xCom sim/ana [m]':>20}")
+    print(
+        f"{'t [s]':>6} {'steps':>6} {'hL2rel':>10} {'hLMaxrel':>10} "
+        f"{'huL2rel':>10} {'huLMaxrel':>10}"
+        + (f" {'huzL2rel':>10}" if three_d else "")
+        + f" {'xCom sim/ana [m]':>20}"
+    )
     while idx_time < len(save_times) and info.timestep != last_step:
         last_step = info.timestep
-        while idx_time < len(save_times) and info.grid_elapsed_time >= save_times[idx_time] - 1e-6:
-            t, h_l2r, h_lmaxr, vh_l2r, vh_lmaxr, vhz_l2r, x_com_sim, x_com_ana = record(info)
-            print(f"{t:6.2f} {info.timestep:6d} {h_l2r:10.4f} {h_lmaxr:10.4f} "
-                  f"{vh_l2r:10.4f} {vh_lmaxr:10.4f}"
-                  + (f" {vhz_l2r:10.4f}" if three_d else "")
-                  + f" {x_com_sim:9.1f}/{x_com_ana:<9.1f}")
+        while (
+            idx_time < len(save_times)
+            and info.grid_elapsed_time >= save_times[idx_time] - 1e-6
+        ):
+            t, h_l2r, h_lmaxr, vh_l2r, vh_lmaxr, vhz_l2r, x_com_sim, x_com_ana = record(
+                info
+            )
+            print(
+                f"{t:6.2f} {info.timestep:6d} {h_l2r:10.4f} {h_lmaxr:10.4f} "
+                f"{vh_l2r:10.4f} {vh_lmaxr:10.4f}"
+                + (f" {vhz_l2r:10.4f}" if three_d else "")
+                + f" {x_com_sim:9.1f}/{x_com_ana:<9.1f}"
+            )
             idx_time += 1
         if idx_time >= len(save_times):
             break
         info = sim.run_n_steps(BATCH_STEPS)
 
     if not samples["t"]:
-        print(f"WARNING: no samples were taken - the simulation stopped at "
-              f"t={info.elapsed_time:.2f} s before reaching the first save "
-              f"time of {save_times[0]:.2f} s")
+        print(
+            f"WARNING: no samples were taken - the simulation stopped at "
+            f"t={info.elapsed_time:.2f} s before reaching the first save "
+            f"time of {save_times[0]:.2f} s"
+        )
     samples["t"] = np.asarray(samples["t"])
     for key in ("h", "u", "v", "vx", "vy", "speed", "vz"):
         if samples[key] is not None:
             samples[key] = np.asarray(samples[key])
-    for key in errors:
-        errors[key] = np.asarray(errors[key])
-    print(f"\nstopped after {info.timestep} steps, t = {info.elapsed_time:.2f} s "
-          f"({len(samples['t'])} field samples)")
+    for key, value in errors.items():
+        errors[key] = np.asarray(value)
+    print(
+        f"\nstopped after {info.timestep} steps, t = {info.elapsed_time:.2f} s "
+        f"({len(samples['t'])} field samples)"
+    )
     return sim, dem, header, samples, errors, sim_name
 
 
 def main():
     parser = argparse.ArgumentParser(description="avalanchers similarity solution test")
-    parser.add_argument("--t-end", type=float, default=None,
-                        help="simulated end time in seconds (default: cfg t_end)")
-    parser.add_argument("--save-interval", type=float, default=None,
-                        help="field sampling interval in seconds")
-    parser.add_argument("--delta", type=float, default=None,
-                        help="bed friction angle in degrees")
+    parser.add_argument(
+        "--t-end",
+        type=float,
+        default=None,
+        help="simulated end time in seconds (default: cfg t_end)",
+    )
+    parser.add_argument(
+        "--save-interval",
+        type=float,
+        default=None,
+        help="field sampling interval in seconds",
+    )
+    parser.add_argument(
+        "--delta", type=float, default=None, help="bed friction angle in degrees"
+    )
     parser.add_argument("--max-steps", type=int, default=None)
     from cli_args import add_particles_per_cell_argument
+
     add_particles_per_cell_argument(parser)
-    parser.add_argument("--sim-model", default=None,
-                        help="curvilinear | terrain-following | dampm-global-cartesian | mpmdac")
-    parser.add_argument("--earth-pressure", action="store_true",
-                        help="Savage-Hutter earth pressure coefficients in the "
-                             "analytic solution and the simulation")
+    parser.add_argument(
+        "--sim-model",
+        default=None,
+        help="curvilinear | terrain-following | dampm-global-cartesian | mpmdac",
+    )
+    parser.add_argument(
+        "--earth-pressure",
+        action="store_true",
+        help="Savage-Hutter earth pressure coefficients in the "
+        "analytic solution and the simulation",
+    )
     parser.add_argument("--out-dir", default=str(OUTPUT_DIR))
     parser.add_argument("--gpu", default=None, help="GPU name substring to select")
-    parser.add_argument("--plot-sequence", action="store_true",
-                        help="save profile + contour comparison figures at "
-                             "every save time")
+    parser.add_argument(
+        "--plot-sequence",
+        action="store_true",
+        help="save profile + contour comparison figures at every save time",
+    )
     parser.add_argument("--show", action="store_true", help="open the plot windows")
     args = parser.parse_args()
 
     # headless backend unless an interactive window was requested
     if not args.show:
         import matplotlib
+
         matplotlib.use("Agg")
 
     settings = dict(SETTINGS)
@@ -334,14 +445,16 @@ def main():
 
     import similarity_solution_test as sst
 
-    sim, dem, header, samples, errors, sim_name = run_simulation(settings, cfg)
+    _sim, _dem, header, samples, errors, sim_name = run_simulation(settings, cfg)
     if len(samples["t"]) == 0:
         raise RuntimeError("no field samples - nothing to plot")
 
     relative = cfg["relative_error"]
     suffix = "rel" if relative else ""
-    plot_errors = {key: errors[key + suffix] for key in
-                   ("h_l2", "h_lmax", "vh_l2", "vh_lmax", "vhz_l2", "vhz_lmax")}
+    plot_errors = {
+        key: errors[key + suffix]
+        for key in ("h_l2", "h_lmax", "vh_l2", "vh_lmax", "vhz_l2", "vhz_lmax")
+    }
     err_h, err_h_max = plot_errors["h_l2"], plot_errors["h_lmax"]
     err_vh, err_vh_max = plot_errors["vh_l2"], plot_errors["vh_lmax"]
     three_d = sst.is_three_d(settings["sim_model"])
@@ -356,22 +469,41 @@ def main():
     y1_grid = y_map - cfg["center"][1]
 
     out_dir = pathlib.Path(args.out_dir) / "pics"
-    sol = sst.similarity_solution(cfg["zeta"], cfg["delta"], cfg["phi"],
-                                  cfg["flag_earth"], cfg["l_x"], cfg["l_y"],
-                                  cfg["rel_th"], cfg["grav_acc"], cfg["t_end"])
-    i_save = int(min(np.searchsorted(samples["t"], cfg["t_save"]),
-                     len(samples["t"]) - 1))
+    sol = sst.similarity_solution(
+        cfg["zeta"],
+        cfg["delta"],
+        cfg["phi"],
+        cfg["flag_earth"],
+        cfg["l_x"],
+        cfg["l_y"],
+        cfg["rel_th"],
+        cfg["grav_acc"],
+        cfg["t_end"],
+    )
+    i_save = int(
+        min(np.searchsorted(samples["t"], cfg["t_save"]), len(samples["t"]) - 1)
+    )
     t_plot = samples["t"][i_save]
 
     def analytic_at(t):
-        return sst.similarity_fields(sol, t, x1_grid, y1_grid, cfg["l_x"],
-                                     cfg["l_y"], cfg["rel_th"], cfg["zeta"],
-                                     cfg["delta"], cfg["grav_acc"])
+        return sst.similarity_fields(
+            sol,
+            t,
+            x1_grid,
+            y1_grid,
+            cfg["l_x"],
+            cfg["l_y"],
+            cfg["rel_th"],
+            cfg["zeta"],
+            cfg["delta"],
+            cfg["grav_acc"],
+        )
 
     field = sst.sample_field(samples, i_save)
     h_ana = analytic_at(t_plot)
-    limits = sst.get_plot_limits(field, cfg["center"][0], cfg["center"][1],
-                                 header, cfg["scale_coef"])
+    limits = sst.get_plot_limits(
+        field, cfg["center"][0], cfg["center"][1], header, cfg["scale_coef"]
+    )
 
     if cfg["plot_sequence"]:
         contour_pngs = []
@@ -379,31 +511,60 @@ def main():
         for i, t in enumerate(samples["t"]):
             field_i = sst.sample_field(samples, i)
             h_ana_i = analytic_at(t)
-            limits_i = sst.get_plot_limits(field_i, cfg["center"][0], cfg["center"][1],
-                                           header, cfg["scale_coef"])
-            profile_pngs.append(sst.plot_profile_comparison(
-                header, field_i, h_ana_i, limits_i, t, sim_name, out_dir))
-            contour_pngs.append(sst.plot_contour_comparison(
-                header, field_i["h"], h_ana_i, limits_i, t, sim_name, out_dir))
+            limits_i = sst.get_plot_limits(
+                field_i, cfg["center"][0], cfg["center"][1], header, cfg["scale_coef"]
+            )
+            profile_pngs.append(
+                sst.plot_profile_comparison(
+                    header, field_i, h_ana_i, limits_i, t, sim_name, out_dir
+                )
+            )
+            contour_pngs.append(
+                sst.plot_contour_comparison(
+                    header, field_i["h"], h_ana_i, limits_i, t, sim_name, out_dir
+                )
+            )
         # animated sequences: the analytic heap slides and spreads
         sst.assemble_gif(contour_pngs, out_dir / (sim_name + "_contours.gif"))
         sst.assemble_gif(profile_pngs, out_dir / (sim_name + "_profiles.gif"))
 
-    sst.plot_simi_sol_summary(header, field, h_ana, limits, plot_errors,
-                              samples["t"], t_plot, cfg, sim_name, settings,
-                              out_dir)
-    sst.plot_thesis_figures(header, samples, analytic_at, errors, cfg["t_save"],
-                            cfg["center"][1], out_dir, three_d, cfg["scale_coef"])
+    sst.plot_simi_sol_summary(
+        header,
+        field,
+        h_ana,
+        limits,
+        plot_errors,
+        samples["t"],
+        t_plot,
+        cfg,
+        sim_name,
+        settings,
+        out_dir,
+    )
+    sst.plot_thesis_figures(
+        header,
+        samples,
+        analytic_at,
+        errors,
+        cfg["t_save"],
+        cfg["center"][1],
+        out_dir,
+        three_d,
+        cfg["scale_coef"],
+    )
 
     print()
-    print(f"errors at t = {t_plot:.2f} s "
-          f"({'relative' if relative else 'absolute'}):")
+    print(f"errors at t = {t_plot:.2f} s ({'relative' if relative else 'absolute'}):")
     print(f"h  L2 : {err_h[i_save]:.4f}   h  LMax : {err_h_max[i_save]:.4f}")
-    print(f"hu L2 : {err_vh[i_save]:.4f}   hu LMax : {err_vh_max[i_save]:.4f}"
-          + ("  (3D vector norm)" if three_d else "  (in-plane norm)"))
+    print(
+        f"hu L2 : {err_vh[i_save]:.4f}   hu LMax : {err_vh_max[i_save]:.4f}"
+        + ("  (3D vector norm)" if three_d else "  (in-plane norm)")
+    )
     if three_d:
-        print(f"huz L2: {plot_errors['vhz_l2'][i_save]:.4f}   "
-              f"huz LMax: {plot_errors['vhz_lmax'][i_save]:.4f}")
+        print(
+            f"huz L2: {plot_errors['vhz_l2'][i_save]:.4f}   "
+            f"huz LMax: {plot_errors['vhz_lmax'][i_save]:.4f}"
+        )
     return samples, errors
 
 

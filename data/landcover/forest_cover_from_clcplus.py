@@ -57,8 +57,8 @@ def target_grid(args):
     if not (args.bounds and args.cell_size and args.epsg):
         sys.exit("pass --reference, or --bounds, --cell-size and --epsg")
     xmin, ymin, xmax, ymax = args.bounds
-    width = int(round((xmax - xmin) / args.cell_size))
-    height = int(round((ymax - ymin) / args.cell_size))
+    width = round((xmax - xmin) / args.cell_size)
+    height = round((ymax - ymin) / args.cell_size)
     transform = from_origin(xmin, ymax, args.cell_size, args.cell_size)
     return CRS.from_epsg(args.epsg), transform, width, height
 
@@ -68,8 +68,8 @@ def tiles_for_bounds(archive, bounds_3035):
     xmin, ymin, xmax, ymax = bounds_3035
     wanted = {
         (e, n)
-        for e in range(int(xmin // TILE_SIZE), int(math.floor(xmax / TILE_SIZE)) + 1)
-        for n in range(int(ymin // TILE_SIZE), int(math.floor(ymax / TILE_SIZE)) + 1)
+        for e in range(int(xmin // TILE_SIZE), math.floor(xmax / TILE_SIZE) + 1)
+        for n in range(int(ymin // TILE_SIZE), math.floor(ymax / TILE_SIZE) + 1)
     }
     paths = []
     with zipfile.ZipFile(archive) as outer:
@@ -81,7 +81,9 @@ def tiles_for_bounds(archive, bounds_3035):
                 with zipfile.ZipFile(outer.open(name)) as inner:
                     tifs = [n for n in inner.namelist() if n.lower().endswith(".tif")]
                 for tif in tifs:
-                    paths.append(f"/vsizip/{{/vsizip/{archive.resolve().as_posix()}/{name}}}/{tif}")
+                    paths.append(
+                        f"/vsizip/{{/vsizip/{archive.resolve().as_posix()}/{name}}}/{tif}"
+                    )
             elif name.lower().endswith(".tif"):
                 paths.append(f"/vsizip/{archive.resolve().as_posix()}/{name}")
     return paths
@@ -92,7 +94,9 @@ def tree_cover(args):
     left, top = transform.c, transform.f
     right = left + transform.a * width
     bottom = top + transform.e * height
-    bounds_3035 = transform_bounds(crs, CLCPLUS_CRS, left, bottom, right, top, densify_pts=21)
+    bounds_3035 = transform_bounds(
+        crs, CLCPLUS_CRS, left, bottom, right, top, densify_pts=21
+    )
     tiles = tiles_for_bounds(Path(args.archive), bounds_3035)
     if not tiles:
         sys.exit(f"no CLCplus tile of {args.archive} covers the target grid")
@@ -101,16 +105,26 @@ def tree_cover(args):
     margin = 50.0
     for tile in tiles:
         with rasterio.open(tile) as src:
-            window = window_from_bounds(
-                bounds_3035[0] - margin, bounds_3035[1] - margin,
-                bounds_3035[2] + margin, bounds_3035[3] + margin,
-                transform=src.transform,
-            ).round_offsets().round_lengths()
-            window = window.intersection(rasterio.windows.Window(0, 0, src.width, src.height))
+            window = (
+                window_from_bounds(
+                    bounds_3035[0] - margin,
+                    bounds_3035[1] - margin,
+                    bounds_3035[2] + margin,
+                    bounds_3035[3] + margin,
+                    transform=src.transform,
+                )
+                .round_offsets()
+                .round_lengths()
+            )
+            window = window.intersection(
+                rasterio.windows.Window(0, 0, src.width, src.height)
+            )
             classes = src.read(1, window=window)
             mask = np.isin(classes, TREE_CLASSES).astype(np.float32)
             mask[np.isin(classes, INVALID_CLASSES)] = np.nan
-            print(f"{tile.rsplit('/', 1)[-1]}: {np.nanmean(mask):.1%} trees in the window")
+            print(
+                f"{tile.rsplit('/', 1)[-1]}: {np.nanmean(mask):.1%} trees in the window"
+            )
             reproject(
                 source=mask,
                 destination=cover,
@@ -131,37 +145,58 @@ def tree_cover(args):
         valid = np.isfinite(cover)
         weights = gaussian_filter(valid.astype(np.float32), sigma)
         smoothed = gaussian_filter(np.where(valid, cover, 0.0), sigma)
-        cover = np.where(valid, smoothed / np.maximum(weights, 1e-6), np.nan).astype(np.float32)
+        cover = np.where(valid, smoothed / np.maximum(weights, 1e-6), np.nan).astype(
+            np.float32
+        )
 
     missing = ~np.isfinite(cover)
     if missing.any():
-        print(f"{missing.mean():.1%} of the cells have no land cover data; their cover is 0")
+        print(
+            f"{missing.mean():.1%} of the cells have no land cover data; their cover is 0"
+        )
     cover[missing] = 0.0
     return np.clip(cover, 0.0, 1.0), crs, transform
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--archive", default=str(DEFAULT_ARCHIVE), help="CLCplus download zip")
+    parser.add_argument(
+        "--archive", default=str(DEFAULT_ARCHIVE), help="CLCplus download zip"
+    )
     parser.add_argument("--reference", help="DEM whose grid the cover gets (.tif/.asc)")
     parser.add_argument("--epsg", type=int, help="CRS of the target grid")
-    parser.add_argument("--bounds", type=float, nargs=4, metavar=("XMIN", "YMIN", "XMAX", "YMAX"))
+    parser.add_argument(
+        "--bounds", type=float, nargs=4, metavar=("XMIN", "YMIN", "XMAX", "YMAX")
+    )
     parser.add_argument("--cell-size", type=float)
-    parser.add_argument("--smoothing", type=float, default=10.0,
-                        help="Gaussian smoothing width (m) of the cover; 0 disables")
+    parser.add_argument(
+        "--smoothing",
+        type=float,
+        default=10.0,
+        help="Gaussian smoothing width (m) of the cover; 0 disables",
+    )
     parser.add_argument("--output", required=True, help="cover raster (.tif or .asc)")
     args = parser.parse_args()
 
     cover, crs, transform = tree_cover(args)
     driver = "AAIGrid" if args.output.lower().endswith(".asc") else "GTiff"
-    profile = dict(driver=driver, width=cover.shape[1], height=cover.shape[0], count=1,
-                   dtype="float32", crs=crs, transform=transform)
+    profile = {
+        "driver": driver,
+        "width": cover.shape[1],
+        "height": cover.shape[0],
+        "count": 1,
+        "dtype": "float32",
+        "crs": crs,
+        "transform": transform,
+    }
     if driver == "GTiff":
         profile["compress"] = "lzw"
     with rasterio.open(args.output, "w", **profile) as dst:
         dst.write(cover, 1)
-    print(f"wrote {args.output}: {cover.shape[1]}x{cover.shape[0]} cells, "
-          f"mean cover {cover.mean():.2f}, forested (>0.5) {np.mean(cover > 0.5):.1%}")
+    print(
+        f"wrote {args.output}: {cover.shape[1]}x{cover.shape[0]} cells, "
+        f"mean cover {cover.mean():.2f}, forested (>0.5) {np.mean(cover > 0.5):.1%}"
+    )
 
 
 if __name__ == "__main__":

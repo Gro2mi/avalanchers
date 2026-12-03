@@ -26,7 +26,6 @@ Usage:
 """
 
 import argparse
-import math
 import pathlib
 
 import numpy as np
@@ -74,7 +73,7 @@ ROTATION_TEST_CFG = {
     "shiftedAlphaLine": False,
     "plotScor": False,
     # cross sections perpendicular to the reference center-of-mass path
-    "resample_distance_cells": 3.0,   # path resampling [cells]
+    "resample_distance_cells": 3.0,  # path resampling [cells]
     "cross_section_step_cells": 1.0,  # sampling step across the path [cells]
     "cross_section_half_width_cells": 40.0,  # half width of the sections [cells]
     "peak_flow_thickness_threshold": 0.1,
@@ -147,16 +146,26 @@ def finish_simulation(sim, save_steps):
 
 def main():
     parser = argparse.ArgumentParser(description="avalanchers rotation test")
-    parser.add_argument("--angles", type=float, nargs="+", default=None,
-                        help="grid rotation angles in degrees; the first is "
-                             "the reference (default: %(default)s)")
+    parser.add_argument(
+        "--angles",
+        type=float,
+        nargs="+",
+        default=None,
+        help="grid rotation angles in degrees; the first is "
+        "the reference (default: %(default)s)",
+    )
     parser.add_argument("--dem", default=str(BASE_DEM), help="base DEM path")
-    parser.add_argument("--release", default=str(BASE_RELEASE),
-                        help="base release thickness raster path")
-    parser.add_argument("--mu", type=float, default=None,
-                        help="Coulomb friction coefficient")
+    parser.add_argument(
+        "--release",
+        default=str(BASE_RELEASE),
+        help="base release thickness raster path",
+    )
+    parser.add_argument(
+        "--mu", type=float, default=None, help="Coulomb friction coefficient"
+    )
     parser.add_argument("--max-steps", type=int, default=None)
     from cli_args import add_particles_per_cell_argument
+
     add_particles_per_cell_argument(parser)
     parser.add_argument("--save-steps", type=int, default=None)
     parser.add_argument("--out-dir", default=str(OUTPUT_DIR))
@@ -167,6 +176,7 @@ def main():
     # headless backend unless an interactive window was requested
     if not args.show:
         import matplotlib
+
         matplotlib.use("Agg")
 
     settings = dict(SETTINGS)
@@ -190,39 +200,59 @@ def main():
     h0 = float(np.median(release[release > 0]))
     out_dir = pathlib.Path(args.out_dir)
     pics = out_dir / "pics"
-    sim_name = "%s_%s_%s_mu%g" % (pathlib.Path(args.dem).stem,
-                                  SETTINGS["sim_model"],
-                                  SETTINGS["friction_model"], mu)
+    sim_name = "{}_{}_{}_mu{:g}".format(
+        pathlib.Path(args.dem).stem,
+        SETTINGS["sim_model"],
+        SETTINGS["friction_model"],
+        mu,
+    )
 
     print(f"=== Rotation test - {sim_name} ===")
     print(f"base DEM: {args.dem}")
-    print(f"rotations {rotations} deg (first = reference), "
-          f"mu={mu}, h0={h0:.2f} m, cell size {cs} m")
+    print(
+        f"rotations {rotations} deg (first = reference), "
+        f"mu={mu}, h0={h0:.2f} m, cell size {cs} m"
+    )
 
     # half width / resampling of the cross sections along the reference path
-    half_width = min(ROTATION_TEST_CFG["cross_section_half_width_cells"] * cs,
-                     min(header["nrows"], header["ncols"]) * cs / 2.0)
+    half_width = min(
+        ROTATION_TEST_CFG["cross_section_half_width_cells"] * cs,
+        min(header["nrows"], header["ncols"]) * cs / 2.0,
+    )
     ds = ROTATION_TEST_CFG["resample_distance_cells"] * cs
     step = ROTATION_TEST_CFG["cross_section_step_cells"] * cs
 
     results = []
-    fields = {}       # per angle: native-frame peak fields {"pfv", "pft"}
-    back = {}         # per angle: peak fields rotated into the reference frame
-    profiles = {}     # per angle: center-of-mass path in the run's own frame
+    fields = {}  # per angle: native-frame peak fields {"pfv", "pft"}
+    back = {}  # per angle: peak fields rotated into the reference frame
+    profiles = {}  # per angle: center-of-mass path in the run's own frame
     ref_path = None
     for angle in rotations:
         print(f"\n--- rotation {angle:g} deg ---")
-        dem_rot = dem["rasterData"] if angle == 0 else \
-            rotation_test.rotate_raster(dem["rasterData"], angle, cval=np.nan)
-        rel_rot = release if angle == 0 else \
-            rotation_test.clean_rotated_release(
-                rotation_test.rotate_raster(release, angle), h0)
+        dem_rot = (
+            dem["rasterData"]
+            if angle == 0
+            else rotation_test.rotate_raster(dem["rasterData"], angle, cval=np.nan)
+        )
+        rel_rot = (
+            release
+            if angle == 0
+            else rotation_test.clean_rotated_release(
+                rotation_test.rotate_raster(release, angle), h0
+            )
+        )
 
         sim = avalanchers.PySimulation.new()
         sim.create({k: v for k, v in settings.items()})
         sim.set_dem_with_bounds(
             np.ascontiguousarray(dem_rot.astype(np.float32)),
-            cs, header["xmin"], header["xmax"], header["ymin"], header["ymax"], 1.0)
+            cs,
+            header["xmin"],
+            header["xmax"],
+            header["ymin"],
+            header["ymax"],
+            1.0,
+        )
         sim.set_release_areas(np.ascontiguousarray(rel_rot.astype(np.float32)))
         dem_dict = {
             "rasterData": np.asarray(sim.dem, dtype=float),
@@ -232,14 +262,23 @@ def main():
         final_info = finish_simulation(sim, save_steps)
         if final_info is not None:
             info = final_info
-        print(f"finished at step {info.timestep}, t = {info.elapsed_time:.2f} s "
-              f"({len(profile['s'])} path samples)")
+        print(
+            f"finished at step {info.timestep}, t = {info.elapsed_time:.2f} s "
+            f"({len(profile['s'])} path samples)"
+        )
 
         # energy line analysis + figure in the sim's own frame
         result, _plot = energy_line_test.generate_energy_plot(
-            profile, dem_dict, {"pfv": np.asarray(sim.peak_velocity, dtype=float)},
-            ROTATION_TEST_CFG, g=ROTATION_TEST_CFG["g"], mu=mu,
-            sim_name="rot%g_%s" % (angle, sim_name), out_dir=pics, show=args.show)
+            profile,
+            dem_dict,
+            {"pfv": np.asarray(sim.peak_velocity, dtype=float)},
+            ROTATION_TEST_CFG,
+            g=ROTATION_TEST_CFG["g"],
+            mu=mu,
+            sim_name=f"rot{angle:g}_{sim_name}",
+            out_dir=pics,
+            show=args.show,
+        )
 
         fields[angle] = {
             "pfv": np.asarray(sim.peak_velocity, dtype=float),
@@ -247,29 +286,39 @@ def main():
         }
         # rotate the peak fields back into the reference frame
         back[angle] = {
-            "pfv": fields[angle]["pfv"] if angle == 0 else
-            rotation_test.rotate_raster(fields[angle]["pfv"], -angle, cval=np.nan),
-            "pft": fields[angle]["pft"] if angle == 0 else
-            rotation_test.rotate_raster(fields[angle]["pft"], -angle, cval=np.nan),
+            "pfv": fields[angle]["pfv"]
+            if angle == 0
+            else rotation_test.rotate_raster(fields[angle]["pfv"], -angle, cval=np.nan),
+            "pft": fields[angle]["pft"]
+            if angle == 0
+            else rotation_test.rotate_raster(fields[angle]["pft"], -angle, cval=np.nan),
         }
         profiles[angle] = profile
-        results.append({"angle": angle, "simName": "rot%g" % angle,
-                        **result, "iou": None})
+        results.append(
+            {"angle": angle, "simName": f"rot{angle:g}", **result, "iou": None}
+        )
         if angle == rotations[0]:
             ref_path = (profile["x"], profile["y"])
 
     # cross sections perpendicular to the reference center-of-mass path
-    sections = rotation_test.make_cross_sections(ref_path[0], ref_path[1],
-                                                 step, half_width, ds)
+    sections = rotation_test.make_cross_sections(
+        ref_path[0], ref_path[1], step, half_width, ds
+    )
     stats_per_angle = {}
     masks = {}
     ref_mask = None
     for angle in rotations:
         stats_per_angle[angle] = {
-            "pfv": rotation_test.cross_section_stats(back[angle]["pfv"], header, sections),
-            "pft": rotation_test.cross_section_stats(back[angle]["pft"], header, sections),
+            "pfv": rotation_test.cross_section_stats(
+                back[angle]["pfv"], header, sections
+            ),
+            "pft": rotation_test.cross_section_stats(
+                back[angle]["pft"], header, sections
+            ),
         }
-        masks[angle] = back[angle]["pft"] > ROTATION_TEST_CFG["peak_flow_thickness_threshold"]
+        masks[angle] = (
+            back[angle]["pft"] > ROTATION_TEST_CFG["peak_flow_thickness_threshold"]
+        )
         if angle == rotations[0]:
             ref_mask = masks[angle]
     for row in results:
@@ -279,16 +328,31 @@ def main():
             row["iou"] = inter / float((ref_mask | mask).sum())
 
     rotation_test.print_results_table(results, rotations[0])
-    rotation_test.plot_runout_comparison(results, rotations[0],
-                                         ROTATION_TEST_CFG, sim_name, pics)
-    rotation_test.plot_sl_comparison(sections, stats_per_angle,
-                                     ROTATION_TEST_CFG, sim_name, pics)
-    rotation_test.plot_areas_comparison(header, ref_mask,
-                                        {a: masks[a] for a in rotations
-                                         if a != rotations[0]},
-                                        ROTATION_TEST_CFG, sim_name, pics)
-    rotation_test.plot_thesis_figures(dem["rasterData"], header, results, profiles,
-                                      masks, sections, stats_per_angle, rotations, pics)
+    rotation_test.plot_runout_comparison(
+        results, rotations[0], ROTATION_TEST_CFG, sim_name, pics
+    )
+    rotation_test.plot_sl_comparison(
+        sections, stats_per_angle, ROTATION_TEST_CFG, sim_name, pics
+    )
+    rotation_test.plot_areas_comparison(
+        header,
+        ref_mask,
+        {a: masks[a] for a in rotations if a != rotations[0]},
+        ROTATION_TEST_CFG,
+        sim_name,
+        pics,
+    )
+    rotation_test.plot_thesis_figures(
+        dem["rasterData"],
+        header,
+        results,
+        profiles,
+        masks,
+        sections,
+        stats_per_angle,
+        rotations,
+        pics,
+    )
     return results
 
 

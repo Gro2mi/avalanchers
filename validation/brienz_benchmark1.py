@@ -49,7 +49,9 @@ PAPER_RUNTIMES_S = {
 PAPER_PARTICLES = {"DAMPM": 191_817, "com1DFA": 200_505}
 
 
-def run_once(avalanchers, data_dir: Path, out_dir: Path, gpu, active_tiles: bool = True) -> dict:
+def run_once(
+    avalanchers, data_dir: Path, out_dir: Path, gpu, active_tiles: bool = True
+) -> dict:
     """Runs the simulation once and returns the wall-clock times of its phases and run info."""
     out_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.perf_counter()
@@ -72,13 +74,27 @@ def run_once(avalanchers, data_dir: Path, out_dir: Path, gpu, active_tiles: bool
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--gpu", default=None, help="GPU name, see avalanchers.list_available_gpus()")
-    parser.add_argument("--no-active-tiles", action="store_true",
-                        help="run the grid passes on the whole grid (same results, for comparison)")
-    parser.add_argument("--repeat", type=int, default=2, help="runs of the simulation, the shortest is reported (paper: 2)")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "--gpu", default=None, help="GPU name, see avalanchers.list_available_gpus()"
+    )
+    parser.add_argument(
+        "--no-active-tiles",
+        action="store_true",
+        help="run the grid passes on the whole grid (same results, for comparison)",
+    )
+    parser.add_argument(
+        "--repeat",
+        type=int,
+        default=2,
+        help="runs of the simulation, the shortest is reported (paper: 2)",
+    )
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
-    parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "outputs" / "brienz_benchmark1")
+    parser.add_argument(
+        "--out-dir", type=Path, default=REPO_ROOT / "outputs" / "brienz_benchmark1"
+    )
     args = parser.parse_args()
 
     import avalanchers
@@ -86,11 +102,15 @@ def main() -> None:
     quiet_logs(avalanchers)
     download_data(args.data_dir, RESOLUTION)
     print(f"Adapter: {adapter_description(avalanchers, args.gpu)}")
-    print(f"Single run at {RESOLUTION} m, {END_TIME:.0f} s, output: peak fields as ESRI ASCII")
+    print(
+        f"Single run at {RESOLUTION} m, {END_TIME:.0f} s, output: peak fields as ESRI ASCII"
+    )
 
     results = []
     for attempt in range(args.repeat):
-        result = run_once(avalanchers, args.data_dir, args.out_dir, args.gpu, not args.no_active_tiles)
+        result = run_once(
+            avalanchers, args.data_dir, args.out_dir, args.gpu, not args.no_active_tiles
+        )
         results.append(result)
         print(
             f"  attempt {attempt + 1}: {format_duration(result['total'])} "
@@ -111,7 +131,9 @@ def main() -> None:
         f"{END_TIME / best['simulate']:.1f}x faster than real time"
     )
     if info.flags & WARNING_FLAGS_MASK:
-        print(f"Warning flags: {hex(info.flags & WARNING_FLAGS_MASK)} ({WARNING_FLAGS_NOTE})")
+        print(
+            f"Warning flags: {hex(info.flags & WARNING_FLAGS_MASK)} ({WARNING_FLAGS_NOTE})"
+        )
     print()
     print_comparison("1 run", best["total"], PAPER_RUNTIMES_S)
     print(f"Results in {args.out_dir}")
