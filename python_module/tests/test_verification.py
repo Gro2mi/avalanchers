@@ -245,7 +245,40 @@ def test_stopped_batch_preserves_last_grid_snapshot():
 
 
 SIM_STOPPED = 1 << 31
+SIM_NO_NEW_CELLS = 1 << 29
 SIM_AT_REST = 1 << 28
+
+
+def test_no_new_cells_stops_after_one_window():
+    # a 2-cell travel gives a 40-step window at CFL 0.05; the release cannot
+    # move, so the run stops once the initial slots have left the window
+    sim, _, _ = plane_simulation(0.0, friction=10.0, no_new_cells_travel=2.0)
+    info = sim.run_n_steps(200)
+    assert info.flags & SIM_STOPPED
+    assert info.flags & SIM_NO_NEW_CELLS
+    assert 40 <= info.timestep <= 41
+
+
+SIM_MAX_TIME = 1 << 26
+
+
+def test_max_time_ends_the_run_on_time():
+    sim, _, _ = plane_simulation(45.0, max_time=2.5, max_steps=100_000, no_new_cells_travel=0.0)
+    sim.run()
+    info = sim.sim_info
+    assert info.flags & SIM_STOPPED
+    assert info.flags & SIM_MAX_TIME
+    assert info.elapsed_time == pytest.approx(2.5, abs=1e-4)
+    # the peak fields of a run ended by max_time can be read back
+    assert sim.peak_flow_thickness.max() > 0.0
+
+
+@pytest.mark.parametrize("travel", [0.0, -1.0])
+def test_no_new_cells_disabled_by_non_positive_travel(travel):
+    sim, _, _ = plane_simulation(0.0, friction=10.0, no_new_cells_travel=travel)
+    info = sim.run_n_steps(200)
+    assert not info.flags & SIM_NO_NEW_CELLS
+    assert info.timestep == 200
 
 
 def rest_simulation(dem, release, **overrides):

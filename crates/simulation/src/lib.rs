@@ -151,6 +151,11 @@ pub struct SimulationLoadResult {
     pub settings: SimSettings,
     /// Whether to track the center of mass during the run.
     pub enable_center_of_mass: bool,
+    /// Whether the DAMPM global model runs its grid passes on the active
+    /// tiles only.
+    pub enable_active_tiles: bool,
+    /// Whether every pass is timed on the GPU.
+    pub profile_gpu_passes: bool,
     /// How the particles are placed in the release cells.
     pub particle_placement: ParticlePlacement,
     /// Accumulate the grid with integer atomics even on GPUs with float
@@ -288,6 +293,9 @@ pub struct Simulation {
     forest_cover: Option<Vec<f32>>,
     /// Whether a forest cover is used ([`Settings::enable_forest`]).
     enable_forest: bool,
+    /// Friction and drag coefficient per cell, interleaved (mu, xi), NaN
+    /// where the settings apply; see [`Self::set_friction_map`].
+    friction_map: Option<Vec<f32>>,
     /// Erodible snow depth raster of the entrainment model; loaded on
     /// terrain analysis.
     entrainment_area_path: Option<String>,
@@ -461,6 +469,7 @@ impl Simulation {
             forest_cover_path: None,
             forest_cover: None,
             enable_forest: true,
+            friction_map: None,
             entrainment_area_path: None,
             entrainment_area: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -570,6 +579,8 @@ impl Simulation {
         Ok(SimulationLoadResult {
             settings: settings_result,
             enable_center_of_mass: settings.enable_center_of_mass.unwrap_or(true),
+            enable_active_tiles: settings.enable_active_tiles.unwrap_or(true),
+            profile_gpu_passes: settings.profile_gpu_passes.unwrap_or(false),
             particle_placement: settings.particle_placement.unwrap_or_default(),
             integer_atomics: settings.integer_atomics.unwrap_or(false),
             dem: dem_result,
@@ -609,6 +620,9 @@ impl Simulation {
         self.particle_placement = data.particle_placement;
         self.orchestrator
             .set_enable_center_of_mass(self.enable_center_of_mass);
+        self.orchestrator.enable_active_tiles = data.enable_active_tiles;
+        self.orchestrator
+            .set_profile_passes(data.profile_gpu_passes)?;
         if let Some(batch_steps) = data.batch_compute_steps {
             self.orchestrator.batch_compute_steps = batch_steps;
         }
@@ -654,6 +668,8 @@ impl Simulation {
         self.forest_cover = None;
         self.enable_forest = data.enable_forest;
         self.sync_forest_flag();
+        self.friction_map = None;
+        self.sync_friction_map_flag();
         self.entrainment_area_path = data.entrainment_area_path;
         self.entrainment_area = None;
 
@@ -887,6 +903,15 @@ impl Simulation {
             self.forest_cover = None;
             self.sync_forest_flag();
         }
+        // nor does a friction map of another grid
+        if self
+            .friction_map
+            .as_ref()
+            .is_some_and(|map| map.len() != 2 * expected_len)
+        {
+            self.friction_map = None;
+            self.sync_friction_map_flag();
+        }
         // nor does an erodible depth of another grid
         if self
             .entrainment_area
@@ -951,6 +976,24 @@ impl Simulation {
         self.forest_cover.as_deref()
     }
 
+    /// Whether the prepared run of the DAMPM global model runs its grid
+    /// passes on the active tiles only (`enable_active_tiles`).
+    pub fn active_tiles_enabled(&self) -> bool {
+        self.orchestrator.active_tiles_enabled()
+    }
+
+    /// GPU time per pass of the simulation steps with `profile_gpu_passes`:
+    /// label, total milliseconds and number of timed dispatches, slowest
+    /// first; empty without profiling.
+    pub fn pass_times(&self) -> Vec<(String, f64, u64)> {
+        self.orchestrator.pass_times()
+    }
+
+    /// Clears the per-pass GPU times.
+    pub fn reset_pass_times(&mut self) {
+        self.orchestrator.reset_pass_times();
+    }
+
     /// Whether the run uses a forest cover ([`SimFlags::FOREST`]).
     pub fn forest_enabled(&self) -> bool {
         SimFlags::from_u32(self.settings.flags).is_forest_enabled()
@@ -1007,6 +1050,101 @@ impl Simulation {
         self.orchestrator
             .write_buffer(BufferName::ForestStanding, cover)
             .await?;
+        Ok(())
+    }
+
+    /// Sets the friction coefficient mu and the Voellmy drag coefficient xi
+    /// (m/s²) per cell of the DAMPM global model, replacing the uniform
+    /// `friction_coefficient` and `drag_coefficient` settings where a cell
+    /// holds a value; NaN cells and a map that is not given keep the
+    /// settings. Both `None` removes the map. The lengths must match the DEM,
+    /// so the DEM has to be set first.
+    ///
+    /// Changing the values of a map keeps a stored initial state and takes
+    /// effect with the next run; adding or removing a map prepares the
+    /// simulation again.
+    pub fn set_friction_map(
+        &mut self,
+        friction_coefficient: Option<&[f32]>,
+        drag_coefficient: Option<&[f32]>,
+    ) -> Result<()> {
+        let cells = self.dem.width * self.dem.height;
+        let map = if friction_coefficient.is_none() && drag_coefficient.is_none() {
+            None
+        } else {
+            for (name, values) in [
+                ("friction coefficient", friction_coefficient),
+                ("drag coefficient", drag_coefficient),
+            ] {
+                if let Some(values) = values
+                    && values.len() != cells
+                {
+                    bail!(
+                        "The {name} map has {} cells, the DEM {}x{}={}. You have to set the DEM first.",
+                        values.len(),
+                        self.dem.width,
+                        self.dem.height,
+                        cells
+                    );
+                }
+            }
+            if let Some(bad) = friction_coefficient
+                .into_iter()
+                .flatten()
+                .find(|mu| !mu.is_nan() && !(mu.is_finite() && **mu >= 0.0))
+            {
+                bail!("Friction coefficients must not be negative or infinite, got {bad}");
+            }
+            if let Some(bad) = drag_coefficient
+                .into_iter()
+                .flatten()
+                .find(|xi| !xi.is_nan() && !(xi.is_finite() && **xi > 0.0))
+            {
+                bail!("Drag coefficients must be positive and finite, got {bad}");
+            }
+            let value = |values: Option<&[f32]>, i: usize| values.map_or(f32::NAN, |v| v[i]);
+            Some(
+                (0..cells)
+                    .flat_map(|i| [value(friction_coefficient, i), value(drag_coefficient, i)])
+                    .collect::<Vec<f32>>(),
+            )
+        };
+        let presence_changed = map.is_some() != self.friction_map.is_some();
+        self.friction_map = map;
+        self.sync_friction_map_flag();
+        if presence_changed {
+            // the friction map texture is sized on terrain analysis
+            self.initial_state = None;
+            if self.state > SimulationState::DemLoaded {
+                self.state = SimulationState::DemLoaded;
+            }
+        } else if self.state >= SimulationState::TerrainAnalyzed {
+            self.upload_friction_map()?;
+        }
+        Ok(())
+    }
+
+    /// The friction map, interleaved (mu, xi) per cell with NaN where the
+    /// settings apply; `None` without one.
+    pub fn friction_map(&self) -> Option<&[f32]> {
+        self.friction_map.as_deref()
+    }
+
+    /// Sets [`SimFlags::FRICTION_MAP`] when a friction map is set.
+    fn sync_friction_map_flag(&mut self) {
+        if self.friction_map.is_some() {
+            self.settings.flags |= SimFlags::FRICTION_MAP;
+        } else {
+            self.settings.flags &= !SimFlags::FRICTION_MAP;
+        }
+    }
+
+    /// Writes the friction map to its texture.
+    fn upload_friction_map(&mut self) -> Result<()> {
+        if let Some(map) = &self.friction_map {
+            self.orchestrator
+                .write_texture(TextureName::FrictionMap, map)?;
+        }
         Ok(())
     }
 
@@ -1221,6 +1359,7 @@ impl Simulation {
             self.enable_forest = enable;
         }
         self.sync_forest_flag();
+        self.sync_friction_map_flag();
         if let Some(steps) = patch.batch_compute_steps {
             self.orchestrator.batch_compute_steps = steps;
         }
@@ -1230,6 +1369,13 @@ impl Simulation {
         if let Some(enable) = patch.enable_center_of_mass {
             self.enable_center_of_mass = enable;
             self.orchestrator.set_enable_center_of_mass(enable);
+        }
+        if let Some(enable) = patch.enable_active_tiles {
+            // takes effect when the next run prepares its passes
+            self.orchestrator.enable_active_tiles = enable;
+        }
+        if let Some(enable) = patch.profile_gpu_passes {
+            self.orchestrator.set_profile_passes(enable)?;
         }
         if let Some(placement) = patch.particle_placement {
             self.particle_placement = placement;
@@ -1332,6 +1478,8 @@ impl Simulation {
             || old.reference_surface_length != new.reference_surface_length
             // the forest buffers are sized and filled on terrain analysis
             || (old.flags & SimFlags::FOREST) != (new.flags & SimFlags::FOREST)
+            // and the friction map texture
+            || (old.flags & SimFlags::FRICTION_MAP) != (new.flags & SimFlags::FRICTION_MAP)
         {
             return PreparationStage::Terrain;
         }
@@ -1461,6 +1609,7 @@ impl Simulation {
             .await?;
         // the destruction and erosion of the previous run are undone
         self.upload_forest_cover().await?;
+        self.upload_friction_map()?;
         self.upload_entrainment_state().await?;
 
         self.gpu_cache.reset_simulation_result();
@@ -1616,6 +1765,19 @@ impl Simulation {
 
         timer_checkpoint("Simulation finished");
         info!("{}", timer_get_summary().trim_end());
+        let pass_times = self.pass_times();
+        if !pass_times.is_empty() {
+            let total: f64 = pass_times.iter().map(|(_, ms, _)| ms).sum();
+            let mut table = String::from("GPU time per pass:");
+            for (label, ms, count) in &pass_times {
+                table.push_str(&format!(
+                    "\n  {label:<26} {ms:>9.1} ms {:>5.1} % {:>8.4} ms per dispatch",
+                    100.0 * ms / total,
+                    ms / *count as f64
+                ));
+            }
+            info!("{table}");
+        }
         Ok(())
     }
 
@@ -1917,10 +2079,22 @@ impl Simulation {
         self.gpu_cache.reset_all();
         self.ensure_forest_cover().await?;
         self.sync_forest_flag();
+        self.sync_friction_map_flag();
+        if self.friction_map.is_some()
+            && self.settings.sim_model != SimModel::GlobalCartesian.as_int()
+        {
+            bail!(
+                "A friction map needs the {} model, not {}",
+                SimModel::GlobalCartesian,
+                SimModel::from_int(self.settings.sim_model)
+                    .map_or_else(|| self.settings.sim_model.to_string(), |m| m.to_string())
+            );
+        }
         self.orchestrator
             .run_analyze_terrain(&self.settings, &self.dem)
             .await?;
         self.upload_forest_cover().await?;
+        self.upload_friction_map()?;
         self.ensure_entrainment_area().await?;
         self.upload_entrainment_state().await?;
         self.state = SimulationState::TerrainAnalyzed;
@@ -5895,6 +6069,221 @@ fn test_trajectory() {
         assert!(!off.parsed_flags().contains(SimInfoFlags::LOW_MOMENTUM));
         assert!(on.parsed_flags().contains(SimInfoFlags::LOW_MOMENTUM));
         assert!(on.timestep < off.timestep);
+    }
+
+    #[test_log::test]
+    fn test_max_time_ends_the_run_on_time() {
+        for model in [
+            SimModel::Curvilinear,
+            SimModel::TerrainFollowing,
+            SimModel::GlobalCartesian,
+            SimModel::SlidingBlock,
+        ] {
+            // a block spreading on flat ground with every other stop criterion off
+            let mut sim = setup_simple_sim(0.0, 5.0);
+            sim.settings.sim_model = model.as_int();
+            sim.settings.friction_coefficient = 0.05;
+            sim.settings.velocity_threshold = 0.0;
+            sim.settings.no_new_cells_travel = 0.0;
+            sim.settings.max_time = 3.3;
+            sim.settings.max_steps = 100_000;
+            sim.particle_placement = ParticlePlacement::Random;
+            sim.set_dem(&create_slope(40, 40, 5.0, 0.0), 40, 40, 5.0)
+                .expect("Failed to set DEM");
+            let mut release = vec![0.0; 40 * 40];
+            for y in 16..24 {
+                for x in 16..24 {
+                    release[y * 40 + x] = 1.0;
+                }
+            }
+            sim.set_release_areas(&release)
+                .expect("Failed to set release");
+            block_on(sim.run()).expect("Failed to run");
+            let info = sim.sim_info;
+            let flags = info.parsed_flags();
+            assert!(
+                flags.contains(SimInfoFlags::MAX_TIME | SimInfoFlags::SIM_STOPPED),
+                "{model}: {info:?}"
+            );
+            assert!((info.elapsed_time - 3.3).abs() < 1e-4, "{model}: {info:?}");
+            assert_eq!(
+                info.stop_reason(),
+                Some("the simulated time reached max_time")
+            );
+        }
+    }
+
+    /// Peak flow thickness and velocity of two runs (the second restored onto
+    /// the grid the first left) of a DAMPM global run on a `size` x `size` DEM
+    /// of `slope_angle`, with the active tiles on or off.
+    fn run_active_tiles_case(
+        slope_angle: f32,
+        size: usize,
+        active_tiles: bool,
+    ) -> Vec<(Vec<f32>, Vec<f32>)> {
+        let mut sim = setup_simple_sim(slope_angle, 5.0);
+        sim.settings.sim_model = SimModel::GlobalCartesian.as_int();
+        sim.settings.friction_coefficient = 0.2;
+        sim.settings.velocity_threshold = 0.0;
+        sim.settings.no_new_cells_travel = 0.0;
+        sim.settings.max_time = 6.0;
+        sim.settings.max_steps = 100_000;
+        sim.update_settings(&Settings {
+            enable_active_tiles: Some(active_tiles),
+            ..Default::default()
+        })
+        .unwrap();
+        sim.set_dem(&create_slope(size, size, 5.0, slope_angle), size, size, 5.0)
+            .expect("Failed to set DEM");
+        let mut release = vec![0.0; size * size];
+        for y in size / 2 - 6..size / 2 + 6 {
+            for x in 8..20 {
+                release[y * size + x] = 3.0;
+            }
+        }
+        sim.set_release_areas(&release)
+            .expect("Failed to set release");
+        block_on(sim.store_initial_state()).expect("Failed to store the initial state");
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            block_on(sim.restore_initial_state()).expect("Failed to restore");
+            block_on(sim.run()).expect("Failed to run");
+            assert_eq!(sim.active_tiles_enabled(), active_tiles);
+            let info = sim.sim_info;
+            assert!(
+                info.parsed_flags().contains(SimInfoFlags::MAX_TIME),
+                "{info:?}"
+            );
+            let thickness = block_on(sim.fetch_peak_flow_thickness())
+                .expect("Failed to read the peak flow thickness")
+                .to_vec();
+            let velocity = block_on(sim.fetch_peak_velocity())
+                .expect("Failed to read the peak velocity")
+                .to_vec();
+            runs.push((thickness, velocity));
+        }
+        runs
+    }
+
+    #[test_log::test]
+    fn test_active_tiles_give_the_same_results_as_the_whole_grid() {
+        // a block spreading on flat ground, and a slab sliding down a slope
+        // across many tiles
+        for (slope_angle, size) in [(0.0, 64), (30.0, 96)] {
+            let whole = run_active_tiles_case(slope_angle, size, false);
+            let tiled = run_active_tiles_case(slope_angle, size, true);
+            for (run, ((whole_h, whole_v), (tiled_h, tiled_v))) in
+                whole.iter().zip(&tiled).enumerate()
+            {
+                let reached = whole_h.iter().filter(|&&h| h > 0.0).count();
+                assert!(
+                    reached > 200,
+                    "slope {slope_angle}: only {reached} cells reached"
+                );
+                assert_eq!(
+                    whole_h, tiled_h,
+                    "slope {slope_angle}, run {run}: thickness"
+                );
+                assert_eq!(whole_v, tiled_v, "slope {slope_angle}, run {run}: velocity");
+            }
+            // the restored run repeats the first
+            assert_eq!(tiled[0], tiled[1], "slope {slope_angle}: restored run");
+        }
+    }
+
+    /// A block spreading on flat ground for 2 s with the DAMPM global model and
+    /// the given friction map (mu, xi per cell, `None` for none); returns the
+    /// peak flow thickness.
+    fn run_friction_map_case(
+        friction_coefficient: f32,
+        drag_coefficient: f32,
+        map: Option<(Vec<f32>, Vec<f32>)>,
+    ) -> Vec<f32> {
+        let mut sim = setup_simple_sim(0.0, 5.0);
+        sim.settings.sim_model = SimModel::GlobalCartesian.as_int();
+        sim.settings.friction_model = compute_core::settings::FrictionModel::Voellmy.as_int();
+        sim.settings.friction_coefficient = friction_coefficient;
+        sim.settings.drag_coefficient = drag_coefficient;
+        sim.settings.velocity_threshold = 0.0;
+        sim.settings.no_new_cells_travel = 0.0;
+        sim.settings.max_time = 2.0;
+        sim.settings.max_steps = 100_000;
+        sim.set_dem(&create_slope(40, 40, 5.0, 0.0), 40, 40, 5.0)
+            .expect("Failed to set DEM");
+        let mut release = vec![0.0; 40 * 40];
+        for y in 16..24 {
+            for x in 16..24 {
+                release[y * 40 + x] = 3.0;
+            }
+        }
+        sim.set_release_areas(&release)
+            .expect("Failed to set release");
+        if let Some((mu, xi)) = &map {
+            sim.set_friction_map(Some(mu), Some(xi))
+                .expect("Failed to set the friction map");
+        }
+        block_on(sim.run()).expect("Failed to run");
+        assert!(sim.sim_info.parsed_flags().contains(SimInfoFlags::MAX_TIME));
+        block_on(sim.fetch_peak_flow_thickness())
+            .expect("Failed to read the peak flow thickness")
+            .to_vec()
+    }
+
+    fn reached_cells(peak: &[f32]) -> usize {
+        peak.iter().filter(|&&h| h > 0.01).count()
+    }
+
+    #[test_log::test]
+    fn test_friction_map_replaces_the_friction_settings() {
+        let cells = 40 * 40;
+        let low = run_friction_map_case(0.05, 4000.0, None);
+        let high = run_friction_map_case(0.6, 200.0, None);
+        assert!(reached_cells(&low) > reached_cells(&high));
+        // a uniform map of the low friction on high friction settings
+        let mapped =
+            run_friction_map_case(0.6, 200.0, Some((vec![0.05; cells], vec![4000.0; cells])));
+        let difference = low
+            .iter()
+            .zip(&mapped)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(difference < 1e-3, "max difference {difference}");
+        // NaN cells keep the settings
+        let unset = run_friction_map_case(
+            0.05,
+            4000.0,
+            Some((vec![f32::NAN; cells], vec![f32::NAN; cells])),
+        );
+        let difference = low
+            .iter()
+            .zip(&unset)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(difference < 1e-3, "max difference {difference}");
+    }
+
+    #[test_log::test]
+    fn test_friction_map_is_validated() {
+        let mut sim = setup_simple_sim(0.0, 5.0);
+        let cells = sim.dem.width * sim.dem.height;
+        assert!(sim.set_friction_map(Some(&[0.2; 3]), None).is_err());
+        assert!(
+            sim.set_friction_map(Some(&vec![-0.1; cells]), None)
+                .is_err()
+        );
+        assert!(sim.set_friction_map(None, Some(&vec![0.0; cells])).is_err());
+        sim.set_friction_map(Some(&vec![0.2; cells]), None)
+            .expect("Failed to set the friction map");
+        assert!(SimFlags::from_u32(sim.settings.flags).is_friction_map_enabled());
+        let map = sim.friction_map().expect("No friction map");
+        assert_eq!(map[0], 0.2);
+        assert!(map[1].is_nan());
+        // only the DAMPM global model reads it
+        sim.settings.sim_model = SimModel::TerrainFollowing.as_int();
+        assert!(block_on(sim.prepare()).is_err());
+        sim.set_friction_map(None, None)
+            .expect("Failed to remove the friction map");
+        assert!(!SimFlags::from_u32(sim.settings.flags).is_friction_map_enabled());
     }
 
     /// Slab released on a 30 degree slope, with relaxed particles, for the

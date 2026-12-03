@@ -66,3 +66,16 @@ and logs a warning if that source has a thickness of its own.
 both is an error. It must be positive, and `release_swe / density` must be above 0.01 m. It is the mass per horizontal
 area, so a release cell holds `release_swe * cell_size²` of snow whatever its slope, while `release_thickness` is
 measured normal to the slope.
+
+## Friction maps
+
+The DAMPM global model (`dampm-global-cartesian`) can read its basal friction parameters per cell:
+`sim.set_friction_map(friction_coefficient, drag_coefficient)` takes two `(height, width)` float32 arrays in the
+DEM's grid orientation (or `None` for either). A cell with a value replaces the `friction_coefficient` (mu) or
+`drag_coefficient` (xi, m/s²) setting there; NaN cells and a map that is not given keep the setting. The values are
+read on the grid nodes and, for detached particles, at their landing position. Calling it without maps removes the
+map. Other models reject a friction map when they are prepared.
+
+Changing the values of a map keeps a stored initial state, so an ensemble can place copies of a terrain side by side
+on one grid, separated by a few cells of missing DEM data (NaN), and give every copy its own parameters (see
+`validation/brienz_benchmark2.py`). Saved runs record the scalar settings, not the map.

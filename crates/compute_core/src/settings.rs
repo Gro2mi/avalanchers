@@ -44,6 +44,11 @@ impl SimFlags {
     /// when it has a forest cover and [`Settings::enable_forest`] is not
     /// false; the forest buffers are only allocated with it.
     pub const FOREST: u32 = 1 << 10;
+    /// DAMPM global model: a friction map holds the friction and drag
+    /// coefficients per cell (NaN cells keep the settings). Set by the
+    /// simulation when it has a friction map; the friction map texture is
+    /// only allocated at full size with it.
+    pub const FRICTION_MAP: u32 = 1 << 11;
 
     pub fn new(
         curvature: bool,
@@ -116,6 +121,9 @@ impl SimFlags {
     pub fn is_forest_enabled(&self) -> bool {
         (self.mask & Self::FOREST) != 0
     }
+    pub fn is_friction_map_enabled(&self) -> bool {
+        (self.mask & Self::FRICTION_MAP) != 0
+    }
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable, Serialize, Deserialize)]
@@ -165,7 +173,8 @@ pub struct SimSettings {
     /// of its peak; 0 disables the criterion.
     pub momentum_stop_fraction: f32,
     /// The no-new-cells stop window spans round(travel / cfl) steps, at least
-    /// 10: the steps the fastest material needs to travel this many cells.
+    /// 10: the steps the fastest material needs to travel this many cells;
+    /// <= 0 disables the criterion.
     pub no_new_cells_travel: f32,
     /// Curvilinear, terrain-following and DAMPM global: Gaussian width (m)
     /// of the reference surface that defines gully wall inclinations for the
@@ -248,6 +257,10 @@ pub struct SimSettings {
     /// produces fluctuation energy; 0 makes the equilibrium exactly Voellmy.
     #[serde(default)]
     pub k_epsilon_contact_production: f32,
+    /// Simulated time (s) at which the run ends; the last time step is
+    /// shortened to land on it. 0 disables the criterion.
+    #[serde(default)]
+    pub max_time: f32,
 }
 
 /// Hashes only the fields the selected simulation, friction and constitutive
@@ -285,6 +298,10 @@ impl Hash for SimSettings {
         hash_f32(self.velocity_threshold, state);
         hash_f32(self.peak_flow_thickness_threshold, state);
         hash_f32(self.no_new_cells_travel, state);
+        // only when set, so the hashes of runs without an end time stay as they were
+        if self.max_time_enabled() {
+            hash_f32(self.max_time, state);
+        }
 
         // Basal friction model
         match FrictionModel::from_int(self.friction_model) {
@@ -337,7 +354,8 @@ impl Hash for SimSettings {
                     flags_mask |= SimFlags::WEAK_PRESSURE;
                 }
                 if sim_model == Some(SimModel::GlobalCartesian) {
-                    flags_mask |= SimFlags::DETACHMENT | SimFlags::GRID_OCCUPIED;
+                    flags_mask |=
+                        SimFlags::DETACHMENT | SimFlags::GRID_OCCUPIED | SimFlags::FRICTION_MAP;
                 }
                 if SimFlags::from_u32(self.flags).is_earth_pressure_coefficient_enabled() {
                     hash_f32(self.internal_friction_angle, state);
@@ -410,6 +428,10 @@ fn unset_release_swe() -> f32 {
 /// Default terminal velocity (m/s) of flying particles (see
 /// [`SimSettings::flight_terminal_velocity`]).
 pub const DEFAULT_FLIGHT_TERMINAL_VELOCITY: f32 = 40.0;
+
+/// A run stops once fewer than this many cells were newly reached within the
+/// no-new-cells window; the `4u` in update_sim_info.wgsl must match.
+pub const NO_NEW_CELLS_MIN_CELLS: u32 = 4;
 
 fn default_flight_terminal_velocity() -> f32 {
     DEFAULT_FLIGHT_TERMINAL_VELOCITY
@@ -544,7 +566,30 @@ impl SimSettings {
 
     /// Length in steps of the no-new-cells rolling window, see sim_settings.wgsl.
     pub fn no_new_cells_window(&self) -> u32 {
-        ((self.no_new_cells_travel / self.cfl).round() as u32).max(10)
+        ((self.no_new_cells_travel.max(0.0) / self.cfl).round() as u32).max(10)
+    }
+
+    /// Whether the run ends at `max_time`; 0 disables the criterion. Must
+    /// match `max_time_enabled` in sim_settings.wgsl.
+    pub fn max_time_enabled(&self) -> bool {
+        self.max_time > 0.0
+    }
+
+    /// Whether the no-new-cells stop criterion is on; `no_new_cells_travel`
+    /// <= 0 disables it. Must match `no_new_cells_enabled` in sim_settings.wgsl.
+    pub fn no_new_cells_enabled(&self) -> bool {
+        self.no_new_cells_travel > 0.0
+    }
+
+    /// Initial contents of the no-new-cells rolling window buffer: one slot
+    /// per step, then the running sum of every slot but the current step's
+    /// (slot 0). Every slot starts at the stop threshold of 4 new cells, so the
+    /// run cannot stop before one window has passed.
+    pub fn no_new_cells_initial_window(&self) -> Vec<u32> {
+        let window = self.no_new_cells_window();
+        let mut slots = vec![NO_NEW_CELLS_MIN_CELLS; window as usize + 1];
+        slots[window as usize] = NO_NEW_CELLS_MIN_CELLS.saturating_mul(window - 1);
+        slots
     }
 
     /// Whether the k-epsilon basal friction is in use.
@@ -697,6 +742,12 @@ impl SimSettings {
                 ));
             }
         }
+        if !(self.max_time.is_finite() && self.max_time >= 0.0) {
+            return Err(format!(
+                "`max_time` must be 0 (no end time) or a positive time in s, got {}",
+                self.max_time
+            ));
+        }
         Ok(())
     }
 
@@ -791,6 +842,7 @@ impl SimSettings {
             entrainment_velocity_coefficient: DEFAULT_ENTRAINMENT_VELOCITY_COEFFICIENT,
             k_epsilon_c_mu: DEFAULT_K_EPSILON_C_MU,
             k_epsilon_contact_production: 0.0,
+            max_time: 0.0,
         }
     }
 
@@ -962,6 +1014,9 @@ impl SimSettings {
         }
         if let Some(val) = patch.k_epsilon_contact_production {
             settings.k_epsilon_contact_production = val;
+        }
+        if let Some(val) = patch.max_time {
+            settings.max_time = val;
         }
         if let Some(val) = patch.enable_curvature {
             if val {
@@ -1762,7 +1817,12 @@ pub struct Settings {
     /// The simulation stops when fewer than 4 cells were newly reached within
     /// the steps the fastest material needs to travel this many cells,
     /// round(travel / cfl) and at least 10 (default 65 cells, 72 steps at CFL 0.9).
+    /// 0 or a negative value disables the criterion.
     pub no_new_cells_travel: Option<f32>,
+    /// Simulated time (s) at which the run ends, with the last time step
+    /// shortened to land on it (stop flag `MAX_TIME`); 0 or unset runs
+    /// until another criterion or `max_steps` ends it.
+    pub max_time: Option<f32>,
     /// Curvilinear, terrain-following and DAMPM global: Gaussian width (m)
     /// of the smoothed reference surface.
     /// Bed inclined by beta against it counts as a gully wall whose normal
@@ -1849,6 +1909,14 @@ pub struct Settings {
     /// Velocity-proportional law: dimensionless kappa (defaults to 0.5).
     pub entrainment_velocity_coefficient: Option<f32>,
     pub enable_center_of_mass: Option<bool>,
+    /// DAMPM global model: run the grid passes only on the 16x16 tiles that
+    /// hold particles (defaults to true). Results are the same; disable it to
+    /// compare.
+    pub enable_active_tiles: Option<bool>,
+    /// Time every pass of the simulation steps on the GPU with timestamp
+    /// queries (defaults to false); each pass then runs in its own compute
+    /// pass, which adds some overhead. Needs the `TIMESTAMP_QUERY` feature.
+    pub profile_gpu_passes: Option<bool>,
     /// Accumulate the grid with integer (fixed point) atomics even on GPUs
     /// with float atomics, as WebGPU does (defaults to false). Masses and
     /// momenta are then quantized, see [`SimSettings::mass_factor`].
@@ -1915,6 +1983,55 @@ mod tests {
         settings.no_new_cells_travel = 1.0;
         settings.cfl = 0.9;
         assert_eq!(settings.no_new_cells_window(), 10);
+    }
+
+    #[test]
+    fn max_time_is_validated_and_hashed_only_when_set() {
+        let settings = SimSettings::new();
+        assert!(!settings.max_time_enabled());
+        assert!(settings.validate().is_ok());
+        let mut timed = settings;
+        timed.max_time = 80.0;
+        assert!(timed.max_time_enabled());
+        assert!(timed.validate().is_ok());
+        assert_ne!(timed.calculate_hash(), settings.calculate_hash());
+        for broken in [-1.0, f32::NAN, f32::INFINITY] {
+            let mut broken_settings = settings;
+            broken_settings.max_time = broken;
+            assert!(broken_settings.validate().is_err(), "{broken}");
+        }
+        let patched = Settings::loads(r#"{"max_time": 12.5}"#).unwrap();
+        let mut applied = SimSettings::new();
+        applied.apply_patch(&patched);
+        assert_eq!(applied.max_time, 12.5);
+        // serialized SimSettings written before max_time existed
+        let mut json: serde_json::Value = serde_json::to_value(SimSettings::new()).unwrap();
+        json.as_object_mut().unwrap().remove("max_time");
+        let old: SimSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(old.max_time, 0.0);
+    }
+
+    #[test]
+    fn no_new_cells_disabled_by_non_positive_travel() {
+        let mut settings = SimSettings::new();
+        assert!(settings.no_new_cells_enabled());
+        for travel in [0.0, -5.0] {
+            settings.no_new_cells_travel = travel;
+            assert!(!settings.no_new_cells_enabled());
+            // the window keeps its minimum length, so the buffer stays valid to bind
+            assert_eq!(settings.no_new_cells_window(), 10);
+        }
+    }
+
+    #[test]
+    fn no_new_cells_initial_window_holds_running_sum() {
+        let settings = SimSettings::new();
+        let window = settings.no_new_cells_window() as usize;
+        let slots = settings.no_new_cells_initial_window();
+        assert_eq!(slots.len(), window + 1);
+        assert!(slots[..window].iter().all(|&s| s == NO_NEW_CELLS_MIN_CELLS));
+        // the running sum excludes the current step's slot 0
+        assert_eq!(slots[window], slots[1..window].iter().sum::<u32>());
     }
 
     fn create_test_dem() -> Dem {
@@ -2038,6 +2155,7 @@ mod tests {
             batch_compute_steps: Some(100),
             particle_sort_interval: None,
             momentum_stop_fraction: None,
+            max_time: None,
             no_new_cells_travel: None,
             reference_surface_length: Some(12.5),
             flight_terminal_velocity: Some(35.0),
@@ -2093,6 +2211,8 @@ mod tests {
             detachment: Some(Detachment::None),
             enable_grid_occupied: Some(false),
             enable_center_of_mass: Some(true),
+            enable_active_tiles: None,
+            profile_gpu_passes: None,
             integer_atomics: Some(true),
             center_of_mass_biggest_blob: Some(false),
         };

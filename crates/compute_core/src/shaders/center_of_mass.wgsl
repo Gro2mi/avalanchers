@@ -67,6 +67,8 @@ const PROPAGATION_ROUNDS: u32 = 16u;
 // per-tile (mass, moment x, moment y, unused) of the whole-grid mode, one per
 // workgroup of center_of_mass_partials in row-major tile order
 @group(0) @binding(9) var<storage, read_write> tile_partials: array<vec4f>;
+// center_of_mass_partials_tiled only: the active tiles (active_tiles.wgsl)
+@group(0) @binding(10) var<storage> active_tiles: array<u32>;
 
 var<workgroup> wg_mass: array<f32, WG_SIZE>;
 var<workgroup> wg_moment: array<vec2f, WG_SIZE>;
@@ -149,15 +151,33 @@ fn center_of_mass_partials(
     @builtin(workgroup_id) tile: vec3u,
     @builtin(num_workgroups) tiles: vec3u,
 ) {
+    center_of_mass_tile(id.xy, li, tile.y * tiles.x + tile.x);
+}
+
+// The same partial sums on the active tiles only (active_tiles.wgsl). Tiles
+// without particles keep the partial they had last: zero, as a tile stays
+// active for one step after its particles left.
+@compute @workgroup_size(WG_SIZE_2D, WG_SIZE_2D, 1)
+fn center_of_mass_partials_tiled(
+    @builtin(workgroup_id) workgroup: vec3u,
+    @builtin(local_invocation_id) local: vec3u,
+    @builtin(local_invocation_index) li: u32,
+) {
+    center_of_mass_tile(active_tile_cell(workgroup.x, local.xy), li, active_tiles[workgroup.x]);
+}
+
+// mass and moment of the tile `tile_index` into tile_partials; `cell` is the
+// invocation's cell
+fn center_of_mass_tile(cell: vec2u, li: u32, tile_index: u32) {
     var mass = 0.0;
     var moment = vec2f(0.0, 0.0);
-    if id.x < sim_settings.grid_shape.x && id.y < sim_settings.grid_shape.y {
-        let i = xy_to_idx(id.xy);
+    if cell.x < sim_settings.grid_shape.x && cell.y < sim_settings.grid_shape.y {
+        let i = xy_to_idx(cell);
         let m = f32(mass_buffer[i]) * inv_mass_factor(); // no_atomic_float
         // atomic_float let m = mass_buffer[i];
         if m > 0.0 && is_finite(m) {
             mass = m;
-            moment = cell_center_xy(id.xy) * m;
+            moment = cell_center_xy(cell) * m;
         }
     }
     wg_mass[li] = mass;
@@ -176,8 +196,7 @@ fn center_of_mass_partials(
         stride_size = stride_size >> 1u;
     }
     if li == 0u {
-        tile_partials[tile.y * tiles.x + tile.x] =
-            vec4f(wg_mass[0], wg_moment[0], 0.0);
+        tile_partials[tile_index] = vec4f(wg_mass[0], wg_moment[0], 0.0);
     }
 }
 
@@ -381,6 +400,39 @@ fn compute_center_of_mass(@builtin(local_invocation_index) li: u32) {
     }
 }
 
+// import active_tile_index.wgsl;
+// BEGIN active_tile_index.wgsl
+// Active tiles: the grid passes of the DAMPM global model run only on the
+// WG_SIZE_2D x WG_SIZE_2D tiles that hold particles
+// (or held them in the last step), one workgroup per entry of active_tiles,
+// dispatched indirectly with the tile count that active_tiles.wgsl builds.
+// Pure library module: the importing shader declares active_tiles and imports
+// constants.wgsl and sim_settings.wgsl.
+
+// tiles per grid row
+fn active_tiles_per_row() -> u32 {
+    return (sim_settings.grid_shape.x + WG_SIZE_2D - 1u) / WG_SIZE_2D;
+}
+
+// number of tiles of the grid
+fn number_of_tiles() -> u32 {
+    let rows = (sim_settings.grid_shape.y + WG_SIZE_2D - 1u) / WG_SIZE_2D;
+    return active_tiles_per_row() * rows;
+}
+
+// tile coordinates of the tile index `tile`
+fn tile_coordinates(tile: u32) -> vec2u {
+    let per_row = active_tiles_per_row();
+    return vec2u(tile % per_row, tile / per_row);
+}
+
+// grid cell of invocation `local` in the workgroup of active tile entry
+// `workgroup`; cells beyond the grid edge belong to partial edge tiles
+fn active_tile_cell(workgroup: u32, local: vec2u) -> vec2u {
+    return tile_coordinates(active_tiles[workgroup]) * WG_SIZE_2D + local;
+}
+
+// END active_tile_index.wgsl
 // import constants.wgsl;
 // BEGIN constants.wgsl
 // Shared constants without dependencies.
@@ -467,6 +519,8 @@ struct SimSettings {
     // constant c_mu and the fraction of the Coulomb work producing k
     k_epsilon_c_mu: f32,
     k_epsilon_contact_production: f32,
+    // simulated time (s) at which the run ends; 0 disables it
+    max_time: f32,
 };
 
 @group(0) @binding(0) var<uniform> sim_settings: SimSettings;
@@ -481,6 +535,14 @@ const SIM_FLAG_FOREST: u32 = 1u << 10u;
 
 fn forest_enabled() -> bool {
     return (sim_settings.flags & SIM_FLAG_FOREST) != 0u;
+}
+
+// SimFlags::FRICTION_MAP (settings.rs): the DAMPM global model reads mu and
+// xi per cell from the friction map texture
+const SIM_FLAG_FRICTION_MAP: u32 = 1u << 11u;
+
+fn friction_map_enabled() -> bool {
+    return (sim_settings.flags & SIM_FLAG_FRICTION_MAP) != 0u;
 }
 
 // SimFlags::ENTRAINMENT (settings.rs): the DAMPM global model entrains the
@@ -499,9 +561,21 @@ fn gully_walls_enabled() -> bool {
 
 // length in steps of the no-new-cells rolling window: the fastest material
 // moves at most cfl cells per step, so round(travel / cfl) steps cover the same
-// front travel at any cfl; at least 10 steps
+// front travel at any cfl; at least 10 steps. The rolling window buffer holds
+// one slot per step plus the running sum at index no_new_cells_window().
 fn no_new_cells_window() -> u32 {
-    return max(10u, u32(round(sim_settings.no_new_cells_travel / sim_settings.cfl)));
+    return max(10u, u32(round(max(sim_settings.no_new_cells_travel, 0.0) / sim_settings.cfl)));
+}
+
+// max_time 0 runs without an end time; must match SimSettings::max_time_enabled
+fn max_time_enabled() -> bool {
+    return sim_settings.max_time > 0.0;
+}
+
+// no_new_cells_travel <= 0 disables the no-new-cells stop criterion; must
+// match SimSettings::no_new_cells_enabled
+fn no_new_cells_enabled() -> bool {
+    return sim_settings.no_new_cells_travel > 0.0;
 }
 
 // END sim_settings.wgsl
@@ -551,6 +625,8 @@ const SIM_INFO_NO_NEW_CELLS: u32 = 1u << 29u;
 const SIM_INFO_AT_REST: u32 = 1u << 28u;
 // total momentum fell below momentum_stop_fraction of its peak
 const SIM_INFO_LOW_MOMENTUM: u32 = 1u << 27u;
+// the simulated time reached max_time
+const SIM_INFO_MAX_TIME: u32 = 1u << 26u;
 
 struct AtomicValues {
     peak_velocity: atomic<u32>,

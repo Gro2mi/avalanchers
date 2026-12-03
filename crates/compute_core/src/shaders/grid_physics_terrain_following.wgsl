@@ -30,6 +30,11 @@
 // 3D model: entrainment state per node (entrainment.wgsl), x = remaining
 // erodible depth, y = mass entrained this step / node mass
 @group(0) @binding(17) var<storage, read_write> entrainment_state: array<vec2f>;
+// DAMPM global model: friction map, x = mu and y = xi per cell (NaN = the
+// setting); a 1x1 placeholder without SIM_FLAG_FRICTION_MAP
+@group(0) @binding(18) var friction_map_texture: texture_2d<f32>;
+// grid_physics_3d_tiled only: the active tiles (active_tiles.wgsl)
+@group(0) @binding(19) var<storage> active_tiles: array<u32>;
 
 // Cartesian counterpart of grid_physics_curvilinear: forces act on a 3D velocity
 // tangent to the bed and are projected with the bed normal. The node keeps the
@@ -52,16 +57,27 @@ fn grid_physics_terrain_following(@builtin(global_invocation_id) id: vec3u) {
     }
     let mass = node_mass(idx);
     let velocity = surface_to_tangent(node_velocity_xy(idx, mass), n);
-    grid_velocity[idx] = tangent_to_surface(update_node(id.xy, n, velocity, mass, true, false, vec2f(0.0), 0.0).velocity, n);
+    grid_velocity[idx] = tangent_to_surface(update_node(id.xy, n, velocity, mass, true, false, vec2f(0.0), 0.0, settings_friction_parameters()).velocity, n);
 }
 
 // The same update on a node velocity carried as a full 3D vector.
 @compute @workgroup_size(WG_SIZE_2D, WG_SIZE_2D, 1)
 fn grid_physics_3d(@builtin(global_invocation_id) id: vec3u) {
-    if node_is_skipped(id.xy) {
+    grid_physics_3d_node(id.xy);
+}
+
+// The same update on the active tiles only (active_tiles.wgsl): every node a
+// particle deposits on or gathers from lies in one.
+@compute @workgroup_size(WG_SIZE_2D, WG_SIZE_2D, 1)
+fn grid_physics_3d_tiled(@builtin(workgroup_id) workgroup: vec3u, @builtin(local_invocation_id) local: vec3u) {
+    grid_physics_3d_node(active_tile_cell(workgroup.x, local.xy));
+}
+
+fn grid_physics_3d_node(xy: vec2u) {
+    if node_is_skipped(xy) {
         return;
     }
-    let idx = xy_to_idx(id.xy);
+    let idx = xy_to_idx(xy);
     record_quantization_fill(grid_mass_atomic[idx], vec3i(grid_momentum_atomic[idx * 2u], grid_momentum_atomic[idx * 2u + 1u], grid_momentum_z_atomic[idx])); // no_atomic_float
     let use_entrainment = entrainment_enabled();
     if use_entrainment {
@@ -69,12 +85,12 @@ fn grid_physics_3d(@builtin(global_invocation_id) id: vec3u) {
         // reads the growth of every node in its stencil
         entrainment_state[idx].y = 0.0;
     }
-    if neighbourhood_is_empty(id.xy) {
+    if neighbourhood_is_empty(xy) {
         grid_velocity[idx] = vec2f(0.0);
         grid_velocity_z[idx] = 0.0;
         return;
     }
-    let n = textureLoad(terrain_geometry_texture, vec2<i32>(id.xy), 0).xyz;
+    let n = textureLoad(terrain_geometry_texture, vec2<i32>(xy), 0).xyz;
     if !is_finite(n.z) {
         grid_velocity[idx] = vec2f(0.0);
         grid_velocity_z[idx] = 0.0;
@@ -101,11 +117,15 @@ fn grid_physics_3d(@builtin(global_invocation_id) id: vec3u) {
     if forest_enabled() {
         forest_cover = forest_standing[idx];
     }
-    let update = update_node(id.xy, n, velocity, mass, record_peaks, use_weak_pressure, weak_sum, forest_cover);
+    var friction = settings_friction_parameters();
+    if friction_map_enabled() {
+        friction = friction_parameters_from_map(textureLoad(friction_map_texture, vec2<i32>(xy), 0).xy);
+    }
+    let update = update_node(xy, n, velocity, mass, record_peaks, use_weak_pressure, weak_sum, forest_cover, friction);
     var new_velocity = update.velocity;
     if use_entrainment && mass >= min_node_mass() {
         let state = entrainment_state[idx];
-        let dm = entrainment_mass(mass, get_h(id.x, id.y), update.basal_friction, length(new_velocity), n.z, state.x, sim_info.dt);
+        let dm = entrainment_mass(mass, get_h(xy.x, xy.y), update.basal_friction, length(new_velocity), n.z, state.x, sim_info.dt);
         if dm > 0.0 {
             // the entrained snow is at rest: the node keeps its momentum
             new_velocity = new_velocity * (mass / (mass + dm));
@@ -117,7 +137,7 @@ fn grid_physics_3d(@builtin(global_invocation_id) id: vec3u) {
     // stems loaded beyond their rupture moment by the flow of this step (the
     // velocity the drag acted on, as recorded in the peak velocity map)
     // break; one thread per node, so the read-modify-write needs no atomics
-    if forest_cover > 0.0 && forest_breaks(get_h(id.x, id.y), length(new_velocity)) {
+    if forest_cover > 0.0 && forest_breaks(get_h(xy.x, xy.y), length(new_velocity)) {
         forest_standing[idx] = forest_decay(forest_cover, sim_info.dt);
     }
 }
@@ -166,7 +186,8 @@ fn node_velocity_xy(idx: u32, mass: f32) -> vec2f {
 // thickness gradient is the weak-form sum weak_sum = m_i grad h divided by the
 // node mass instead of the centred difference of the nodal thickness.
 // forest_cover is the standing canopy cover of the node (0 without forest),
-// whose stem drag adds to the basal friction.
+// whose stem drag adds to the basal friction. friction holds the basal
+// friction parameters of the node.
 // Returns the new tangent velocity and the basal friction deceleration of the
 // bed alone (without wall and forest resistance), which drives entrainment.
 struct NodeUpdate {
@@ -175,7 +196,8 @@ struct NodeUpdate {
 };
 
 fn update_node(xy: vec2u, n: vec3f, velocity: vec3f, mass: f32, record_peaks: bool,
-               use_weak_pressure: bool, weak_sum: vec2f, forest_cover: f32) -> NodeUpdate {
+               use_weak_pressure: bool, weak_sum: vec2f, forest_cover: f32,
+               friction: FrictionParameters) -> NodeUpdate {
     let use_curvature: bool = (sim_settings.flags & (1u << 0u)) != 0u;
     let use_particle_interaction: bool = (sim_settings.flags & (1u << 1u)) != 0u;
     let use_earth_pressure_coefficient: bool = (sim_settings.flags & (1u << 2u)) != 0u;
@@ -187,7 +209,7 @@ fn update_node(xy: vec2u, n: vec3f, velocity: vec3f, mass: f32, record_peaks: bo
     let current_peak_flow_thickness = peak_flow_thickness[idx];
     if record_peaks && current_peak_flow_thickness < h {
         // only if previously cell was empty, we count it as a new cell for diagnostics
-        if current_peak_flow_thickness < 1e-5 {
+        if no_new_cells_enabled() && current_peak_flow_thickness < 1e-5 {
             new_cells_rolling_window[sim_info.timestep % no_new_cells_window()] = new_cells_rolling_window[sim_info.timestep % no_new_cells_window()] + 1u; // update new cell count for diagnostics
         }
         peak_flow_thickness[idx] = h;
@@ -246,10 +268,10 @@ fn update_node(xy: vec2u, n: vec3f, velocity: vec3f, mass: f32, record_peaks: bo
         let cos_beta = textureLoad(basal_topography_texture, vec2<i32>(xy), 0).x;
         wall_load = g_normal * gully_wall_load_factor(cos_beta, k_y);
     }
-    let wall_friction = basal_friction_acceleration(wall_load, sim_settings.snow_density, friction_speed, h, sim_settings.friction_model);
+    let wall_friction = basal_friction_acceleration(wall_load, sim_settings.snow_density, friction_speed, h, sim_settings.friction_model, friction);
     var basal_friction = wall_friction;
     if gully_walls_enabled() {
-        basal_friction = basal_friction_acceleration(g_normal, sim_settings.snow_density, friction_speed, h, sim_settings.friction_model);
+        basal_friction = basal_friction_acceleration(g_normal, sim_settings.snow_density, friction_speed, h, sim_settings.friction_model, friction);
     }
     let friction_acceleration = wall_friction + forest_drag_acceleration(forest_cover, h, friction_speed);
     var new_velocity = vec3f(0.0);
@@ -289,6 +311,39 @@ fn get_h(x: u32, y: u32) -> f32 {
     return node_mass(x_y_to_idx(x, y)) / (sim_settings.snow_density * sim_settings.cell_size * sim_settings.cell_size) * n_z;
 }
 
+// import active_tile_index.wgsl;
+// BEGIN active_tile_index.wgsl
+// Active tiles: the grid passes of the DAMPM global model run only on the
+// WG_SIZE_2D x WG_SIZE_2D tiles that hold particles
+// (or held them in the last step), one workgroup per entry of active_tiles,
+// dispatched indirectly with the tile count that active_tiles.wgsl builds.
+// Pure library module: the importing shader declares active_tiles and imports
+// constants.wgsl and sim_settings.wgsl.
+
+// tiles per grid row
+fn active_tiles_per_row() -> u32 {
+    return (sim_settings.grid_shape.x + WG_SIZE_2D - 1u) / WG_SIZE_2D;
+}
+
+// number of tiles of the grid
+fn number_of_tiles() -> u32 {
+    let rows = (sim_settings.grid_shape.y + WG_SIZE_2D - 1u) / WG_SIZE_2D;
+    return active_tiles_per_row() * rows;
+}
+
+// tile coordinates of the tile index `tile`
+fn tile_coordinates(tile: u32) -> vec2u {
+    let per_row = active_tiles_per_row();
+    return vec2u(tile % per_row, tile / per_row);
+}
+
+// grid cell of invocation `local` in the workgroup of active tile entry
+// `workgroup`; cells beyond the grid edge belong to partial edge tiles
+fn active_tile_cell(workgroup: u32, local: vec2u) -> vec2u {
+    return tile_coordinates(active_tiles[workgroup]) * WG_SIZE_2D + local;
+}
+
+// END active_tile_index.wgsl
 // import earth_pressure.wgsl;
 // BEGIN earth_pressure.wgsl
 // Savage-Hutter earth pressure coefficients (Hutter et al. 1993) for the grid
@@ -486,13 +541,17 @@ fn arc_step(position: vec3f, v_step: vec3f, n: vec3f, bed_kappa: f32, dt: f32) -
 // BEGIN friction.wgsl
 // Shared basal friction models.
 // Pure library module: it is textually imported and relies on the importing
-// module importing constants.wgsl and sim_settings.wgsl (sim_settings, g).
+// module importing constants.wgsl, sim_settings.wgsl (sim_settings, g) and
+// float_checks.wgsl (is_nan).
 // Returns a deceleration magnitude (m/s^2) acting against the flow direction,
 // given the effective bed-normal acceleration g_eff (m/s^2), the flow density
 // (kg/m^3), the proposed flow speed (m/s) and the flow depth h (m).
 // model: 0 coulomb, 1 voellmy, 2 voellmy minshear, 3 samosAT,
 // 4 voellmy with cohesion (stub), 5 mu(I), 6 k-epsilon
-fn basal_friction_acceleration(g_eff: f32, density: f32, proposed_speed: f32, h: f32, model: u32) -> f32 {
+// params holds the friction and drag coefficients at the flow's location:
+// the settings, or the friction map of the DAMPM global model.
+fn basal_friction_acceleration(g_eff: f32, density: f32, proposed_speed: f32, h: f32, model: u32,
+                               params: FrictionParameters) -> f32 {
     if proposed_speed < sim_settings.velocity_threshold || model >= 7u {
         return 0.0;
     }
@@ -502,7 +561,7 @@ fn basal_friction_acceleration(g_eff: f32, density: f32, proposed_speed: f32, h:
 
     let mass_per_area = density * max(h, 1e-3);
     let normal_stress = g_eff_magnitude * mass_per_area;
-    let friction_coefficient = sim_settings.friction_coefficient;
+    let friction_coefficient = params.friction_coefficient;
     var shear_stress = 0.0;
     // Coulomb friction model
     if model == 0u || model == 1u || model == 2u {
@@ -543,13 +602,13 @@ fn basal_friction_acceleration(g_eff: f32, density: f32, proposed_speed: f32, h:
     // equilibrium turbulent kinetic energy (see k_epsilon_sqrt_k_equilibrium)
     else if model == 6u {
         let h_clamped = max(h, 1e-3);
-        let sqrt_k = k_epsilon_sqrt_k_equilibrium(proposed_speed, g_eff_magnitude, h_clamped);
-        return k_epsilon_deceleration(g_eff_magnitude, h_clamped, sqrt_k * sqrt_k);
+        let sqrt_k = k_epsilon_sqrt_k_equilibrium(proposed_speed, g_eff_magnitude, h_clamped, params);
+        return k_epsilon_deceleration(g_eff_magnitude, h_clamped, sqrt_k * sqrt_k, params);
     }
 
     // Voellmy-style turbulent drag contribution
     if model == 1u || model == 2u {
-        shear_stress = shear_stress + density * proposed_speed * proposed_speed * g / sim_settings.drag_coefficient;
+        shear_stress = shear_stress + density * proposed_speed * proposed_speed * g / params.drag_coefficient;
     }
     // Voellmy min shear: a constant basal shear independent of load
     if model == 2u {
@@ -557,6 +616,28 @@ fn basal_friction_acceleration(g_eff: f32, density: f32, proposed_speed: f32, h:
     }
 
     return shear_stress / max(mass_per_area, 1e-6);
+}
+
+// Coulomb friction coefficient mu and Voellmy drag coefficient xi (m/s^2)
+// the friction models read
+struct FrictionParameters {
+    friction_coefficient: f32,
+    drag_coefficient: f32,
+};
+
+// the uniform friction parameters of the settings
+fn settings_friction_parameters() -> FrictionParameters {
+    return FrictionParameters(sim_settings.friction_coefficient, sim_settings.drag_coefficient);
+}
+
+// The friction map value of a cell (x = mu, y = xi) where it is set, the
+// settings elsewhere: a NaN channel falls back to its setting.
+fn friction_parameters_from_map(map_value: vec2f) -> FrictionParameters {
+    let settings = settings_friction_parameters();
+    return FrictionParameters(
+        select(map_value.x, settings.friction_coefficient, is_nan(map_value.x)),
+        select(map_value.y, settings.drag_coefficient, is_nan(map_value.y)),
+    );
 }
 
 // One-equation k-epsilon closure of the basal stress (friction model 6).
@@ -575,8 +656,8 @@ fn basal_friction_acceleration(g_eff: f32, density: f32, proposed_speed: f32, h:
 // the equilibrium with alpha_c = 0 exactly Voellmy for any c_mu.
 
 // mixing length l / h of the k-epsilon closure: Voellmy xi = g (h / l)^2
-fn k_epsilon_length_ratio() -> f32 {
-    return sqrt(g / sim_settings.drag_coefficient);
+fn k_epsilon_length_ratio(params: FrictionParameters) -> f32 {
+    return sqrt(g / params.drag_coefficient);
 }
 
 // sqrt(k) of the local equilibrium P = eps at speed `speed`, bed-normal
@@ -585,11 +666,11 @@ fn k_epsilon_length_ratio() -> f32 {
 // It is unique (one sign change) and at least A. Newton from
 // s0 = A + B^(1/3), where f(s0) >= 0 and f is convex for s >= A, decreases
 // monotonically onto it.
-fn k_epsilon_sqrt_k_equilibrium(speed: f32, g_n: f32, h: f32) -> f32 {
+fn k_epsilon_sqrt_k_equilibrium(speed: f32, g_n: f32, h: f32, params: FrictionParameters) -> f32 {
     let c_mu = sim_settings.k_epsilon_c_mu;
-    let lambda = k_epsilon_length_ratio();
+    let lambda = k_epsilon_length_ratio(params);
     let a = lambda * speed / sqrt(sqrt(c_mu));
-    let b = sim_settings.k_epsilon_contact_production * sim_settings.friction_coefficient
+    let b = sim_settings.k_epsilon_contact_production * params.friction_coefficient
         * g_n * lambda * h * speed / pow(c_mu, 0.75);
     if b <= 0.0 {
         return a;
@@ -605,8 +686,8 @@ fn k_epsilon_sqrt_k_equilibrium(speed: f32, g_n: f32, h: f32) -> f32 {
 
 // basal friction deceleration (m/s^2) of the k-epsilon closure for the
 // fluctuation energy k (m^2/s^2)
-fn k_epsilon_deceleration(g_n: f32, h: f32, k: f32) -> f32 {
-    return sim_settings.friction_coefficient * g_n
+fn k_epsilon_deceleration(g_n: f32, h: f32, k: f32, params: FrictionParameters) -> f32 {
+    return params.friction_coefficient * g_n
         + sqrt(sim_settings.k_epsilon_c_mu) * k / h;
 }
 
@@ -855,6 +936,8 @@ struct SimSettings {
     // constant c_mu and the fraction of the Coulomb work producing k
     k_epsilon_c_mu: f32,
     k_epsilon_contact_production: f32,
+    // simulated time (s) at which the run ends; 0 disables it
+    max_time: f32,
 };
 
 @group(0) @binding(0) var<uniform> sim_settings: SimSettings;
@@ -869,6 +952,14 @@ const SIM_FLAG_FOREST: u32 = 1u << 10u;
 
 fn forest_enabled() -> bool {
     return (sim_settings.flags & SIM_FLAG_FOREST) != 0u;
+}
+
+// SimFlags::FRICTION_MAP (settings.rs): the DAMPM global model reads mu and
+// xi per cell from the friction map texture
+const SIM_FLAG_FRICTION_MAP: u32 = 1u << 11u;
+
+fn friction_map_enabled() -> bool {
+    return (sim_settings.flags & SIM_FLAG_FRICTION_MAP) != 0u;
 }
 
 // SimFlags::ENTRAINMENT (settings.rs): the DAMPM global model entrains the
@@ -887,9 +978,21 @@ fn gully_walls_enabled() -> bool {
 
 // length in steps of the no-new-cells rolling window: the fastest material
 // moves at most cfl cells per step, so round(travel / cfl) steps cover the same
-// front travel at any cfl; at least 10 steps
+// front travel at any cfl; at least 10 steps. The rolling window buffer holds
+// one slot per step plus the running sum at index no_new_cells_window().
 fn no_new_cells_window() -> u32 {
-    return max(10u, u32(round(sim_settings.no_new_cells_travel / sim_settings.cfl)));
+    return max(10u, u32(round(max(sim_settings.no_new_cells_travel, 0.0) / sim_settings.cfl)));
+}
+
+// max_time 0 runs without an end time; must match SimSettings::max_time_enabled
+fn max_time_enabled() -> bool {
+    return sim_settings.max_time > 0.0;
+}
+
+// no_new_cells_travel <= 0 disables the no-new-cells stop criterion; must
+// match SimSettings::no_new_cells_enabled
+fn no_new_cells_enabled() -> bool {
+    return sim_settings.no_new_cells_travel > 0.0;
 }
 
 // END sim_settings.wgsl
@@ -939,6 +1042,8 @@ const SIM_INFO_NO_NEW_CELLS: u32 = 1u << 29u;
 const SIM_INFO_AT_REST: u32 = 1u << 28u;
 // total momentum fell below momentum_stop_fraction of its peak
 const SIM_INFO_LOW_MOMENTUM: u32 = 1u << 27u;
+// the simulated time reached max_time
+const SIM_INFO_MAX_TIME: u32 = 1u << 26u;
 
 struct AtomicValues {
     peak_velocity: atomic<u32>,

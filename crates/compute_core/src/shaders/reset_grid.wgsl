@@ -7,28 +7,54 @@
 @group(0) @binding(6) var<storage, read_write> grid_momentum_z_atomic: array<i32>;
 // 3D model: cells that hold a depositing particle
 @group(0) @binding(7) var<storage, read_write> grid_occupied: array<u32>;
+// reset_grid_tiled only: the active tiles (active_tiles.wgsl)
+@group(0) @binding(8) var<storage> active_tiles: array<u32>;
 
 @compute @workgroup_size(WG_SIZE_2D, WG_SIZE_2D, 1)
 fn reset_grid(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (sim_info.flags & SIM_INFO_STOPPED) != 0u {
         return;
     }
-    if global_id.x < sim_settings.grid_shape.x && global_id.y < sim_settings.grid_shape.y {
-        grid_mass_atomic[xy_to_idx(global_id.xy)] = 0u; // Reset grid masses for the new timestep
-        grid_momentum_atomic[xy_to_idx(global_id.xy) * 2u] = 0; // Reset grid momentum (u) for the new timestep
-        grid_momentum_atomic[xy_to_idx(global_id.xy) * 2u + 1u] = 0; // Reset grid momentum (v) for the new timestep
-        grid_momentum_z_atomic[xy_to_idx(global_id.xy)] = 0; // Reset grid momentum (w) of the terrain-following model
-        if (sim_settings.flags & SIM_FLAG_GRID_OCCUPIED) != 0u {
-            grid_occupied[xy_to_idx(global_id.xy)] = 0u;
-        }
-        grid_forces_atomic[xy_to_idx(global_id.xy) * 2u] = 0; // Reset grid forces (x) for the new timestep
-        grid_forces_atomic[xy_to_idx(global_id.xy) * 2u + 1u] = 0; // Reset grid forces (y) for the new timestep
-    }
+    reset_cell(global_id.xy);
     if global_id.x == 0u && global_id.y == 0u {
-        atomicStore(&atomic_values.peak_velocity, 0u); // reset peak velocity for diagnostics
-        atomicStore(&atomic_values.peak_flow_thickness, 0u); // reset peak flow thickness for diagnostics
-        adapt_quantization(); // no_atomic_float
+        reset_step_globals();
     }
+}
+
+// The same reset on the active tiles only: the nodes outside them hold no
+// mass or momentum (active_tiles.wgsl). The first workgroup also resets the
+// per-step values.
+@compute @workgroup_size(WG_SIZE_2D, WG_SIZE_2D, 1)
+fn reset_grid_tiled(@builtin(workgroup_id) workgroup: vec3u, @builtin(local_invocation_id) local: vec3u) {
+    if (sim_info.flags & SIM_INFO_STOPPED) != 0u {
+        return;
+    }
+    reset_cell(active_tile_cell(workgroup.x, local.xy));
+    if workgroup.x == 0u && local.x == 0u && local.y == 0u {
+        reset_step_globals();
+    }
+}
+
+fn reset_cell(cell: vec2u) {
+    if cell.x < sim_settings.grid_shape.x && cell.y < sim_settings.grid_shape.y {
+        let idx = xy_to_idx(cell);
+        grid_mass_atomic[idx] = 0u; // Reset grid masses for the new timestep
+        grid_momentum_atomic[idx * 2u] = 0; // Reset grid momentum (u) for the new timestep
+        grid_momentum_atomic[idx * 2u + 1u] = 0; // Reset grid momentum (v) for the new timestep
+        grid_momentum_z_atomic[idx] = 0; // Reset grid momentum (w) of the terrain-following model
+        if (sim_settings.flags & SIM_FLAG_GRID_OCCUPIED) != 0u {
+            grid_occupied[idx] = 0u;
+        }
+        grid_forces_atomic[idx * 2u] = 0; // Reset grid forces (x) for the new timestep
+        grid_forces_atomic[idx * 2u + 1u] = 0; // Reset grid forces (y) for the new timestep
+    }
+}
+
+// the diagnostics of the step and the integer-atomic grid ranges
+fn reset_step_globals() {
+    atomicStore(&atomic_values.peak_velocity, 0u); // reset peak velocity for diagnostics
+    atomicStore(&atomic_values.peak_flow_thickness, 0u); // reset peak flow thickness for diagnostics
+    adapt_quantization(); // no_atomic_float
 }
 
 // Adapts the integer-atomic grid ranges to the fullest node of the last step
@@ -61,6 +87,39 @@ fn adapt_quantization() {
     );
 }
 
+// import active_tile_index.wgsl;
+// BEGIN active_tile_index.wgsl
+// Active tiles: the grid passes of the DAMPM global model run only on the
+// WG_SIZE_2D x WG_SIZE_2D tiles that hold particles
+// (or held them in the last step), one workgroup per entry of active_tiles,
+// dispatched indirectly with the tile count that active_tiles.wgsl builds.
+// Pure library module: the importing shader declares active_tiles and imports
+// constants.wgsl and sim_settings.wgsl.
+
+// tiles per grid row
+fn active_tiles_per_row() -> u32 {
+    return (sim_settings.grid_shape.x + WG_SIZE_2D - 1u) / WG_SIZE_2D;
+}
+
+// number of tiles of the grid
+fn number_of_tiles() -> u32 {
+    let rows = (sim_settings.grid_shape.y + WG_SIZE_2D - 1u) / WG_SIZE_2D;
+    return active_tiles_per_row() * rows;
+}
+
+// tile coordinates of the tile index `tile`
+fn tile_coordinates(tile: u32) -> vec2u {
+    let per_row = active_tiles_per_row();
+    return vec2u(tile % per_row, tile / per_row);
+}
+
+// grid cell of invocation `local` in the workgroup of active tile entry
+// `workgroup`; cells beyond the grid edge belong to partial edge tiles
+fn active_tile_cell(workgroup: u32, local: vec2u) -> vec2u {
+    return tile_coordinates(active_tiles[workgroup]) * WG_SIZE_2D + local;
+}
+
+// END active_tile_index.wgsl
 // import constants.wgsl;
 // BEGIN constants.wgsl
 // Shared constants without dependencies.
@@ -147,6 +206,8 @@ struct SimSettings {
     // constant c_mu and the fraction of the Coulomb work producing k
     k_epsilon_c_mu: f32,
     k_epsilon_contact_production: f32,
+    // simulated time (s) at which the run ends; 0 disables it
+    max_time: f32,
 };
 
 @group(0) @binding(0) var<uniform> sim_settings: SimSettings;
@@ -161,6 +222,14 @@ const SIM_FLAG_FOREST: u32 = 1u << 10u;
 
 fn forest_enabled() -> bool {
     return (sim_settings.flags & SIM_FLAG_FOREST) != 0u;
+}
+
+// SimFlags::FRICTION_MAP (settings.rs): the DAMPM global model reads mu and
+// xi per cell from the friction map texture
+const SIM_FLAG_FRICTION_MAP: u32 = 1u << 11u;
+
+fn friction_map_enabled() -> bool {
+    return (sim_settings.flags & SIM_FLAG_FRICTION_MAP) != 0u;
 }
 
 // SimFlags::ENTRAINMENT (settings.rs): the DAMPM global model entrains the
@@ -179,9 +248,21 @@ fn gully_walls_enabled() -> bool {
 
 // length in steps of the no-new-cells rolling window: the fastest material
 // moves at most cfl cells per step, so round(travel / cfl) steps cover the same
-// front travel at any cfl; at least 10 steps
+// front travel at any cfl; at least 10 steps. The rolling window buffer holds
+// one slot per step plus the running sum at index no_new_cells_window().
 fn no_new_cells_window() -> u32 {
-    return max(10u, u32(round(sim_settings.no_new_cells_travel / sim_settings.cfl)));
+    return max(10u, u32(round(max(sim_settings.no_new_cells_travel, 0.0) / sim_settings.cfl)));
+}
+
+// max_time 0 runs without an end time; must match SimSettings::max_time_enabled
+fn max_time_enabled() -> bool {
+    return sim_settings.max_time > 0.0;
+}
+
+// no_new_cells_travel <= 0 disables the no-new-cells stop criterion; must
+// match SimSettings::no_new_cells_enabled
+fn no_new_cells_enabled() -> bool {
+    return sim_settings.no_new_cells_travel > 0.0;
 }
 
 // END sim_settings.wgsl
@@ -231,6 +312,8 @@ const SIM_INFO_NO_NEW_CELLS: u32 = 1u << 29u;
 const SIM_INFO_AT_REST: u32 = 1u << 28u;
 // total momentum fell below momentum_stop_fraction of its peak
 const SIM_INFO_LOW_MOMENTUM: u32 = 1u << 27u;
+// the simulated time reached max_time
+const SIM_INFO_MAX_TIME: u32 = 1u << 26u;
 
 struct AtomicValues {
     peak_velocity: atomic<u32>,

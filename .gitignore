@@ -257,3 +257,4 @@ frontend/data/
 
 # generated PDF versions of the doc figures (PNGs are used in the docs)
 docs/figures/*.pdf
+data/brienz/

@@ -111,7 +111,12 @@ struct Args {
     particle_sort_interval: Option<u32>,
     #[arg(long)]
     momentum_stop_fraction: Option<f32>,
+    /// Simulated time (s) at which the run ends; 0 disables it
     #[arg(long)]
+    max_time: Option<f32>,
+    /// Stop when fewer than 4 cells were newly reached while the fastest
+    /// material could travel this many cells (default 65); <= 0 disables it
+    #[arg(long, allow_negative_numbers = true)]
     no_new_cells_travel: Option<f32>,
     #[arg(long)]
     reference_surface_length: Option<f32>,
@@ -265,6 +270,13 @@ struct Args {
     enable_grid_occupied: Option<bool>,
     #[arg(long, value_parser = parse_bool)]
     enable_center_of_mass: Option<bool>,
+    /// DAMPM global model: run the grid passes only on the tiles that hold
+    /// particles (default true)
+    #[arg(long)]
+    enable_active_tiles: Option<bool>,
+    /// Time every pass on the GPU and print the totals
+    #[arg(long)]
+    profile_gpu_passes: Option<bool>,
     /// Integer (fixed point) grid atomics even on GPUs with float atomics;
     /// `--integer-atomics` alone means true
     #[arg(long, value_parser = parse_bool, num_args = 0..=1, default_missing_value = "true")]
@@ -323,6 +335,12 @@ impl Args {
         if let Some(value) = self.enable_center_of_mass {
             settings.enable_center_of_mass = Some(value);
         }
+        if let Some(value) = self.enable_active_tiles {
+            settings.enable_active_tiles = Some(value);
+        }
+        if let Some(value) = self.profile_gpu_passes {
+            settings.profile_gpu_passes = Some(value);
+        }
         if let Some(value) = self.integer_atomics {
             settings.integer_atomics = Some(value);
         }
@@ -346,6 +364,9 @@ impl Args {
         }
         if let Some(value) = self.momentum_stop_fraction {
             settings.momentum_stop_fraction = Some(value);
+        }
+        if let Some(value) = self.max_time {
+            settings.max_time = Some(value);
         }
         if let Some(value) = self.no_new_cells_travel {
             settings.no_new_cells_travel = Some(value);
@@ -911,6 +932,7 @@ mod tests {
             batch_compute_steps: None,
             particle_sort_interval: None,
             momentum_stop_fraction: None,
+            max_time: None,
             no_new_cells_travel: None,
             reference_surface_length: None,
             flight_terminal_velocity: None,
@@ -976,6 +998,8 @@ mod tests {
             release_slope_width: None,
             release_slope_smoothing_length: None,
             enable_center_of_mass: None,
+            enable_active_tiles: None,
+            profile_gpu_passes: None,
             integer_atomics: None,
             particle_placement: Some(ParticlePlacement::UniformRelaxed),
         };

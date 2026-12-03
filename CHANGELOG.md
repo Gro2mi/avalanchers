@@ -5,6 +5,41 @@ All notable changes to this project might be documented in this file.
 ## [Unreleased]
 
 ### Added
+- Active tiles for the DAMPM global model (`enable_active_tiles`, default true; CLI
+  `--enable-active-tiles`): the grid reset, grid physics and center-of-mass partials run only on
+  the 16x16 tiles that hold particles. Each step rebuilds the tile list (`active_tiles.wgsl`:
+  particles mark their tiles, de-duplicated per workgroup, then a compaction pass), and the tiled
+  passes are dispatched indirectly over it. The results are bit for bit those of the whole grid.
+  On an Iris Xe a 25-run Brienz batch takes 2.6 instead of 4.5 ms per step: the grid reset dropped
+  from 1.16 to 0.20 ms and the grid physics from 1.29 to 0.38 ms. Benchmark 2 (1000 runs) went from
+  4.2 to 2.2 min and Benchmark 1 from 23 to 18 s. The device now requests up to 16 storage buffers
+  per stage; GPUs with fewer than 15 keep the whole-grid passes.
+- The tile-sorted P2G (GPUs without float atomics) flushes only the node box of each workgroup's
+  particles instead of all 31 x 31 shared tile slots: about 100 instead of 961 slots per workgroup,
+  1.25 to 1.03 ms per step for a 25-run Brienz batch on an Iris Xe. The grids are unchanged.
+  The 3D kernel deposits and flushes the z momentum in the same pass over the stencil and the box as
+  mass and xy momentum, so the weights are evaluated once (about 5 % less P2G time).
+- `profile_gpu_passes` setting (CLI `--profile-gpu-passes`): GPU time per pass from timestamp
+  queries, as `PySimulation.gpu_pass_times` and a table in the run log.
+- Friction maps for the DAMPM global model: `PySimulation.set_friction_map(friction_coefficient,
+  drag_coefficient)` (Rust `Simulation::set_friction_map`) sets mu and xi per cell, replacing the
+  `friction_coefficient` and `drag_coefficient` settings where a cell holds a value (NaN cells keep
+  them). Stored as an `Rg32Float` texture (`TextureName::FrictionMap`, flag `FRICTION_MAP`, 1 << 11)
+  read by the grid physics and the landing friction of detached particles; the other models reject a
+  map. Changing the values keeps a stored initial state, so parameter sets can run side by side.
+  `basal_friction_acceleration` in `friction.wgsl` takes the parameters as an argument.
+- `validation/brienz_benchmark2.py` runs the ensemble in batches by default: `--batch-size` runs
+  (25) as tiles of one grid, separated by gutters of missing DEM data and with their own mu and xi
+  from the friction map, which shares the fixed per-step GPU overhead between them. `--sequential`
+  keeps one run at a time.
+- `max_time` setting (CLI `--max-time`): the simulated time in s at which a run ends, with stop
+  flag `MAX_TIME` (1 << 26). The last time step is shortened to land on it (within two steps of the
+  end the rest is split in halves, so the final step is never a tiny remainder), so a run ends at
+  exactly `max_time` with every model. 0, the default, disables it; runs without it keep their
+  settings hash.
+- `validation/brienz_benchmark1.py` and `validation/brienz_benchmark2.py` recreate the performance
+  benchmarks of Kammholz et al. (Sec. 3.3.3) on the 2023 Brienz/Brinzauls rockslide: one run at 1 m
+  and 1000 Voellmy runs at 5 m, with the inputs of the Slab-Pro examples downloaded on first use.
 - `k-epsilon` friction model (id 6, aliases `k-eps`, `keps`, `kepsilon`): a one-equation k-ε closure
   of the basal stress, tau_b = mu sigma_b + rho c_mu^(1/2) k, with the depth-averaged turbulent
   kinetic energy k in local equilibrium of production by the basal shear work and dissipation
@@ -71,6 +106,10 @@ All notable changes to this project might be documented in this file.
   changed with `update_settings` affect run again.
 
 ### Changed
+- The no-new-cells stop criterion keeps a running sum of the rolling window instead of summing every
+  slot in a single GPU thread each step, so its cost no longer grows with the window length (an
+  8000-step window took 2.7 instead of 0.9 ms per step on the 5 m Brienz case). `no_new_cells_travel`
+  of 0 or below now disables the criterion (CLI `--no-new-cells-travel 0`).
 - `enable_entrainment` now defaults to false (it had no effect before entrainment existed), and
   all verification scripts, settings files, examples and notebooks set it to false explicitly.
 - Grid models renamed: `3d-depth-averaged` is now **DAMPM global** (`dampm-global-cartesian`, short `global`),

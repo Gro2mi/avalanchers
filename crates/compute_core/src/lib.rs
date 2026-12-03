@@ -45,6 +45,8 @@ bitflags! {
         /// may have wrapped around: its mass more than doubled within one
         /// step (see [`SimInfo::mass_scale`]).
         const QUANTIZATION_OVERFLOW    = 1 << 5;
+        /// The simulated time reached `max_time`.
+        const MAX_TIME                 = 1 << 26;
         const LOW_MOMENTUM             = 1 << 27;
         const AT_REST                  = 1 << 28;
         const NO_NEW_CELLS             = 1 << 29;
@@ -302,7 +304,9 @@ impl SimInfo {
             return None;
         }
         // the order of update_sim_info.wgsl, which sets only the first that holds
-        Some(if flags.contains(SimInfoFlags::ALL_PARTICLES_STOPPED) {
+        Some(if flags.contains(SimInfoFlags::MAX_TIME) {
+            "the simulated time reached max_time"
+        } else if flags.contains(SimInfoFlags::ALL_PARTICLES_STOPPED) {
             "all particles stopped"
         } else if flags.contains(SimInfoFlags::AT_REST) {
             "99 % of the particles came to rest"
@@ -680,6 +684,61 @@ struct SimulationPipelines {
     center_of_mass: ComputePipeline,
 }
 
+/// Pipelines and bind groups of the active-tile passes of the DAMPM global
+/// model (see active_tiles.wgsl): the grid passes run only on the 16x16 tiles
+/// that hold particles, dispatched indirectly.
+struct ActiveTilePasses {
+    mark: (ComputePipeline, BindGroup),
+    build: (ComputePipeline, BindGroup),
+    reset_grid: (ComputePipeline, BindGroup),
+    grid_physics: (ComputePipeline, BindGroup),
+    center_of_mass_partials: (ComputePipeline, BindGroup),
+    dispatch_tiles: u32,
+}
+
+/// Storage buffers the tiled grid physics of the DAMPM global model binds.
+const ACTIVE_TILES_STORAGE_BUFFERS: u32 = 15;
+
+/// Timestamp query pairs (one per dispatch) recorded per submission when
+/// profiling the passes; the dispatches beyond them run untimed.
+const PROFILER_QUERY_PAIRS: u32 = 2048;
+
+/// GPU time per pass, measured with timestamp queries around each dispatch.
+struct PassProfiler {
+    query_set: wgpu::QuerySet,
+    /// Total GPU time (ns) and number of dispatches per pass label.
+    totals: std::collections::BTreeMap<&'static str, (f64, u64)>,
+}
+
+/// Number of workgroups of one dispatch: given, or read by the GPU from the
+/// indirect argument buffer.
+#[derive(Clone, Copy)]
+enum Workgroups<'a> {
+    Direct(u32, u32, u32),
+    Indirect(&'a wgpu::Buffer),
+}
+
+/// One dispatch of a simulation step.
+struct Dispatch<'a> {
+    label: &'static str,
+    pipeline: &'a ComputePipeline,
+    bind_group: &'a BindGroup,
+    workgroups: Workgroups<'a>,
+}
+
+impl Dispatch<'_> {
+    fn record(&self, compute_pass: &mut wgpu::ComputePass<'_>) {
+        compute_pass.set_pipeline(self.pipeline);
+        compute_pass.set_bind_group(0, self.bind_group, &[]);
+        match self.workgroups {
+            Workgroups::Direct(x, y, z) => compute_pass.dispatch_workgroups(x, y, z),
+            Workgroups::Indirect(arguments) => {
+                compute_pass.dispatch_workgroups_indirect(arguments, 0)
+            }
+        }
+    }
+}
+
 /// Pipelines and bind groups of the optional tile-sorted P2G.
 struct ParticleSort {
     clear_bins: (ComputePipeline, BindGroup),
@@ -784,6 +843,17 @@ pub struct ComputeOrchestrator {
     pub enable_center_of_mass: bool,
     center_of_mass_biggest_blob: bool,
     initial_particles: Option<InitialParticles>,
+    /// Run the grid passes of the DAMPM global model on the active tiles only
+    /// (when the adapter allows [`ACTIVE_TILES_STORAGE_BUFFERS`]).
+    pub enable_active_tiles: bool,
+    active_tiles: Option<ActiveTilePasses>,
+    /// The next step runs the grid passes on the whole grid: the first step
+    /// of a run, which clears what a previous run left on the grid.
+    full_grid_step_pending: bool,
+    /// Storage buffers per shader stage of the device.
+    max_storage_buffers_per_shader_stage: u32,
+    /// Per-pass GPU timing, see [`Self::set_profile_passes`].
+    profiler: Option<PassProfiler>,
 }
 
 impl ComputeOrchestrator {
@@ -926,6 +996,9 @@ impl ComputeOrchestrator {
 
         let max_texture_size = limits.max_texture_dimension_2d;
         let max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size;
+        // the tiled grid physics of the DAMPM global model binds 15
+        let max_storage_buffers_per_shader_stage =
+            min(16, limits.max_storage_buffers_per_shader_stage);
         let max_buffer_size = limits.max_buffer_size;
         let max_compute_invocations_per_workgroup = min(
             limits.max_compute_invocations_per_workgroup,
@@ -1014,10 +1087,7 @@ impl ComputeOrchestrator {
                     max_compute_invocations_per_workgroup,
                     max_storage_buffer_binding_size,
                     max_buffer_size,
-                    max_storage_buffers_per_shader_stage: min(
-                        14,
-                        limits.max_storage_buffers_per_shader_stage,
-                    ),
+                    max_storage_buffers_per_shader_stage,
                     ..Limits::default()
                 },
                 experimental_features: wgpu::ExperimentalFeatures::default(),
@@ -1081,6 +1151,11 @@ impl ComputeOrchestrator {
             enable_center_of_mass: true,
             center_of_mass_biggest_blob: false,
             initial_particles: None,
+            enable_active_tiles: true,
+            active_tiles: None,
+            full_grid_step_pending: true,
+            max_storage_buffers_per_shader_stage,
+            profiler: None,
         })
     }
 
@@ -1130,6 +1205,79 @@ impl ComputeOrchestrator {
 
     pub fn set_enable_center_of_mass(&mut self, enabled: bool) {
         self.enable_center_of_mass = enabled;
+    }
+
+    /// Whether the prepared simulation runs its grid passes on the active
+    /// tiles only (DAMPM global model with `enable_active_tiles`).
+    pub fn active_tiles_enabled(&self) -> bool {
+        self.active_tiles.is_some()
+    }
+
+    /// Times every dispatch of the simulation steps on the GPU with timestamp
+    /// queries; read the totals with [`Self::pass_times`]. Each dispatch then
+    /// runs in its own compute pass, which adds some overhead. Fails without
+    /// the `TIMESTAMP_QUERY` feature.
+    pub fn set_profile_passes(&mut self, enabled: bool) -> Result<()> {
+        if !enabled {
+            self.profiler = None;
+            return Ok(());
+        }
+        if self.profiler.is_some() {
+            return Ok(());
+        }
+        if !self.device.features().contains(Features::TIMESTAMP_QUERY) {
+            return Err(anyhow!("The GPU does not support timestamp queries"));
+        }
+        let query_set = self.device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("Pass Profiler Queries"),
+            ty: wgpu::QueryType::Timestamp,
+            count: 2 * PROFILER_QUERY_PAIRS,
+        });
+        self.profiler = Some(PassProfiler {
+            query_set,
+            totals: Default::default(),
+        });
+        Ok(())
+    }
+
+    /// GPU time per pass since profiling was enabled or last reset: label,
+    /// total milliseconds and number of timed dispatches, slowest first.
+    pub fn pass_times(&self) -> Vec<(String, f64, u64)> {
+        let Some(profiler) = &self.profiler else {
+            return Vec::new();
+        };
+        let mut times: Vec<(String, f64, u64)> = profiler
+            .totals
+            .iter()
+            .map(|(label, (ns, count))| (label.to_string(), ns * 1e-6, *count))
+            .collect();
+        times.sort_by(|a, b| b.1.total_cmp(&a.1));
+        times
+    }
+
+    /// Adds the resolved timestamps of the dispatches `timed` to the totals.
+    async fn accumulate_pass_times(&mut self, timed: &[&'static str]) -> Result<()> {
+        let timestamps: Vec<u64> = self
+            .resources
+            .read_buffer(&self.device, &self.queue, BufferName::GpuTimestamps)
+            .await?;
+        let period = self.queue.get_timestamp_period() as f64;
+        if let Some(profiler) = &mut self.profiler {
+            for (index, label) in timed.iter().enumerate() {
+                let (start, end) = (timestamps[2 * index], timestamps[2 * index + 1]);
+                let entry = profiler.totals.entry(label).or_insert((0.0, 0));
+                entry.0 += end.saturating_sub(start) as f64 * period;
+                entry.1 += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Clears the per-pass totals of the profiler.
+    pub fn reset_pass_times(&mut self) {
+        if let Some(profiler) = &mut self.profiler {
+            profiler.totals.clear();
+        }
     }
 
     // Helper function to safely parse hex ("0x1e84") or decimal strings into a u32 Device ID
@@ -1235,6 +1383,7 @@ impl ComputeOrchestrator {
             self.has_float32_filterable,
             SimFlags::from_u32(sim_settings.flags).is_grid_occupied_enabled(),
             SimFlags::from_u32(sim_settings.flags).is_forest_enabled(),
+            SimFlags::from_u32(sim_settings.flags).is_friction_map_enabled(),
         )?;
         Ok(())
     }
@@ -1284,6 +1433,7 @@ impl ComputeOrchestrator {
             self.has_float32_filterable,
             SimFlags::from_u32(sim_settings.flags).is_grid_occupied_enabled(),
             SimFlags::from_u32(sim_settings.flags).is_forest_enabled(),
+            SimFlags::from_u32(sim_settings.flags).is_friction_map_enabled(),
         )?;
 
         self.resources.write_buffer(
@@ -2173,7 +2323,12 @@ impl ComputeOrchestrator {
                 sim_settings.cfl,
                 sim_settings.cell_size,
                 self.initial_max_thickness,
-            ),
+            )
+            .min(if sim_settings.max_time_enabled() {
+                sim_settings.max_time
+            } else {
+                f32::INFINITY
+            }),
             elevation_threshold: minimum_dem_elevation - 0.1,
             ..Default::default()
         };
@@ -2188,11 +2343,9 @@ impl ComputeOrchestrator {
             BufferName::SimSettings,
             sim_settings.as_bytes(),
         )?;
-        // every slot starts full so the run cannot stop before one window passed
-        let window = sim_settings.no_new_cells_window();
         self.add_buffer_with_data(
             BufferName::NewCellsRollingWindow,
-            &vec![window; window as usize],
+            &sim_settings.no_new_cells_initial_window(),
             BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
         );
 
@@ -2354,6 +2507,73 @@ impl ComputeOrchestrator {
         self.prepared_model = Some(sim_settings.sim_model);
         self.center_of_mass_biggest_blob =
             SimFlags::from_u32(sim_settings.flags).is_center_of_mass_biggest_blob_enabled();
+        self.prepare_active_tiles(sim_settings)?;
+        Ok(())
+    }
+
+    /// Sets up the active-tile passes of the DAMPM global model (see
+    /// active_tiles.wgsl), unless disabled or the device binds too few storage
+    /// buffers. The first step of the run uses the whole grid.
+    fn prepare_active_tiles(&mut self, sim_settings: &settings::SimSettings) -> Result<()> {
+        self.active_tiles = None;
+        self.full_grid_step_pending = true;
+        if !self.enable_active_tiles || sim_settings.sim_model != SimModel::GlobalCartesian.as_int()
+        {
+            return Ok(());
+        }
+        if self.max_storage_buffers_per_shader_stage < ACTIVE_TILES_STORAGE_BUFFERS {
+            debug!(
+                "The GPU binds {} storage buffers per stage, the active tiles need {};                  the grid passes run on the whole grid",
+                self.max_storage_buffers_per_shader_stage, ACTIVE_TILES_STORAGE_BUFFERS
+            );
+            return Ok(());
+        }
+        let tiles = sim_settings.grid_shape_x.div_ceil(WORKGROUP_SIZE_2D)
+            * sim_settings.grid_shape_y.div_ceil(WORKGROUP_SIZE_2D);
+        self.add_buffer_with_data(
+            BufferName::TileFlags,
+            &vec![0u32; 2 * tiles as usize],
+            BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        );
+        self.add_buffer(
+            BufferName::ActiveTiles,
+            tiles as usize * size_of::<u32>(),
+            BufferUsages::STORAGE,
+        );
+        self.add_buffer_with_data(
+            BufferName::ActiveTileArgs,
+            &[0u32, 1, 1],
+            BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+        );
+        let shaders = [
+            ShaderName::MarkActiveTiles,
+            ShaderName::BuildActiveTiles,
+            ShaderName::ResetGridTiled,
+            ShaderName::GridPhysics3DTiled,
+            ShaderName::CenterOfMassPartialsTiled,
+        ];
+        self.shader_configs.prepare(&shaders);
+        let mut passes = Vec::with_capacity(shaders.len());
+        for shader in shaders {
+            let config = self
+                .shader_configs
+                .get(&shader)
+                .ok_or_else(|| anyhow!("{shader} shader config not found"))?;
+            passes.push((
+                config.pipeline.clone(),
+                config.create_bind_group(&self.device, &self.resources)?,
+            ));
+        }
+        let mut passes = passes.into_iter();
+        let mut next = || passes.next().expect("one pass per shader");
+        self.active_tiles = Some(ActiveTilePasses {
+            mark: next(),
+            build: next(),
+            reset_grid: next(),
+            grid_physics: next(),
+            center_of_mass_partials: next(),
+            dispatch_tiles: tiles.div_ceil(self.max_compute_invocations_per_workgroup),
+        });
         Ok(())
     }
 
@@ -2392,6 +2612,14 @@ impl ComputeOrchestrator {
         }
         if steps == 0 {
             return self.get_sim_info().await;
+        }
+        if self.profiler.is_some() {
+            // the resources are replaced on terrain analysis
+            self.ensure_buffer(
+                BufferName::GpuTimestamps,
+                2 * PROFILER_QUERY_PAIRS as usize * size_of::<u64>(),
+                BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC,
+            );
         }
 
         let simulation_pipelines = self
@@ -2434,126 +2662,252 @@ impl ComputeOrchestrator {
         let particle_sort = self.particle_sort.as_ref();
         let weak_pressure = self.weak_pressure.as_ref();
         let entrain_particles = self.entrain_particles.as_ref();
+        let active_tiles = self.active_tiles.as_ref();
+        let active_tile_args = match active_tiles {
+            Some(_) => Some(
+                self.resources
+                    .get_buffer(&BufferName::ActiveTileArgs)
+                    .ok_or_else(|| anyhow!("ActiveTileArgs buffer not found"))?,
+            ),
+            None => None,
+        };
+        let grid_2d = Workgroups::Direct(
+            self.dispatch_number_workgroups_x_2d,
+            self.dispatch_number_workgroups_y_2d,
+            1,
+        );
+        let particles_1d = Workgroups::Direct(self.dispatch_number_workgroups_1d, 1, 1);
+        let profiler = self.profiler.as_ref();
+        // labels of the timed dispatches, in query order
+        let mut timed: Vec<&'static str> = Vec::new();
         let mut steps_since_particle_sort = self.steps_since_particle_sort;
+        let mut full_grid_step = self.full_grid_step_pending;
+        let mut dispatches: Vec<Dispatch> = Vec::with_capacity(16);
         for _ in 0..steps {
             if let (Some(source), Some(destination)) =
                 (mass_buffer.as_ref(), mass_previous_buffer.as_ref())
             {
                 command_encoder.copy_buffer_to_buffer(source, 0, destination, 0, mass_copy_bytes);
             }
-            let mut compute_pass =
-                command_encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("Simulation Step Pass"),
-                    timestamp_writes: None,
+            dispatches.clear();
+            // the active tiles of this step; the first step of a run still
+            // runs the grid passes on the whole grid
+            if let Some(tiles) = active_tiles {
+                dispatches.push(Dispatch {
+                    label: "mark_active_tiles",
+                    pipeline: &tiles.mark.0,
+                    bind_group: &tiles.mark.1,
+                    workgroups: particles_1d,
                 });
+                dispatches.push(Dispatch {
+                    label: "build_active_tiles",
+                    pipeline: &tiles.build.0,
+                    bind_group: &tiles.build.1,
+                    workgroups: Workgroups::Direct(tiles.dispatch_tiles, 1, 1),
+                });
+            }
+            let tiled = if full_grid_step {
+                None
+            } else {
+                active_tiles.zip(active_tile_args)
+            };
+            full_grid_step = false;
 
-            compute_pass.set_pipeline(&simulation_pipelines.reset_grid);
-            compute_pass.set_bind_group(0, &simulation_bind_groups.reset_grid, &[]);
-            compute_pass.dispatch_workgroups(
-                self.dispatch_number_workgroups_x_2d,
-                self.dispatch_number_workgroups_y_2d,
-                1,
-            );
+            dispatches.push(match tiled {
+                Some((tiles, args)) => Dispatch {
+                    label: "reset_grid",
+                    pipeline: &tiles.reset_grid.0,
+                    bind_group: &tiles.reset_grid.1,
+                    workgroups: Workgroups::Indirect(args),
+                },
+                None => Dispatch {
+                    label: "reset_grid",
+                    pipeline: &simulation_pipelines.reset_grid,
+                    bind_group: &simulation_bind_groups.reset_grid,
+                    workgroups: grid_2d,
+                },
+            });
 
             if let Some(sort) = particle_sort {
                 if steps_since_particle_sort >= self.particle_sort_interval {
                     let passes = [
-                        (&sort.clear_bins, sort.dispatch_bins),
-                        (&sort.count_particles, self.dispatch_number_workgroups_1d),
-                        (&sort.scan_bins, 1),
-                        (&sort.scatter_particles, self.dispatch_number_workgroups_1d),
+                        ("sort_clear_bins", &sort.clear_bins, sort.dispatch_bins),
+                        (
+                            "sort_count_particles",
+                            &sort.count_particles,
+                            self.dispatch_number_workgroups_1d,
+                        ),
+                        ("sort_scan_bins", &sort.scan_bins, 1),
+                        (
+                            "sort_scatter_particles",
+                            &sort.scatter_particles,
+                            self.dispatch_number_workgroups_1d,
+                        ),
                     ];
-                    for ((pipeline, bind_group), workgroups) in passes {
-                        compute_pass.set_pipeline(pipeline);
-                        compute_pass.set_bind_group(0, bind_group, &[]);
-                        compute_pass.dispatch_workgroups(workgroups, 1, 1);
+                    for (label, (pipeline, bind_group), workgroups) in passes {
+                        dispatches.push(Dispatch {
+                            label,
+                            pipeline,
+                            bind_group,
+                            workgroups: Workgroups::Direct(workgroups, 1, 1),
+                        });
                     }
                     steps_since_particle_sort = 0;
                 }
                 steps_since_particle_sort += 1;
-                compute_pass.set_pipeline(&sort.p2g.0);
-                compute_pass.set_bind_group(0, &sort.p2g.1, &[]);
-                compute_pass.dispatch_workgroups(sort.dispatch_p2g, 1, 1);
+                dispatches.push(Dispatch {
+                    label: "p2g",
+                    pipeline: &sort.p2g.0,
+                    bind_group: &sort.p2g.1,
+                    workgroups: Workgroups::Direct(sort.dispatch_p2g, 1, 1),
+                });
             } else {
-                compute_pass.set_pipeline(&simulation_pipelines.p2g);
-                compute_pass.set_bind_group(0, &simulation_bind_groups.p2g, &[]);
-                compute_pass.dispatch_workgroups(self.dispatch_number_workgroups_1d, 1, 1);
+                dispatches.push(Dispatch {
+                    label: "p2g",
+                    pipeline: &simulation_pipelines.p2g,
+                    bind_group: &simulation_bind_groups.p2g,
+                    workgroups: particles_1d,
+                });
             }
             // needs the complete grid mass of this step
             if let Some((pipeline, bind_group)) = weak_pressure {
-                compute_pass.set_pipeline(pipeline);
-                compute_pass.set_bind_group(0, bind_group, &[]);
-                compute_pass.dispatch_workgroups(self.dispatch_number_workgroups_1d, 1, 1);
+                dispatches.push(Dispatch {
+                    label: "weak_pressure",
+                    pipeline,
+                    bind_group,
+                    workgroups: particles_1d,
+                });
             }
 
-            compute_pass.set_pipeline(&simulation_pipelines.grid_physics);
-            compute_pass.set_bind_group(0, &simulation_bind_groups.grid_physics, &[]);
-            compute_pass.dispatch_workgroups(
-                self.dispatch_number_workgroups_x_2d,
-                self.dispatch_number_workgroups_y_2d,
-                1,
-            );
+            dispatches.push(match tiled {
+                Some((tiles, args)) => Dispatch {
+                    label: "grid_physics",
+                    pipeline: &tiles.grid_physics.0,
+                    bind_group: &tiles.grid_physics.1,
+                    workgroups: Workgroups::Indirect(args),
+                },
+                None => Dispatch {
+                    label: "grid_physics",
+                    pipeline: &simulation_pipelines.grid_physics,
+                    bind_group: &simulation_bind_groups.grid_physics,
+                    workgroups: grid_2d,
+                },
+            });
 
             // the entrained mass of this step, before g2p moves the particles
             // off the stencils the grid physics entrained on
             if let Some((pipeline, bind_group)) = entrain_particles {
-                compute_pass.set_pipeline(pipeline);
-                compute_pass.set_bind_group(0, bind_group, &[]);
-                compute_pass.dispatch_workgroups(self.dispatch_number_workgroups_1d, 1, 1);
+                dispatches.push(Dispatch {
+                    label: "entrain_particles",
+                    pipeline,
+                    bind_group,
+                    workgroups: particles_1d,
+                });
             }
 
-            compute_pass.set_pipeline(&simulation_pipelines.particle_update);
-            compute_pass.set_bind_group(0, &simulation_bind_groups.particle_update, &[]);
-            compute_pass.dispatch_workgroups(self.dispatch_number_workgroups_1d, 1, 1);
-
-            compute_pass.set_pipeline(&simulation_pipelines.update_sim_info);
-            compute_pass.set_bind_group(0, &simulation_bind_groups.update_sim_info, &[]);
-            compute_pass.dispatch_workgroups(1, 1, 1);
+            dispatches.push(Dispatch {
+                label: "g2p",
+                pipeline: &simulation_pipelines.particle_update,
+                bind_group: &simulation_bind_groups.particle_update,
+                workgroups: particles_1d,
+            });
+            dispatches.push(Dispatch {
+                label: "update_sim_info",
+                pipeline: &simulation_pipelines.update_sim_info,
+                bind_group: &simulation_bind_groups.update_sim_info,
+                workgroups: Workgroups::Direct(1, 1, 1),
+            });
 
             if self.enable_center_of_mass {
                 if self.center_of_mass_biggest_blob {
-                    compute_pass.set_pipeline(&simulation_pipelines.center_of_mass_seed);
-                    compute_pass.set_bind_group(
-                        0,
-                        &simulation_bind_groups.center_of_mass_seed,
-                        &[],
-                    );
-                    compute_pass.dispatch_workgroups(
-                        self.dispatch_number_workgroups_x_2d,
-                        self.dispatch_number_workgroups_y_2d,
-                        1,
-                    );
-                    compute_pass.set_pipeline(&simulation_pipelines.center_of_mass_propagate);
-                    compute_pass.set_bind_group(
-                        0,
-                        &simulation_bind_groups.center_of_mass_propagate,
-                        &[],
-                    );
-                    compute_pass.dispatch_workgroups(
-                        self.dispatch_number_workgroups_x_2d,
-                        self.dispatch_number_workgroups_y_2d,
-                        1,
-                    );
+                    dispatches.push(Dispatch {
+                        label: "center_of_mass_seed",
+                        pipeline: &simulation_pipelines.center_of_mass_seed,
+                        bind_group: &simulation_bind_groups.center_of_mass_seed,
+                        workgroups: grid_2d,
+                    });
+                    dispatches.push(Dispatch {
+                        label: "center_of_mass_propagate",
+                        pipeline: &simulation_pipelines.center_of_mass_propagate,
+                        bind_group: &simulation_bind_groups.center_of_mass_propagate,
+                        workgroups: grid_2d,
+                    });
                 } else {
-                    compute_pass.set_pipeline(&simulation_pipelines.center_of_mass_partials);
-                    compute_pass.set_bind_group(
-                        0,
-                        &simulation_bind_groups.center_of_mass_partials,
-                        &[],
-                    );
-                    compute_pass.dispatch_workgroups(
-                        self.dispatch_number_workgroups_x_2d,
-                        self.dispatch_number_workgroups_y_2d,
-                        1,
-                    );
+                    dispatches.push(match tiled {
+                        Some((tiles, args)) => Dispatch {
+                            label: "center_of_mass_partials",
+                            pipeline: &tiles.center_of_mass_partials.0,
+                            bind_group: &tiles.center_of_mass_partials.1,
+                            workgroups: Workgroups::Indirect(args),
+                        },
+                        None => Dispatch {
+                            label: "center_of_mass_partials",
+                            pipeline: &simulation_pipelines.center_of_mass_partials,
+                            bind_group: &simulation_bind_groups.center_of_mass_partials,
+                            workgroups: grid_2d,
+                        },
+                    });
                 }
-                compute_pass.set_pipeline(&simulation_pipelines.center_of_mass);
-                compute_pass.set_bind_group(0, &simulation_bind_groups.center_of_mass, &[]);
-                compute_pass.dispatch_workgroups(1, 1, 1);
+                dispatches.push(Dispatch {
+                    label: "center_of_mass",
+                    pipeline: &simulation_pipelines.center_of_mass,
+                    bind_group: &simulation_bind_groups.center_of_mass,
+                    workgroups: Workgroups::Direct(1, 1, 1),
+                });
+            }
+
+            match profiler {
+                // one pass per dispatch, timed while queries are left
+                Some(profiler) => {
+                    for dispatch in &dispatches {
+                        let index = timed.len() as u32;
+                        let timestamp_writes = (index < PROFILER_QUERY_PAIRS).then(|| {
+                            timed.push(dispatch.label);
+                            wgpu::ComputePassTimestampWrites {
+                                query_set: &profiler.query_set,
+                                beginning_of_pass_write_index: Some(2 * index),
+                                end_of_pass_write_index: Some(2 * index + 1),
+                            }
+                        });
+                        let mut compute_pass =
+                            command_encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some(dispatch.label),
+                                timestamp_writes,
+                            });
+                        dispatch.record(&mut compute_pass);
+                    }
+                }
+                None => {
+                    let mut compute_pass =
+                        command_encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("Simulation Step Pass"),
+                            timestamp_writes: None,
+                        });
+                    for dispatch in &dispatches {
+                        dispatch.record(&mut compute_pass);
+                    }
+                }
             }
         }
+        if let (Some(profiler), false) = (profiler, timed.is_empty()) {
+            let timestamps = self
+                .resources
+                .get_buffer(&BufferName::GpuTimestamps)
+                .ok_or_else(|| anyhow!("GpuTimestamps buffer not found"))?;
+            command_encoder.resolve_query_set(
+                &profiler.query_set,
+                0..2 * timed.len() as u32,
+                timestamps,
+                0,
+            );
+        }
+        drop(dispatches);
         self.queue.submit(Some(command_encoder.finish()));
         self.steps_since_particle_sort = steps_since_particle_sort;
+        self.full_grid_step_pending = full_grid_step;
+        if !timed.is_empty() {
+            self.accumulate_pass_times(&timed).await?;
+        }
 
         self.get_sim_info().await
     }
@@ -3234,6 +3588,7 @@ mod tests {
         assert_eq!(with(SimInfoFlags::empty()).stop_reason(), None);
         assert_eq!(with(SimInfoFlags::OUT_OF_BOUNDS).stop_reason(), None);
         for flag in [
+            SimInfoFlags::MAX_TIME,
             SimInfoFlags::ALL_PARTICLES_STOPPED,
             SimInfoFlags::AT_REST,
             SimInfoFlags::LOW_MOMENTUM,

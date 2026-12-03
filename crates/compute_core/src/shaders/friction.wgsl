@@ -1,12 +1,16 @@
 // Shared basal friction models.
 // Pure library module: it is textually imported and relies on the importing
-// module importing constants.wgsl and sim_settings.wgsl (sim_settings, g).
+// module importing constants.wgsl, sim_settings.wgsl (sim_settings, g) and
+// float_checks.wgsl (is_nan).
 // Returns a deceleration magnitude (m/s^2) acting against the flow direction,
 // given the effective bed-normal acceleration g_eff (m/s^2), the flow density
 // (kg/m^3), the proposed flow speed (m/s) and the flow depth h (m).
 // model: 0 coulomb, 1 voellmy, 2 voellmy minshear, 3 samosAT,
 // 4 voellmy with cohesion (stub), 5 mu(I), 6 k-epsilon
-fn basal_friction_acceleration(g_eff: f32, density: f32, proposed_speed: f32, h: f32, model: u32) -> f32 {
+// params holds the friction and drag coefficients at the flow's location:
+// the settings, or the friction map of the DAMPM global model.
+fn basal_friction_acceleration(g_eff: f32, density: f32, proposed_speed: f32, h: f32, model: u32,
+                               params: FrictionParameters) -> f32 {
     if proposed_speed < sim_settings.velocity_threshold || model >= 7u {
         return 0.0;
     }
@@ -16,7 +20,7 @@ fn basal_friction_acceleration(g_eff: f32, density: f32, proposed_speed: f32, h:
 
     let mass_per_area = density * max(h, 1e-3);
     let normal_stress = g_eff_magnitude * mass_per_area;
-    let friction_coefficient = sim_settings.friction_coefficient;
+    let friction_coefficient = params.friction_coefficient;
     var shear_stress = 0.0;
     // Coulomb friction model
     if model == 0u || model == 1u || model == 2u {
@@ -57,13 +61,13 @@ fn basal_friction_acceleration(g_eff: f32, density: f32, proposed_speed: f32, h:
     // equilibrium turbulent kinetic energy (see k_epsilon_sqrt_k_equilibrium)
     else if model == 6u {
         let h_clamped = max(h, 1e-3);
-        let sqrt_k = k_epsilon_sqrt_k_equilibrium(proposed_speed, g_eff_magnitude, h_clamped);
-        return k_epsilon_deceleration(g_eff_magnitude, h_clamped, sqrt_k * sqrt_k);
+        let sqrt_k = k_epsilon_sqrt_k_equilibrium(proposed_speed, g_eff_magnitude, h_clamped, params);
+        return k_epsilon_deceleration(g_eff_magnitude, h_clamped, sqrt_k * sqrt_k, params);
     }
 
     // Voellmy-style turbulent drag contribution
     if model == 1u || model == 2u {
-        shear_stress = shear_stress + density * proposed_speed * proposed_speed * g / sim_settings.drag_coefficient;
+        shear_stress = shear_stress + density * proposed_speed * proposed_speed * g / params.drag_coefficient;
     }
     // Voellmy min shear: a constant basal shear independent of load
     if model == 2u {
@@ -71,6 +75,28 @@ fn basal_friction_acceleration(g_eff: f32, density: f32, proposed_speed: f32, h:
     }
 
     return shear_stress / max(mass_per_area, 1e-6);
+}
+
+// Coulomb friction coefficient mu and Voellmy drag coefficient xi (m/s^2)
+// the friction models read
+struct FrictionParameters {
+    friction_coefficient: f32,
+    drag_coefficient: f32,
+};
+
+// the uniform friction parameters of the settings
+fn settings_friction_parameters() -> FrictionParameters {
+    return FrictionParameters(sim_settings.friction_coefficient, sim_settings.drag_coefficient);
+}
+
+// The friction map value of a cell (x = mu, y = xi) where it is set, the
+// settings elsewhere: a NaN channel falls back to its setting.
+fn friction_parameters_from_map(map_value: vec2f) -> FrictionParameters {
+    let settings = settings_friction_parameters();
+    return FrictionParameters(
+        select(map_value.x, settings.friction_coefficient, is_nan(map_value.x)),
+        select(map_value.y, settings.drag_coefficient, is_nan(map_value.y)),
+    );
 }
 
 // One-equation k-epsilon closure of the basal stress (friction model 6).
@@ -89,8 +115,8 @@ fn basal_friction_acceleration(g_eff: f32, density: f32, proposed_speed: f32, h:
 // the equilibrium with alpha_c = 0 exactly Voellmy for any c_mu.
 
 // mixing length l / h of the k-epsilon closure: Voellmy xi = g (h / l)^2
-fn k_epsilon_length_ratio() -> f32 {
-    return sqrt(g / sim_settings.drag_coefficient);
+fn k_epsilon_length_ratio(params: FrictionParameters) -> f32 {
+    return sqrt(g / params.drag_coefficient);
 }
 
 // sqrt(k) of the local equilibrium P = eps at speed `speed`, bed-normal
@@ -99,11 +125,11 @@ fn k_epsilon_length_ratio() -> f32 {
 // It is unique (one sign change) and at least A. Newton from
 // s0 = A + B^(1/3), where f(s0) >= 0 and f is convex for s >= A, decreases
 // monotonically onto it.
-fn k_epsilon_sqrt_k_equilibrium(speed: f32, g_n: f32, h: f32) -> f32 {
+fn k_epsilon_sqrt_k_equilibrium(speed: f32, g_n: f32, h: f32, params: FrictionParameters) -> f32 {
     let c_mu = sim_settings.k_epsilon_c_mu;
-    let lambda = k_epsilon_length_ratio();
+    let lambda = k_epsilon_length_ratio(params);
     let a = lambda * speed / sqrt(sqrt(c_mu));
-    let b = sim_settings.k_epsilon_contact_production * sim_settings.friction_coefficient
+    let b = sim_settings.k_epsilon_contact_production * params.friction_coefficient
         * g_n * lambda * h * speed / pow(c_mu, 0.75);
     if b <= 0.0 {
         return a;
@@ -119,8 +145,8 @@ fn k_epsilon_sqrt_k_equilibrium(speed: f32, g_n: f32, h: f32) -> f32 {
 
 // basal friction deceleration (m/s^2) of the k-epsilon closure for the
 // fluctuation energy k (m^2/s^2)
-fn k_epsilon_deceleration(g_n: f32, h: f32, k: f32) -> f32 {
-    return sim_settings.friction_coefficient * g_n
+fn k_epsilon_deceleration(g_n: f32, h: f32, k: f32, params: FrictionParameters) -> f32 {
+    return params.friction_coefficient * g_n
         + sqrt(sim_settings.k_epsilon_c_mu) * k / h;
 }
 

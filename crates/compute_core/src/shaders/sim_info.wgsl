@@ -42,6 +42,8 @@ const SIM_INFO_NO_NEW_CELLS: u32 = 1u << 29u;
 const SIM_INFO_AT_REST: u32 = 1u << 28u;
 // total momentum fell below momentum_stop_fraction of its peak
 const SIM_INFO_LOW_MOMENTUM: u32 = 1u << 27u;
+// the simulated time reached max_time
+const SIM_INFO_MAX_TIME: u32 = 1u << 26u;
 
 struct AtomicValues {
     peak_velocity: atomic<u32>,

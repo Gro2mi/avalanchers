@@ -65,6 +65,34 @@ are not renamed automatically. New summaries and saves use `travel_length_2d` on
 GPU parity tests require exact coordinates
 and timestamps, each length within `1e-4 + 1e-4 * abs(CPU length)` and angle within `0.001` degrees.
 
+## Active tiles
+
+The DAMPM global model runs its grid passes (grid reset, grid physics and the
+center-of-mass partial sums) only on the 16x16-cell tiles that hold particles,
+`enable_active_tiles` (default true). Every step starts with two small passes
+(`active_tiles.wgsl`):
+- `mark_active_tiles` flags the tiles within 2 cells of each particle's cell;
+- `build_active_tiles` lists the flagged tiles and those flagged in the last
+  step.
+
+The tiled passes are then dispatched indirectly over that list. A tile stays
+listed one step after its particles left, so the reset clears what they
+deposited. Every node a particle deposits on or gathers from therefore lies in
+a listed tile, and every other node holds no mass or momentum.
+
+The first step of a run uses the whole grid, which clears a grid left by an
+earlier run. The results are the same as with the whole grid, bit for bit for a
+single run. Only `GridVelocity` and `GridVelocityZ` keep stale values outside
+the listed tiles, where nothing reads them.
+
+The tiled grid physics binds 15 storage buffers, so the device is requested
+with up to 16 per stage. On GPUs that allow fewer, the passes fall back to the
+whole grid.
+
+`profile_gpu_passes` times every pass with GPU timestamp queries (Python
+`sim.gpu_pass_times`; the run logs a table at info level). It runs each
+dispatch in its own compute pass, which adds some overhead.
+
 ## Benchmarks
 
 `cargo bench -p simulation`

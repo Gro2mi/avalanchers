@@ -152,6 +152,12 @@ define_shaders! {
     P2G3D => "p2g" entry_point "p2g_3d",
     P2G3DSorted => "p2g_sorted" entry_point "p2g_3d_sorted",
     GridPhysics3D => "grid_physics_terrain_following" entry_point "grid_physics_3d",
+    // active tiles of the 3D model: the list, and the grid passes over it
+    MarkActiveTiles => "active_tiles" entry_point "mark_active_tiles",
+    BuildActiveTiles => "active_tiles" entry_point "build_active_tiles",
+    ResetGridTiled => "reset_grid" entry_point "reset_grid_tiled",
+    GridPhysics3DTiled => "grid_physics_terrain_following" entry_point "grid_physics_3d_tiled",
+    CenterOfMassPartialsTiled => "center_of_mass" entry_point "center_of_mass_partials_tiled",
     G2P3D => "g2p_terrain_following" entry_point "g2p_3d",
     // 3D model: entrained mass onto the particles, between grid physics and g2p
     EntrainParticles => "entrain_particles",
@@ -164,6 +170,7 @@ define_shaders! {
     Constitutive => "constitutive",
     // shared import modules (each without imports of its own)
     Constants => "constants",
+    ActiveTileIndex => "active_tile_index",
     SimSettingsModule => "sim_settings",
     SimInfoModule => "sim_info",
     ParticleState => "particle_state",
@@ -2707,6 +2714,12 @@ fn collect_shader_configs(
         has_dynamic_offset: false,
         min_binding_size: None,
     };
+    // Rg32Float is not filterable without FLOAT32_FILTERABLE; read with textureLoad
+    let friction_map_binding = BindingType::Texture {
+        multisampled: false,
+        view_dimension: wgpu::TextureViewDimension::D2,
+        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+    };
     let mut three_d_p2g_bindings = existing_bindings(ShaderName::P2G2D);
     three_d_p2g_bindings.extend([
         // Binding 8:
@@ -2770,6 +2783,8 @@ fn collect_shader_configs(
             BufferName::EntrainmentState.to_string(),
             storage_buffer(false),
         ),
+        // Binding 18: friction map (a placeholder texel without one)
+        (TextureName::FrictionMap.to_string(), friction_map_binding),
     ]);
     let entrain_particles_bindings = vec![
         // Binding 0:
@@ -2827,7 +2842,48 @@ fn collect_shader_configs(
             BufferName::ParticlesAffineZ.to_string(),
             storage_buffer(false),
         ),
+        // Binding 18: friction map, for the landing friction
+        (TextureName::FrictionMap.to_string(), friction_map_binding),
     ]);
+    // the tiled passes: the full-grid bindings plus the active tile list
+    let active_tiles_binding = (BufferName::ActiveTiles.to_string(), storage_buffer(true));
+    let mut reset_grid_tiled_bindings = existing_bindings(ShaderName::ResetGrid);
+    // Binding 8:
+    reset_grid_tiled_bindings.push(active_tiles_binding.clone());
+    let mut center_of_mass_partials_tiled_bindings =
+        existing_bindings(ShaderName::CenterOfMassPartials);
+    // Binding 10:
+    center_of_mass_partials_tiled_bindings.push(active_tiles_binding.clone());
+    let mut three_d_grid_physics_tiled_bindings = three_d_grid_physics_bindings.clone();
+    // Binding 19:
+    three_d_grid_physics_tiled_bindings.push(active_tiles_binding);
+    let active_tiles_bindings = vec![
+        // Binding 0:
+        (
+            BufferName::SimSettings.to_string(),
+            BindingType::Buffer {
+                ty: BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+        ),
+        // Binding 1:
+        (BufferName::SimInfo.to_string(), storage_buffer(false)),
+        // Binding 2:
+        (
+            BufferName::ParticlesPosition.to_string(),
+            storage_buffer(true),
+        ),
+        // Binding 3:
+        (BufferName::TileFlags.to_string(), storage_buffer(false)),
+        // Binding 4:
+        (BufferName::ActiveTiles.to_string(), storage_buffer(false)),
+        // Binding 5:
+        (
+            BufferName::ActiveTileArgs.to_string(),
+            storage_buffer(false),
+        ),
+    ];
     shader_configs.insert(
         ShaderName::GridPhysicsTerrainFollowing,
         PendingShader::new(
@@ -2879,6 +2935,37 @@ fn collect_shader_configs(
             &[("WG_SIZE_1D", max_compute_invocations_per_workgroup as f64)],
         )?,
     );
+    for shader in [ShaderName::MarkActiveTiles, ShaderName::BuildActiveTiles] {
+        shader_configs.insert(
+            shader,
+            PendingShader::new_with_constants(
+                shader,
+                load_shader_source(shader, has_float32_atomic),
+                &active_tiles_bindings,
+                &[("WG_SIZE_1D", max_compute_invocations_per_workgroup as f64)],
+            )?,
+        );
+    }
+    for (shader, bindings) in [
+        (ShaderName::ResetGridTiled, &reset_grid_tiled_bindings),
+        (
+            ShaderName::CenterOfMassPartialsTiled,
+            &center_of_mass_partials_tiled_bindings,
+        ),
+        (
+            ShaderName::GridPhysics3DTiled,
+            &three_d_grid_physics_tiled_bindings,
+        ),
+    ] {
+        shader_configs.insert(
+            shader,
+            PendingShader::new(
+                shader,
+                load_shader_source(shader, has_float32_atomic),
+                bindings,
+            )?,
+        );
+    }
     shader_configs.insert(
         ShaderName::EntrainParticles,
         PendingShader::new_with_constants(

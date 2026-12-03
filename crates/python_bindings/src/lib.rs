@@ -704,6 +704,48 @@ impl PySimulation {
         self.inner.set_forest_cover(slice).map_runtime_err()
     }
 
+    /// Set the friction coefficient mu and the Voellmy drag coefficient xi
+    /// per cell of the ``dampm-global-cartesian`` model.
+    ///
+    /// Where a map holds a value it replaces the ``friction_coefficient`` or
+    /// ``drag_coefficient`` setting; NaN cells and a map that is not given
+    /// keep the setting. Calling it without maps removes the friction map.
+    /// Changing the values of a map keeps a stored initial state (see
+    /// :meth:`store_initial_state`) and takes effect with the next run, so an
+    /// ensemble can run several parameter sets side by side on one grid.
+    /// Adding or removing a map prepares the simulation again.
+    ///
+    /// Args:
+    ///     friction_coefficient: ``(height, width)`` float32 array of mu, or
+    ///         ``None``.
+    ///     drag_coefficient: ``(height, width)`` float32 array of xi in
+    ///         m/s², or ``None``.
+    #[pyo3(signature = (friction_coefficient=None, drag_coefficient=None))]
+    pub fn set_friction_map(
+        &mut self,
+        friction_coefficient: Option<PyReadonlyArray2<f32>>,
+        drag_coefficient: Option<PyReadonlyArray2<f32>>,
+    ) -> PyResult<()> {
+        fn contiguous<'a>(
+            array: &'a Option<PyReadonlyArray2<'_, f32>>,
+            name: &str,
+        ) -> PyResult<Option<&'a [f32]>> {
+            array
+                .as_ref()
+                .map(|a| {
+                    a.as_slice().map_err(|_| {
+                        pyo3::exceptions::PyValueError::new_err(format!(
+                            "The {name} map must be C-contiguous; pass it with .copy()"
+                        ))
+                    })
+                })
+                .transpose()
+        }
+        let mu = contiguous(&friction_coefficient, "friction coefficient")?;
+        let xi = contiguous(&drag_coefficient, "drag coefficient")?;
+        self.inner.set_friction_map(mu, xi).map_runtime_err()
+    }
+
     /// Set the erodible snow depth of the entrainment model from a 2D
     /// float32 array.
     ///
@@ -926,6 +968,35 @@ impl PySimulation {
     pub fn sim_info(&mut self) -> PyResult<PySimInfo> {
         let sim_info = self.inner.fetch_sim_info().block_on().map_runtime_err()?;
         Ok(PySimInfo { inner: sim_info })
+    }
+
+    /// GPU time per pass of the simulation steps, measured with the
+    /// ``profile_gpu_passes`` setting since it was enabled or
+    /// :meth:`reset_gpu_pass_times`.
+    ///
+    /// Returns:
+    ///     dict: pass name -> (total milliseconds, number of timed
+    ///     dispatches), slowest first; empty without profiling.
+    #[getter]
+    pub fn gpu_pass_times<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let dict = PyDict::new(py);
+        for (label, ms, count) in self.inner.pass_times() {
+            dict.set_item(label, (ms, count))?;
+        }
+        Ok(dict)
+    }
+
+    /// Clear the per-pass GPU times of :attr:`gpu_pass_times`.
+    pub fn reset_gpu_pass_times(&mut self) {
+        self.inner.reset_pass_times();
+    }
+
+    /// Whether the prepared run of the ``dampm-global-cartesian`` model runs
+    /// its grid passes only on the tiles that hold particles
+    /// (``enable_active_tiles``).
+    #[getter]
+    pub fn active_tiles_enabled(&self) -> bool {
+        self.inner.active_tiles_enabled()
     }
 
     /// The GPU adapter the simulation runs on.

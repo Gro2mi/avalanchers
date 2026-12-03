@@ -3,6 +3,9 @@
 @group(0) @binding(2) var<storage, read_write> atomic_values: AtomicValues;
 @group(0) @binding(3) var<storage, read_write> new_cells_rolling_window: array<u32>;
 
+// relative tolerance of the max_time stop, ~10 f32 ulps
+const MAX_TIME_TOLERANCE: f32 = 1e-6;
+
 @compute @workgroup_size(1, 1, 1)
 fn update_sim_info(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (sim_info.flags & SIM_INFO_STOPPED) != 0u {
@@ -10,6 +13,13 @@ fn update_sim_info(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
     sim_info.grid_elapsed_time = sim_info.elapsed_time;
     sim_info.elapsed_time = sim_info.elapsed_time + sim_info.dt;
+    // The last step is shortened to land on max_time (see the dt below); the
+    // tolerance absorbs the f32 rounding of elapsed_time + (max_time - elapsed_time).
+    if max_time_enabled() && sim_info.elapsed_time >= sim_settings.max_time * (1.0 - MAX_TIME_TOLERANCE) {
+        sim_info.flags = sim_info.flags | SIM_INFO_MAX_TIME;
+        sim_info.flags = sim_info.flags | SIM_INFO_STOPPED;
+        return;
+    }
     if atomicLoad(&atomic_values.stopped_particles) == sim_info.number_particles {
         sim_info.flags = sim_info.flags | SIM_INFO_ALL_PARTICLES_STOPPED;
         sim_info.flags = sim_info.flags | SIM_INFO_STOPPED;
@@ -42,19 +52,26 @@ fn update_sim_info(@builtin(global_invocation_id) global_id: vec3<u32>) {
             return;
         }
     }
-    var sum_new_cells: u32 = 0u;
-    for (var i: u32 = 0u; i < no_new_cells_window(); i = i + 1u) {
-        sum_new_cells = sum_new_cells + new_cells_rolling_window[i];
+    // New cells within the window, O(1) per step: the slot after the last one
+    // holds the running sum of every slot except the current step's, which the
+    // grid shaders fill during this step.
+    if no_new_cells_enabled() {
+        let window = no_new_cells_window();
+        let sum_new_cells = new_cells_rolling_window[window]
+            + new_cells_rolling_window[sim_info.timestep % window];
+        if sum_new_cells < 4u {
+            sim_info.flags = sim_info.flags | SIM_INFO_NO_NEW_CELLS;
+            sim_info.flags = sim_info.flags | SIM_INFO_STOPPED;
+            return;
+        }
+        // the oldest step leaves the window; its slot counts the next step from 0
+        let next_slot = (sim_info.timestep + 1u) % window;
+        new_cells_rolling_window[window] = sum_new_cells - new_cells_rolling_window[next_slot];
+        new_cells_rolling_window[next_slot] = 0u;
     }
-    if sum_new_cells < 4u {
-        sim_info.flags = sim_info.flags | SIM_INFO_NO_NEW_CELLS;
-        sim_info.flags = sim_info.flags | SIM_INFO_STOPPED;
-        return;
-    } 
 
     let max_flow_thickness = bitcast<f32>(atomicLoad(&atomic_values.peak_flow_thickness));
     sim_info.timestep = sim_info.timestep + 1u;
-    new_cells_rolling_window[sim_info.timestep % no_new_cells_window()] = 0u; // reset the count for the new cells in the current timestep
     sim_info.max_velocity = bitcast<f32>(atomicLoad(&atomic_values.peak_velocity));
     // MPM case
     var expected_max_velocity = bitcast<f32>(atomicLoad(&atomic_values.expected_max_velocity));
@@ -69,6 +86,16 @@ fn update_sim_info(@builtin(global_invocation_id) global_id: vec3<u32>) {
         sim_info.dt = 0.05;
     } else {
         sim_info.dt = expected_dt;
+    }
+    // End exactly at max_time; within two steps of it, split the rest in
+    // halves so the final step is not a tiny remainder.
+    if max_time_enabled() {
+        let remaining = sim_settings.max_time - sim_info.elapsed_time;
+        if remaining <= sim_info.dt {
+            sim_info.dt = remaining;
+        } else if remaining < 2.0 * sim_info.dt {
+            sim_info.dt = 0.5 * remaining;
+        }
     }
     // The CFL speed follows the current flow instead of the run's all-time
     // maximum, so dt grows again once the flow slows down.
@@ -164,6 +191,8 @@ struct SimSettings {
     // constant c_mu and the fraction of the Coulomb work producing k
     k_epsilon_c_mu: f32,
     k_epsilon_contact_production: f32,
+    // simulated time (s) at which the run ends; 0 disables it
+    max_time: f32,
 };
 
 @group(0) @binding(0) var<uniform> sim_settings: SimSettings;
@@ -178,6 +207,14 @@ const SIM_FLAG_FOREST: u32 = 1u << 10u;
 
 fn forest_enabled() -> bool {
     return (sim_settings.flags & SIM_FLAG_FOREST) != 0u;
+}
+
+// SimFlags::FRICTION_MAP (settings.rs): the DAMPM global model reads mu and
+// xi per cell from the friction map texture
+const SIM_FLAG_FRICTION_MAP: u32 = 1u << 11u;
+
+fn friction_map_enabled() -> bool {
+    return (sim_settings.flags & SIM_FLAG_FRICTION_MAP) != 0u;
 }
 
 // SimFlags::ENTRAINMENT (settings.rs): the DAMPM global model entrains the
@@ -196,9 +233,21 @@ fn gully_walls_enabled() -> bool {
 
 // length in steps of the no-new-cells rolling window: the fastest material
 // moves at most cfl cells per step, so round(travel / cfl) steps cover the same
-// front travel at any cfl; at least 10 steps
+// front travel at any cfl; at least 10 steps. The rolling window buffer holds
+// one slot per step plus the running sum at index no_new_cells_window().
 fn no_new_cells_window() -> u32 {
-    return max(10u, u32(round(sim_settings.no_new_cells_travel / sim_settings.cfl)));
+    return max(10u, u32(round(max(sim_settings.no_new_cells_travel, 0.0) / sim_settings.cfl)));
+}
+
+// max_time 0 runs without an end time; must match SimSettings::max_time_enabled
+fn max_time_enabled() -> bool {
+    return sim_settings.max_time > 0.0;
+}
+
+// no_new_cells_travel <= 0 disables the no-new-cells stop criterion; must
+// match SimSettings::no_new_cells_enabled
+fn no_new_cells_enabled() -> bool {
+    return sim_settings.no_new_cells_travel > 0.0;
 }
 
 // END sim_settings.wgsl
@@ -248,6 +297,8 @@ const SIM_INFO_NO_NEW_CELLS: u32 = 1u << 29u;
 const SIM_INFO_AT_REST: u32 = 1u << 28u;
 // total momentum fell below momentum_stop_fraction of its peak
 const SIM_INFO_LOW_MOMENTUM: u32 = 1u << 27u;
+// the simulated time reached max_time
+const SIM_INFO_MAX_TIME: u32 = 1u << 26u;
 
 struct AtomicValues {
     peak_velocity: atomic<u32>,
