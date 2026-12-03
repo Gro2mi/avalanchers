@@ -1,17 +1,49 @@
+import numpy as np
 import xarray as xr
 import zarr
 
-# Keep in sync with FORMAT_VERSION in crates/data_processor/src/store_schema.rs.
-STORE_FORMAT = "0.2.0"
+# Keep in sync with FORMAT_VERSION and READABLE_FORMATS in
+# crates/data_processor/src/store_schema.rs. New stores are written as
+# STORE_FORMAT; READABLE_FORMATS are read.
+STORE_FORMAT = "0.3.0"
+READABLE_FORMATS = ("0.2.0", STORE_FORMAT)
+
+# The (run, value) array of the per-run scalars (format 0.3.0); its attribute
+# "values" describes column i: name, data_type and the variable attributes.
+RUN_VALUES = "run_values"
+# A uint32 run value without data (NaN in run_values).
+NO_DATA_U32 = np.iinfo(np.uint32).max
+
+
+def unpack_run_values(dataset):
+    """Replaces ``run_values`` of a scenario dataset by one ``(run)`` variable
+    per column, as format 0.2.0 stored them: same names, data types and
+    attributes, with CF times (``created_at``) decoded. Datasets without
+    ``run_values`` are returned unchanged."""
+    if RUN_VALUES not in dataset:
+        return dataset
+    table = dataset[RUN_VALUES]
+    values = table.transpose("run", "value").values
+    variables = {}
+    for index, entry in enumerate(table.attrs.get("values", [])):
+        attrs = dict(entry)
+        name = attrs.pop("name")
+        data_type = np.dtype(attrs.pop("data_type"))
+        column = values[:, index]
+        if np.issubdtype(data_type, np.integer):
+            column = np.where(np.isnan(column), NO_DATA_U32, column)
+        variables[name] = xr.Variable(("run",), column.astype(data_type), attrs=attrs)
+    unpacked = xr.decode_cf(xr.Dataset(variables), decode_coords=False)
+    return dataset.drop_vars(RUN_VALUES).assign(unpacked.data_vars)
 
 
 class AvalanchersOutput:
     def __init__(self, path):
         self.path = path
         found = self.attrs.get("avalanchers_format")
-        if found != STORE_FORMAT:
+        if found not in READABLE_FORMATS:
             raise ValueError(
-                f"Store {path} has format {found}, expected {STORE_FORMAT}. "
+                f"Store {path} has format {found}, expected one of {READABLE_FORMATS}. "
                 "Older stores are not supported."
             )
 
@@ -183,27 +215,46 @@ class AvalanchersScenario:
         """The label of every run, in run order (``""`` where none was given,
         also for runs of stores written before labels existed)."""
         names = self.run_labels
-        dataset = self.dataset
-        if "run_label" not in dataset:
+        indices = self.run_value("run_label")
+        if indices is None:
             return [""] * self.number_of_runs
-        return [
-            names[int(i)] if 0 <= int(i) < len(names) else ""
-            for i in dataset["run_label"].values
-        ]
+        return [names[int(i)] if 0 <= int(i) < len(names) else "" for i in indices]
 
     def runs_labeled(self, label):
         """Run indices with ``label``, e.g. ``ds.isel(run=s.runs_labeled("predicted"))``."""
         return [run for run, name in enumerate(self.labels) if name == label]
 
+    def run_value(self, name):
+        """The run value ``name`` of every run as a numpy array in its data type,
+        without opening the whole dataset; ``None`` if the scenario has none."""
+        group = zarr.open_group(self.path, mode="r")[self.site][self.name]
+        runs = slice(0, self.number_of_runs)
+        if RUN_VALUES in group:
+            table = group[RUN_VALUES]
+            for index, entry in enumerate(table.attrs.get("values", [])):
+                if entry["name"] == name:
+                    column = table[runs, index]
+                    data_type = np.dtype(entry["data_type"])
+                    if np.issubdtype(data_type, np.integer):
+                        column = np.where(np.isnan(column), NO_DATA_U32, column)
+                    return column.astype(data_type)
+            return None
+        if name in group:
+            return group[name][runs]
+        return None
+
     @property
     def dataset(self):
-        return xr.open_dataset(
+        """The scenario with one ``(run)`` variable per run value, whatever the
+        store format."""
+        dataset = xr.open_dataset(
             self.path,
             engine="zarr",
             group=self.site + "/" + self.name,
             consolidated=False,
             decode_coords="all",
         ).isel(run=slice(0, self.number_of_runs))
+        return unpack_run_values(dataset)
 
     def plot(self, parameter="peak_flow_thickness", **kwargs):
         """Plots ``parameter`` of one run over the DEM; see ``avalanchers.plot_scenario``."""

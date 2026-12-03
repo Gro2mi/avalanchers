@@ -3,7 +3,8 @@
 ## Zarr stores
 
 Stores follow the layout in `data_processor::store_schema`, written by `data_processor::output` natively and by
-`data_processor::zarr_writer` in the browser. Stores of another `avalanchers_format` are rejected:
+`data_processor::zarr_writer` in the browser. New runs are saved only to stores of the current `avalanchers_format`
+(0.3.0); stores of format 0.2.0 can still be read and used as inputs, others are rejected:
 
 ```
 <store>.zarr/
@@ -11,11 +12,19 @@ Stores follow the layout in `data_processor::store_schema`, written by `data_pro
     dem, x, y        # arrays: the terrain of the site
     <scenario>/      # group, one per scenario
       release_area   # array: the release areas of the scenario
+      outline        # array (y, x), optional: the mapped outline the runs are evaluated against
       peak_flow_velocity, peak_flow_thickness  # (run, y, x)
       center_of_mass_x, center_of_mass_y, time # (run, timestep), indexed by step, NaN without enable_center_of_mass
-      travel_length_2d, travel_length_3d, travel_vertical_drop, travel_angle  # (run): center-of-mass trajectory
-      friction_coefficient, cfl, created_at, ...  # (run): results, provenance, every setting
+      run_values     # (run, value): every scalar of a run, see below
 ```
+
+`run_values` holds the results, provenance and every setting of a run as one row: `travel_length_2d`,
+`travel_length_3d`, `travel_vertical_drop`, `travel_angle` (the center-of-mass trajectory), `release_volume_m3`,
+`created_at`, `run_label`, `friction_coefficient`, `cfl` and so on. Its attribute `values` names column `i` and gives the
+data type and attributes to read it with. `AvalanchersScenario.dataset` unpacks it into one `(run)` variable per value,
+so code reads `ds["friction_coefficient"]` whatever the format, and `AvalanchersScenario.run_value(name)` reads a single
+one. Keeping the values in one array keeps a saved run at about 30 files, which matters on network filesystems; format
+0.2.0 stored one array per value (about 160 files per run).
 
 The `run` dimension grows in blocks, so only the first `number_of_runs` entries (a scenario attribute) are runs;
 `AvalanchersScenario.dataset` already cuts it to those. `x` and `y` are cell centers. Each save holds a lock in the file

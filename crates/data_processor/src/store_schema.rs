@@ -8,12 +8,22 @@
 //!                                outline (y, x; optional, attrs: outline_hash),
 //!                                peak_flow_velocity, peak_flow_thickness (run, y, x),
 //!                                center_of_mass_x/y, time (run, timestep),
-//!                                one 1-D array per run value (see RunRecord::columns)
+//!                                run_values (run, value)
 //! ```
 //!
 //! Row 0 of every grid is the south edge and `x`/`y` are cell centers. The `run`
 //! dimension can be longer than the number of runs: `number_of_runs` in the
 //! scenario attributes is authoritative and is the last thing written per run.
+//!
+//! `run_values` holds every scalar of a run (see [`RunRecord::columns`]) as one
+//! row of float64, which represents the float32, uint32 and float64 values
+//! exactly. Its attribute `values` describes column `i`: its `name`, the
+//! `data_type` to read it back as and the attributes of the variable (units,
+//! long_name, flags). Readers unpack it into one variable per column; a NaN in
+//! a `uint32` column reads as [`NO_DATA_U32`]. A single array keeps a saved run
+//! at a few dozen files instead of two per value, which matters on network
+//! filesystems. Format 0.2.0 stored one 1-D array per value instead and is
+//! still read, but no longer written.
 //!
 //! Runs are told apart by their settings and by `run_label`, an index into the
 //! scenario attribute `run_labels` (e.g. `["", "cma_best", "predicted"]`); the
@@ -25,8 +35,18 @@ use compute_core::settings::SimSettings;
 use compute_core::utils::cell_centers_f64;
 use serde_json::{Map, Value, json};
 
-/// Version of the layout. Stores of any other version are rejected on open.
-pub const FORMAT_VERSION: &str = "0.2.0";
+/// Version of the layout that is written. Writers reject stores of any other
+/// version.
+pub const FORMAT_VERSION: &str = "0.3.0";
+
+/// Versions whose sites and scenarios can be read (DEM, release, outline).
+pub const READABLE_FORMATS: [&str; 2] = ["0.2.0", FORMAT_VERSION];
+
+/// Name of the `(run, value)` array of the per-run scalars.
+pub const RUN_VALUES: &str = "run_values";
+
+/// Attribute of [`RUN_VALUES`] that describes its columns.
+pub const RUN_VALUES_COLUMNS: &str = "values";
 
 /// Identifies the build that wrote a run: `<version>+<short commit>`, with
 /// `.dirty` appended when the build sources differed from the commit.
@@ -259,7 +279,7 @@ pub fn outline_attributes(dem: &Dem, source: &str) -> Attributes {
     )
 }
 
-/// A value of one run, stored as one element of a 1-D array along `run`.
+/// A value of one run, stored as one column of [`RUN_VALUES`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scalar {
     U32(u32),
@@ -267,10 +287,52 @@ pub enum Scalar {
     F64(f64),
 }
 
+impl Scalar {
+    /// The data type the column is read back as.
+    pub fn data_type(&self) -> &'static str {
+        match self {
+            Scalar::U32(_) => "uint32",
+            Scalar::F32(_) => "float32",
+            Scalar::F64(_) => "float64",
+        }
+    }
+
+    /// The value as stored in [`RUN_VALUES`]; exact for every variant.
+    pub fn as_f64(&self) -> f64 {
+        match *self {
+            Scalar::U32(value) => value as f64,
+            Scalar::F32(value) => value as f64,
+            Scalar::F64(value) => value,
+        }
+    }
+}
+
 pub struct RunColumn {
     pub name: String,
     pub value: Scalar,
     pub attributes: Attributes,
+}
+
+impl RunColumn {
+    /// Entry of the [`RUN_VALUES_COLUMNS`] attribute describing this column.
+    pub fn description(&self) -> Value {
+        let mut entry = Map::new();
+        entry.insert("name".to_string(), json!(self.name));
+        entry.insert("data_type".to_string(), json!(self.value.data_type()));
+        entry.extend(self.attributes.clone());
+        Value::Object(entry)
+    }
+}
+
+/// Attributes of a new, empty [`RUN_VALUES`] array.
+pub fn run_values_attributes() -> Attributes {
+    attributes(json!({
+        "long_name": "Scalar values of every run",
+        "description": "Column i is described by entry i of the 'values' attribute: its name, \
+            the data_type to read it as (NaN in a uint32 column is 4294967295, no data) and \
+            the attributes of the variable",
+        "values": [],
+    }))
 }
 
 /// A grid or per-timestep series of one run.

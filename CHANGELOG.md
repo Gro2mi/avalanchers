@@ -110,6 +110,14 @@ All notable changes to this project might be documented in this file.
   slot in a single GPU thread each step, so its cost no longer grows with the window length (an
   8000-step window took 2.7 instead of 0.9 ms per step on the 5 m Brienz case). `no_new_cells_travel`
   of 0 or below now disables the criterion (CLI `--no-new-cells-travel 0`).
+- Store format **0.3.0**: the scalars of a run (results, provenance and every setting) are one
+  row of a `run_values` (run, value) float64 array instead of one array each. Its attribute
+  `values` names each column with the data type and attributes to read it as.
+  `AvalanchersScenario.dataset` unpacks it, so readers still see `ds["friction_coefficient"]`,
+  `ds["run_label"]` and the rest with their former data types; `AvalanchersScenario.run_value(name)`
+  reads one value. A saved run is now about 30 files instead of about 160, which took a save on
+  a network filesystem (BeeGFS) from about 70 s to a few seconds. New runs are saved only to 0.3.0
+  stores; 0.2.0 stores are still read (Python, as inputs in the settings and in the browser).
 - `enable_entrainment` now defaults to false (it had no effect before entrainment existed), and
   all verification scripts, settings files, examples and notebooks set it to false explicitly.
 - Grid models renamed: `3d-depth-averaged` is now **DAMPM global** (`dampm-global-cartesian`, short `global`),

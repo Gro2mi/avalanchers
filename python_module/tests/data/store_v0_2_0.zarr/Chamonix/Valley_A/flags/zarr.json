@@ -1,0 +1,62 @@
+{
+  "zarr_format": 3,
+  "node_type": "array",
+  "shape": [
+    1024
+  ],
+  "data_type": "uint32",
+  "chunk_grid": {
+    "name": "regular",
+    "configuration": {
+      "chunk_shape": [
+        1024
+      ]
+    }
+  },
+  "chunk_key_encoding": {
+    "name": "default",
+    "configuration": {
+      "separator": "/"
+    }
+  },
+  "fill_value": 4294967295,
+  "codecs": [
+    {
+      "name": "bytes",
+      "configuration": {
+        "endian": "little"
+      }
+    },
+    {
+      "name": "blosc",
+      "configuration": {
+        "cname": "zstd",
+        "clevel": 3,
+        "shuffle": "shuffle",
+        "typesize": 4,
+        "blocksize": 0
+      }
+    }
+  ],
+  "attributes": {
+    "long_name": "flags",
+    "flag_masks": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32,
+      128
+    ],
+    "flag_meanings": "curvature particle_interaction earth_pressure_coefficient entrainment center_of_mass_biggest_blob weak_pressure detachment",
+    "_zarrs": {
+      "description": "This array was created with zarrs",
+      "repository": "https://github.com/zarrs/zarrs",
+      "version": "0.23.14"
+    }
+  },
+  "dimension_names": [
+    "run"
+  ]
+}

@@ -189,7 +189,7 @@ def test_simulation_save():
     data = AvalanchersOutput(path)
     print(data)
     assert data.avalanchers_version == avalanchers.__version__
-    assert data.avalanchers_format == "0.2.0"
+    assert data.avalanchers_format == "0.3.0"
     assert data.conventions == "CF-1.8"
     assert data.avalanchers_repo == "https://github.com/Gro2mi/avalanchers"
 

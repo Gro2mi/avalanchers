@@ -6,7 +6,7 @@
 //! the hash; a level left out is taken if it is the only one in the store.
 
 use crate::output::{OutputError, check_format};
-use crate::store_schema::split_store_path;
+use crate::store_schema::{READABLE_FORMATS, split_store_path};
 use compute_core::dem::{Bounds, Dem};
 use compute_core::settings::Settings;
 use compute_core::utils::cell_centers;
@@ -41,7 +41,11 @@ impl Selection {
         if !root.join("zarr.json").is_file() {
             return Err(invalid(format!("No Zarr store at '{store}'")));
         }
-        check_format(&Arc::new(FilesystemStore::new(root)?), root)?;
+        check_format(
+            &Arc::new(FilesystemStore::new(root)?),
+            root,
+            &READABLE_FORMATS,
+        )?;
 
         let sites = child_groups(root)?;
         let site = match nodes.first() {
@@ -531,6 +535,19 @@ mod tests {
         root.store_metadata().unwrap();
         let result = Selection::parse(&path);
         assert!(matches!(result, Err(OutputError::Format { .. })));
+    }
+
+    /// The inputs of stores written as 0.2.0 (one array per run value) still
+    /// load: their DEM, release and outline layout is unchanged.
+    #[test_log::test]
+    fn test_previous_format_stores_are_read() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../python_module/tests/data/store_v0_2_0.zarr");
+        let path = fixture.to_str().unwrap().replace('\\', "/");
+        let dem = block_on(load_dem(&format!("{path}/Chamonix"))).unwrap();
+        assert_eq!((dem.width, dem.height), (4, 3));
+        let outline = read_outline(&format!("{path}/Chamonix/Valley_A")).unwrap();
+        assert!(outline.is_some());
     }
 
     #[test_log::test]

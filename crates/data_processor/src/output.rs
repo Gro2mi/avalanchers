@@ -6,8 +6,8 @@
 //! an interrupted save is overwritten by the next one.
 
 use crate::store_schema::{
-    self, Attributes, FORMAT_VERSION, NO_DATA_U32, Outline, RunField, RunRecord, SOFTWARE_VERSION,
-    Scalar,
+    self, Attributes, FORMAT_VERSION, Outline, RUN_VALUES, RUN_VALUES_COLUMNS, RunField, RunRecord,
+    SOFTWARE_VERSION,
 };
 use compute_core::dem::Dem;
 use half::f16;
@@ -34,21 +34,23 @@ use zarrs_data_type::DataType;
 /// The `run` dimension grows in blocks of this many runs, which saves
 /// rewriting the metadata of every array on each run.
 const RUN_BLOCK: u64 = 1024;
-/// Run columns hold one value per run, so a chunk spans many runs.
-const COLUMN_CHUNK: u64 = 1024;
+/// The `value` dimension of `run_values` grows in blocks of this many columns.
+const VALUE_BLOCK: u64 = 128;
+/// Chunk of `run_values`: many runs with all their values.
+const RUN_VALUES_CHUNK: [u64; 2] = [256, VALUE_BLOCK];
 const TRACK_CHUNK: [u64; 2] = [64, 512];
 const COMPRESSION_LEVEL: u8 = 3;
 
 #[derive(thiserror::Error, Debug)]
 pub enum OutputError {
     #[error(
-        "Store '{path}' has format {found}, expected {expected}. Older stores are not supported, \
-        delete it or choose another output path."
+        "Store '{path}' has format {found}, expected {expected}. New runs are only saved to \
+        stores of the current format: choose another output path (older stores stay readable)."
     )]
     Format {
         path: String,
         found: String,
-        expected: &'static str,
+        expected: String,
     },
 
     #[error("Missing or invalid data: {0}")]
@@ -108,7 +110,7 @@ impl Output {
 
         let _lock = output.lock()?;
         if output.node_exists("") {
-            check_format(&output.store, &output.path)?;
+            check_format(&output.store, &output.path, &[FORMAT_VERSION])?;
         } else {
             let mut root = GroupBuilder::new().build(output.store.clone(), "/")?;
             root.attributes_mut()
@@ -362,6 +364,17 @@ impl Output {
             )?;
         }
 
+        self.create_array(
+            &format!("{scenario}/{RUN_VALUES}"),
+            vec![self.run_block, VALUE_BLOCK],
+            RUN_VALUES_CHUNK.to_vec(),
+            zarrs::array::data_type::float64(),
+            FillValue::from(f64::NAN),
+            8,
+            &["run", "value"],
+            store_schema::run_values_attributes(),
+        )?;
+
         self.create_group(scenario, store_schema::scenario_attributes(0, &[], &[]))
     }
 
@@ -446,20 +459,8 @@ impl Output {
             array.store_array_subset(&subset, &row)?;
         }
 
-        for column in run.columns(software_version, run_label) {
-            let node = format!("{scenario}/{}", column.name);
-            let array = if self.node_exists(&node) {
-                Array::open(self.store.clone(), &format!("/{node}"))?
-            } else {
-                self.create_column(&node, capacity, column.value, column.attributes)?
-            };
-            let subset = ArraySubset::new_with_start_shape(vec![run_id], vec![1])?;
-            match column.value {
-                Scalar::U32(value) => array.store_array_subset(&subset, &[value])?,
-                Scalar::F32(value) => array.store_array_subset(&subset, &[value])?,
-                Scalar::F64(value) => array.store_array_subset(&subset, &[value])?,
-            }
-        }
+        debug_assert!(run_id < capacity);
+        self.store_run_values(scenario, run_id, &run.columns(software_version, run_label))?;
 
         group
             .attributes_mut()
@@ -468,40 +469,67 @@ impl Output {
         Ok(run_id)
     }
 
-    fn create_column(
+    /// Writes the scalars of a run as row `run_id` of `run_values`. Columns the
+    /// scenario has not seen yet (e.g. a setting added in a later version) are
+    /// appended to its `values` attribute, so earlier runs read NaN for them.
+    fn store_run_values(
         &self,
-        node: &str,
-        capacity: u64,
-        value: Scalar,
-        attributes: Attributes,
-    ) -> Result<Array<FilesystemStore>, OutputError> {
-        let (data_type, fill_value, typesize) = match value {
-            Scalar::U32(_) => (
-                zarrs::array::data_type::uint32(),
-                FillValue::from(NO_DATA_U32),
-                4,
-            ),
-            Scalar::F32(_) => (
-                zarrs::array::data_type::float32(),
-                FillValue::from(f32::NAN),
-                4,
-            ),
-            Scalar::F64(_) => (
-                zarrs::array::data_type::float64(),
-                FillValue::from(f64::NAN),
-                8,
-            ),
-        };
-        self.create_array(
-            node,
-            vec![capacity],
-            vec![COLUMN_CHUNK],
-            data_type,
-            fill_value,
-            typesize,
-            &["run"],
-            attributes,
-        )
+        scenario: &str,
+        run_id: u64,
+        columns: &[store_schema::RunColumn],
+    ) -> Result<(), OutputError> {
+        let mut array = Array::open(self.store.clone(), &format!("/{scenario}/{RUN_VALUES}"))?;
+        let mut descriptions = array
+            .attributes()
+            .get(RUN_VALUES_COLUMNS)
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| {
+                OutputError::InvalidData(format!(
+                    "{scenario}/{RUN_VALUES} has no '{RUN_VALUES_COLUMNS}' attribute"
+                ))
+            })?;
+        let names: Vec<String> = descriptions
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap_or_default().to_string())
+            .collect();
+
+        let mut indices = Vec::with_capacity(columns.len());
+        let mut added = false;
+        for column in columns {
+            let index = match names.iter().position(|name| *name == column.name) {
+                Some(index) => index,
+                None => {
+                    descriptions.push(column.description());
+                    added = true;
+                    descriptions.len() - 1
+                }
+            };
+            indices.push(index);
+        }
+
+        let mut shape = array.shape().to_vec();
+        let needed = descriptions.len() as u64;
+        if added {
+            if needed > shape[1] {
+                shape[1] = needed.div_ceil(VALUE_BLOCK) * VALUE_BLOCK;
+                array.set_shape(shape.clone())?;
+            }
+            array
+                .attributes_mut()
+                .insert(RUN_VALUES_COLUMNS.to_string(), Value::Array(descriptions));
+            array.store_metadata()?;
+        }
+
+        // The whole row is written, as an interrupted save may have left
+        // values in this slot.
+        let mut row = vec![f64::NAN; shape[1] as usize];
+        for (column, index) in columns.iter().zip(indices) {
+            row[index] = column.value.as_f64();
+        }
+        let subset = ArraySubset::new_with_start_shape(vec![run_id, 0], vec![1, shape[1]])?;
+        array.store_array_subset(&subset, &row)?;
+        Ok(())
     }
 
     /// Makes room for `run_id` in every array along `run`, which all have to
@@ -569,19 +597,24 @@ impl Output {
     }
 }
 
-/// Errors unless the store at `path` has the format [`FORMAT_VERSION`].
-pub(crate) fn check_format(store: &Arc<FilesystemStore>, path: &Path) -> Result<(), OutputError> {
+/// Errors unless the store at `path` has one of the `accepted` formats:
+/// [`FORMAT_VERSION`] to write, [`store_schema::READABLE_FORMATS`] to read.
+pub(crate) fn check_format(
+    store: &Arc<FilesystemStore>,
+    path: &Path,
+    accepted: &[&str],
+) -> Result<(), OutputError> {
     let root = Group::open(store.clone(), "/")?;
     let found = root
         .attributes()
         .get("avalanchers_format")
         .and_then(Value::as_str)
         .unwrap_or("unknown");
-    if found != FORMAT_VERSION {
+    if !accepted.contains(&found) {
         return Err(OutputError::Format {
             path: path.display().to_string(),
             found: found.to_string(),
-            expected: FORMAT_VERSION,
+            expected: accepted.join(" or "),
         });
     }
     Ok(())
@@ -698,6 +731,42 @@ mod tests {
             .unwrap()
     }
 
+    /// Column `name` of `run_values`, one value per run slot.
+    fn column(output: &Output, name: &str) -> Vec<f64> {
+        let array =
+            Array::open(output.store.clone(), &format!("/{SCENARIO}/{RUN_VALUES}")).unwrap();
+        let index = array.attributes()[RUN_VALUES_COLUMNS]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|entry| entry["name"] == name)
+            .unwrap_or_else(|| panic!("no column {name}"));
+        let [runs, width] = array.shape()[..] else {
+            panic!("run_values is 2-D")
+        };
+        let values: Vec<f64> = read(output, &format!("{SCENARIO}/{RUN_VALUES}"));
+        (0..runs as usize)
+            .map(|run| values[run * width as usize + index])
+            .collect()
+    }
+
+    /// Renames column `name` of `run_values`, as if a store written before it
+    /// existed: the next run appends it as a new column.
+    fn forget_column(output: &Output, name: &str) {
+        let mut array =
+            Array::open(output.store.clone(), &format!("/{SCENARIO}/{RUN_VALUES}")).unwrap();
+        let mut columns = array.attributes()[RUN_VALUES_COLUMNS].clone();
+        for entry in columns.as_array_mut().unwrap() {
+            if entry["name"] == name {
+                entry["name"] = json!(format!("{name}_old"));
+            }
+        }
+        array
+            .attributes_mut()
+            .insert(RUN_VALUES_COLUMNS.to_string(), columns);
+        array.store_metadata().unwrap();
+    }
+
     fn shape(output: &Output, name: &str) -> Vec<u64> {
         Array::open(output.store.clone(), &format!("/{SCENARIO}/{name}"))
             .unwrap()
@@ -733,6 +802,13 @@ mod tests {
 
         let result = Output::new(path.to_str().unwrap());
         assert!(matches!(result, Err(OutputError::Format { found, .. }) if found == "0.1.0"));
+
+        // Stores of the previous format stay readable but take no new runs.
+        root.attributes_mut()
+            .insert("avalanchers_format".to_string(), json!("0.2.0"));
+        root.store_metadata().unwrap();
+        let result = Output::new(path.to_str().unwrap());
+        assert!(matches!(result, Err(OutputError::Format { found, .. }) if found == "0.2.0"));
     }
 
     #[test_log::test]
@@ -753,24 +829,75 @@ mod tests {
         assert_eq!(velocity[0].to_f32(), 10.0);
         assert_eq!(velocity[CELLS].to_f32(), 20.0);
 
-        let friction: Vec<f32> = read(&output, &format!("{SCENARIO}/friction_coefficient"));
+        let friction = column(&output, "friction_coefficient");
         assert_eq!(friction[..2], [10.0, 20.0]);
         assert!(friction[2].is_nan(), "unwritten runs are NaN, not 0");
 
-        let particles: Vec<u32> = read(&output, &format!("{SCENARIO}/released_particles_per_cell"));
-        assert_eq!(particles[..3], [4, 4, NO_DATA_U32]);
+        let particles = column(&output, "released_particles_per_cell");
+        assert_eq!(particles[..2], [4.0, 4.0]);
+        assert!(particles[2].is_nan(), "readers turn this into NO_DATA_U32");
 
-        let volume: Vec<f32> = read(&output, &format!("{SCENARIO}/release_volume_m3"));
+        let volume = column(&output, "release_volume_m3");
         assert_eq!(volume[..2], [100.0, 200.0], "the volume belongs to the run");
 
-        let horizontal: Vec<f32> = read(&output, &format!("{SCENARIO}/travel_length_2d"));
-        let length_3d: Vec<f32> = read(&output, &format!("{SCENARIO}/travel_length_3d"));
+        let horizontal = column(&output, "travel_length_2d");
+        let length_3d = column(&output, "travel_length_3d");
         assert_eq!(horizontal[..2], [1000.0, 2000.0]);
         assert_eq!(length_3d[..2], [1250.0, 2500.0]);
         assert!(length_3d[2].is_nan(), "unwritten 3D lengths are NaN");
-        let drop: Vec<f32> = read(&output, &format!("{SCENARIO}/travel_vertical_drop"));
+        let drop = column(&output, "travel_vertical_drop");
         assert_eq!(drop[..2], [750.0, 1500.0]);
         assert!(drop[2].is_nan());
+    }
+
+    #[test_log::test]
+    fn test_run_values_describe_their_columns() {
+        let (_tmp_dir, _path, output) = store("described.zarr");
+        add(&output, &run(0.1, 5));
+
+        let array =
+            Array::open(output.store.clone(), &format!("/{SCENARIO}/{RUN_VALUES}")).unwrap();
+        let columns = array.attributes()[RUN_VALUES_COLUMNS].as_array().unwrap();
+        let entry = |name: &str| columns.iter().find(|e| e["name"] == name).unwrap();
+        assert_eq!(entry("friction_coefficient")["data_type"], "float32");
+        assert_eq!(entry("released_particles_per_cell")["data_type"], "uint32");
+        assert_eq!(entry("created_at")["data_type"], "float64");
+        assert_eq!(entry("drag_coefficient")["units"], "m/s2");
+        assert!(entry("stop_flags")["flag_meanings"].is_string());
+        assert!(columns.len() as u64 <= array.shape()[1]);
+
+        // float32 values survive the float64 table exactly.
+        assert_eq!(column(&output, "friction_coefficient")[0] as f32, 0.1_f32);
+    }
+
+    /// A saved run is a few dozen files, not two per value.
+    #[test_log::test]
+    fn test_a_saved_scenario_has_few_files() {
+        let (_tmp_dir, path, output) = store("files.zarr");
+        add_with_outline(&output, &OUTLINE, &run(1.0, 5)).unwrap();
+        let count = |dir: &Path| {
+            let mut files = 0;
+            let mut pending = vec![dir.to_path_buf()];
+            while let Some(directory) = pending.pop() {
+                for entry in fs::read_dir(directory).unwrap() {
+                    let entry = entry.unwrap();
+                    if entry.path().is_dir() {
+                        pending.push(entry.path());
+                    } else {
+                        files += 1;
+                    }
+                }
+            }
+            files
+        };
+        // x, y, spatial_ref, release_area, outline, 2 grids, 3 series,
+        // run_values and the group itself.
+        assert_eq!(count(&path.join(SCENARIO)), 22);
+        assert!(count(&path) <= 32, "{} files", count(&path));
+
+        // A second run adds the chunks of its grids, not more arrays.
+        add_with_outline(&output, &OUTLINE, &run(2.0, 5)).unwrap();
+        assert_eq!(count(&path.join(SCENARIO)), 24);
     }
 
     #[test_log::test]
@@ -790,8 +917,9 @@ mod tests {
             group.attributes()["run_labels"],
             json!(["cma_best", "predicted", ""])
         );
-        let labels: Vec<u32> = read(&output, &format!("{SCENARIO}/run_label"));
-        assert_eq!(labels[..5], [0, 1, 2, 1, NO_DATA_U32]);
+        let labels = column(&output, "run_label");
+        assert_eq!(labels[..4], [0.0, 1.0, 2.0, 1.0]);
+        assert!(labels[4].is_nan());
     }
 
     /// Row 0 of every grid is the south edge, so `y` has to ascend with the rows.
@@ -820,10 +948,10 @@ mod tests {
 
         assert_eq!(shape(&output, "peak_flow_velocity")[0], 6);
         assert_eq!(shape(&output, "center_of_mass_x")[0], 6);
-        assert_eq!(shape(&output, "friction_coefficient")[0], 6);
+        assert_eq!(shape(&output, RUN_VALUES)[0], 6);
         assert_eq!(shape(&output, "x"), [WIDTH as u64], "x is not along run");
 
-        let friction: Vec<f32> = read(&output, &format!("{SCENARIO}/friction_coefficient"));
+        let friction = column(&output, "friction_coefficient");
         assert_eq!(friction[..5], [1.0, 2.0, 3.0, 4.0, 5.0]);
     }
 
@@ -849,28 +977,56 @@ mod tests {
 
     #[test_log::test]
     fn test_travel_length_3d_added_to_existing_store() {
-        let (_tmp_dir, path, output) = store("new_3d_length.zarr");
+        let (_tmp_dir, _path, output) = store("new_3d_length.zarr");
         add(&output, &run(1.0, 3));
-        fs::remove_dir_all(path.join(SCENARIO).join("travel_length_3d")).unwrap();
+        forget_column(&output, "travel_length_3d");
 
         add(&output, &run(2.0, 3));
-        let length_3d: Vec<f32> = read(&output, &format!("{SCENARIO}/travel_length_3d"));
+        let length_3d = column(&output, "travel_length_3d");
         assert!(length_3d[0].is_nan(), "older runs have no 3D length");
         assert_eq!(length_3d[1], 250.0);
-        let horizontal: Vec<f32> = read(&output, &format!("{SCENARIO}/travel_length_2d"));
+        let horizontal = column(&output, "travel_length_2d");
         assert_eq!(horizontal[..2], [100.0, 200.0]);
     }
 
     #[test_log::test]
     fn test_settings_added_later_get_their_own_column() {
-        let (_tmp_dir, path, output) = store("new_setting.zarr");
+        let (_tmp_dir, _path, output) = store("new_setting.zarr");
         add(&output, &run(1.0, 3));
-        fs::remove_dir_all(path.join(SCENARIO).join("cfl")).unwrap();
+        forget_column(&output, "cfl");
 
         add(&output, &run(2.0, 3));
-        let cfl: Vec<f32> = read(&output, &format!("{SCENARIO}/cfl"));
+        let cfl = column(&output, "cfl");
         assert!(cfl[0].is_nan());
-        assert_eq!(cfl[1], SimSettings::default().cfl);
+        assert_eq!(cfl[1] as f32, SimSettings::default().cfl);
+    }
+
+    #[test_log::test]
+    fn test_run_values_widen_past_their_block() {
+        let (_tmp_dir, _path, output) = store("wide.zarr");
+        add(&output, &run(1.0, 3));
+        let width = shape(&output, RUN_VALUES)[1];
+        // Rename every column, so the next run appends all of them again.
+        let names: Vec<String> = {
+            let array =
+                Array::open(output.store.clone(), &format!("/{SCENARIO}/{RUN_VALUES}")).unwrap();
+            array.attributes()[RUN_VALUES_COLUMNS]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        for name in &names {
+            forget_column(&output, name);
+        }
+
+        add(&output, &run(2.0, 3));
+        let wider = shape(&output, RUN_VALUES)[1];
+        assert!(wider >= 2 * names.len() as u64 && wider > width);
+        assert_eq!(column(&output, "friction_coefficient")[1], 2.0);
+        assert_eq!(column(&output, "friction_coefficient_old")[0], 1.0);
+        assert!(column(&output, "friction_coefficient")[0].is_nan());
     }
 
     #[test_log::test]
@@ -930,10 +1086,10 @@ mod tests {
         });
 
         assert_eq!(number_of_runs(&output), (WRITERS * RUNS) as u64);
-        let friction: Vec<f32> = read(&output, &format!("{SCENARIO}/friction_coefficient"));
-        let mut values: Vec<f32> = friction[..WRITERS * RUNS].to_vec();
-        values.sort_by(f32::total_cmp);
-        let expected: Vec<f32> = (1..=WRITERS * RUNS).map(|v| v as f32).collect();
+        let friction = column(&output, "friction_coefficient");
+        let mut values: Vec<f64> = friction[..WRITERS * RUNS].to_vec();
+        values.sort_by(f64::total_cmp);
+        let expected: Vec<f64> = (1..=WRITERS * RUNS).map(|v| v as f64).collect();
         assert_eq!(values, expected);
     }
 
@@ -1058,6 +1214,26 @@ mod tests {
         assert!(!path.join("Chamonix").exists());
     }
 
+    /// Writes the reader fixture of `python_module/tests/data`: two labeled runs
+    /// with an outline, in the current format. Run with
+    /// `AVALANCHERS_FIXTURE=<dir>/store_v<format>.zarr cargo test -p data_processor
+    /// write_reader_fixture -- --ignored`; the Python tests compare the fixtures of
+    /// all readable formats.
+    #[test_log::test]
+    #[ignore = "writes the reader fixture on request"]
+    fn write_reader_fixture() {
+        let path = std::env::var("AVALANCHERS_FIXTURE").expect("set AVALANCHERS_FIXTURE");
+        assert!(!Path::new(&path).exists(), "{path} exists already");
+        let output = Output::new(&path).unwrap();
+        let labeled = |value, label: &str| RunRecord {
+            label: label.to_string(),
+            stop_flags: 1,
+            ..run(value, 5)
+        };
+        add_with_outline(&output, &OUTLINE, &labeled(0.25, "cma_best")).unwrap();
+        add_with_outline(&output, &OUTLINE, &labeled(0.5, "predicted")).unwrap();
+    }
+
     fn write_browser_store(path: &Path) {
         write_browser_store_with(path, None);
     }
@@ -1115,7 +1291,7 @@ mod tests {
         let output = Output::new(path.to_str().unwrap()).unwrap();
         assert_eq!(add(&output, &run(2.0, 9)), 1);
 
-        let friction: Vec<f32> = read(&output, &format!("{SCENARIO}/friction_coefficient"));
+        let friction = column(&output, "friction_coefficient");
         assert_eq!(friction[..2], [1.0, 2.0]);
         let velocity: Vec<f16> = read(&output, &format!("{SCENARIO}/peak_flow_velocity"));
         assert_eq!(velocity[CELLS].to_f32(), 2.0);

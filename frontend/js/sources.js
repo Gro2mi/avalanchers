@@ -9,8 +9,12 @@
 const DEM_FILE_EXTENSIONS = ['gpx', 'tif', 'tiff', 'asc'];
 const RELEASE_FILE_EXTENSIONS = ['gpx', 'tif', 'tiff', 'asc'];
 
-/** Keep in sync with FORMAT_VERSION in crates/data_processor/src/store_schema.rs. */
-const ZARR_STORE_FORMAT = '0.2.0';
+/**
+ * Store formats whose DEM and release area can be read. Keep in sync with
+ * READABLE_FORMATS in crates/data_processor/src/store_schema.rs; both keep the
+ * site and scenario inputs at the same place.
+ */
+const ZARR_STORE_FORMATS = ['0.2.0', '0.3.0'];
 /** Name of the DEM array stored at the site level of a Zarr store. */
 const ZARR_DEM_ARRAY = 'dem';
 /** Name of the release area array stored inside a Zarr scenario. */
@@ -274,8 +278,10 @@ class ZarrStore {
         const store = new ZarrStore(rootSegments[rootSegments.length - 1] || 'zarr store', files);
         await store.#indexNodes();
         const format = store.nodes.get('')?.attributes?.avalanchers_format;
-        if (format !== ZARR_STORE_FORMAT) {
-            throw new Error(`This Zarr store has format ${format}, expected ${ZARR_STORE_FORMAT}.`);
+        if (!ZARR_STORE_FORMATS.includes(format)) {
+            throw new Error(
+                `This Zarr store has format ${format}, expected ${ZARR_STORE_FORMATS.join(' or ')}.`,
+            );
         }
         return store;
     }

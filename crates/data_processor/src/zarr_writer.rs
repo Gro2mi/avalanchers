@@ -7,8 +7,8 @@
 //! re-opened by every reader of the native stores.
 
 use crate::store_schema::{
-    self, Attributes, FORMAT_VERSION, NO_DATA_U32, Outline, RunField, RunRecord, SOFTWARE_VERSION,
-    Scalar,
+    self, Attributes, FORMAT_VERSION, Outline, RUN_VALUES, RUN_VALUES_COLUMNS, RunColumn, RunField,
+    RunRecord, SOFTWARE_VERSION,
 };
 use compute_core::dem::Dem;
 use half::f16;
@@ -167,18 +167,23 @@ impl ZarrStoreBuilder {
         );
     }
 
-    fn add_column(&mut self, path: &str, value: Scalar, attributes: Attributes) {
-        let (data_type, fill_value, bytes) = match value {
-            Scalar::U32(v) => ("uint32", json!(NO_DATA_U32), v.to_le_bytes().to_vec()),
-            Scalar::F32(v) => ("float32", json!("NaN"), v.to_le_bytes().to_vec()),
-            Scalar::F64(v) => ("float64", json!("NaN"), v.to_le_bytes().to_vec()),
-        };
+    /// Adds `run_values` holding the scalars of a single run.
+    fn add_run_values(&mut self, path: &str, columns: &[RunColumn]) {
+        let mut attributes = store_schema::run_values_attributes();
+        attributes.insert(
+            RUN_VALUES_COLUMNS.to_string(),
+            Value::Array(columns.iter().map(RunColumn::description).collect()),
+        );
+        let bytes = columns
+            .iter()
+            .flat_map(|column| column.value.as_f64().to_le_bytes())
+            .collect();
         self.add_array(
             path,
-            data_type,
-            fill_value,
-            &[1],
-            &["run"],
+            "float64",
+            json!("NaN"),
+            &[1, columns.len()],
+            &["run", "value"],
             attributes,
             Some(bytes),
         );
@@ -312,13 +317,7 @@ pub fn build_result_store(
             data,
         );
     }
-    for column in run.columns(0, 0) {
-        builder.add_column(
-            &format!("{scenario_path}/{}", column.name),
-            column.value,
-            column.attributes,
-        );
-    }
+    builder.add_run_values(&format!("{scenario_path}/{RUN_VALUES}"), &run.columns(0, 0));
 
     builder.into_entries()
 }
@@ -402,43 +401,47 @@ mod tests {
             "site-a_1234/scenario-b_5678/peak_flow_thickness/c/0/0/0",
             "site-a_1234/scenario-b_5678/center_of_mass_x/c/0/0",
             "site-a_1234/scenario-b_5678/time/c/0/0",
-            "site-a_1234/scenario-b_5678/travel_length_2d/zarr.json",
-            "site-a_1234/scenario-b_5678/travel_length_2d/c/0",
-            "site-a_1234/scenario-b_5678/travel_length_3d/zarr.json",
-            "site-a_1234/scenario-b_5678/travel_length_3d/c/0",
-            "site-a_1234/scenario-b_5678/travel_vertical_drop/c/0",
-            "site-a_1234/scenario-b_5678/released_particles_per_cell/c/0",
+            "site-a_1234/scenario-b_5678/run_values/zarr.json",
+            "site-a_1234/scenario-b_5678/run_values/c/0/0",
         ] {
             assert!(paths.contains(&expected.to_string()), "missing {expected}");
         }
+        assert!(
+            !paths.iter().any(|p| p.contains("/travel_length_2d/")),
+            "run values are columns of run_values, not arrays"
+        );
     }
 
     #[test]
     fn test_travel_lengths_are_stored_as_distinct_metric_columns() {
         let entries = build();
-        assert!(
-            !entries
-                .iter()
-                .any(|entry| entry.path == "site-a_1234/scenario-b_5678/travel_length/zarr.json")
-        );
+        let prefix = "site-a_1234/scenario-b_5678/run_values";
+        let parsed = metadata(&entries, &format!("{prefix}/zarr.json"));
+        assert_eq!(parsed["data_type"], "float64");
+        assert_eq!(parsed["dimension_names"], json!(["run", "value"]));
+        let columns = parsed["attributes"]["values"].as_array().unwrap();
+        assert!(columns.iter().all(|c| c["name"] != "travel_length"));
+        let chunk = entries
+            .iter()
+            .find(|entry| entry.path == format!("{prefix}/c/0/0"))
+            .expect("run_values chunk");
+        let values: Vec<f64> = chunk
+            .bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| f64::from_le_bytes(*b))
+            .collect();
+        assert_eq!(values.len(), columns.len());
         for (name, expected) in [
             ("travel_length_2d", 100.0),
             ("travel_length_3d", 125.0),
             ("travel_vertical_drop", 75.0),
         ] {
-            let prefix = format!("site-a_1234/scenario-b_5678/{name}");
-            let parsed = metadata(&entries, &format!("{prefix}/zarr.json"));
-            assert_eq!(parsed["data_type"], "float32");
-            assert_eq!(parsed["dimension_names"], json!(["run"]));
-            assert_eq!(parsed["attributes"]["units"], "m");
-            let chunk = entries
-                .iter()
-                .find(|entry| entry.path == format!("{prefix}/c/0"))
-                .expect("travel length chunk");
-            assert_eq!(
-                f32::from_le_bytes(chunk.bytes[..4].try_into().unwrap()),
-                expected
-            );
+            let index = columns.iter().position(|c| c["name"] == name).unwrap();
+            assert_eq!(columns[index]["data_type"], "float32");
+            assert_eq!(columns[index]["units"], "m");
+            assert_eq!(values[index], expected);
         }
     }
 
