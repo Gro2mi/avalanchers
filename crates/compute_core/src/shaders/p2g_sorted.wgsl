@@ -176,7 +176,10 @@ fn deposit_to_tile(particle: SortedParticle, node_box: vec4u) {
 }
 
 // The xy deposit of deposit_to_tile and the z momentum in one pass over the
-// stencil, so the weights are evaluated once.
+// stencil, so the weights are evaluated once. Rounds exactly as
+// transfer_p2g_3d, the fallback of workgroups whose box does not fit the
+// tile: which particles fall back depends on the order the sort gives the
+// particles of a bin, and that order changes from run to run.
 fn deposit_3d_to_tile(particle: SortedParticle, node_box: vec4u) {
     let p_mass = particles_mass[particle.p_idx];
     let p_velocity = particles_velocity[particle.p_idx];
@@ -190,13 +193,14 @@ fn deposit_3d_to_tile(particle: SortedParticle, node_box: vec4u) {
             let weight = calculate_weight(distance);
             let local = node_coords - node_box.xy;
             let tile_idx = local.y * SHARED_TILE + local.x;
-            let mass = quantize_mass(p_mass * weight);
+            let node_mass = p_mass * weight;
+            let mass = quantize_mass(node_mass);
             if mass == 0u { continue; } // no momentum without mass, see quantize_mass
             let affine_velocity = p_velocity - affine_matrix * distance;
             let affine_velocity_z = p_velocity_z - dot(affine_z, distance);
-            let momentum_x = quantize_momentum_component(p_mass * affine_velocity.x * weight * momentum_factor());
-            let momentum_y = quantize_momentum_component(p_mass * affine_velocity.y * weight * momentum_factor());
-            let momentum_z = quantize_momentum_component(p_mass * affine_velocity_z * weight * momentum_factor());
+            let momentum_x = quantize_momentum_component(node_mass * affine_velocity.x * momentum_factor());
+            let momentum_y = quantize_momentum_component(node_mass * affine_velocity.y * momentum_factor());
+            let momentum_z = quantize_momentum_component(node_mass * affine_velocity_z * momentum_factor());
             atomicAdd(&tile_mass[tile_idx], mass);
             if momentum_x != 0 { atomicAdd(&tile_momentum_x[tile_idx], momentum_x); }
             if momentum_y != 0 { atomicAdd(&tile_momentum_y[tile_idx], momentum_y); }

@@ -142,6 +142,15 @@ All notable changes to this project might be documented in this file.
   release areas nor seeds particles again.
 
 ### Fixed
+- Repeated DAMPM global runs on the integer-atomic grid give identical results. The shared-tile
+  P2G rounded the momentum of a contribution in another order than the direct P2G that
+  workgroups spanning more than the tile fall back to, and which workgroups fall back depends on
+  the order the particle sort gives the particles of a tile, which changes from run to run. Runs
+  of the same scenario parted after the second sort (step 26) and their peak fields differed in
+  thousands of cells by up to 1e-4 of the maximum. The other models already repeated exactly.
+  `crates/simulation/tests/determinism.rs` and, for machines with only a wheel,
+  `python_module/tests/test_determinism.py` compare repeated runs bit for bit and report where
+  they part, with float atomics too (`AVALANCHERS_TEST_GPU` selects the adapter).
 - `prepare()` and a `run()` that seeds particles drop the state kept by `store_initial_state()`:
   it described the particles of the previous seeding, and `restore_initial_state()` failed on
   them with "No initial particles stored". Store again after preparing; `has_initial_state`
