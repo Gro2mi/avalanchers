@@ -30,7 +30,7 @@ const CONCURRENT_DOWNLOADS: usize = 8;
 /// Coarsest zoom that still makes sense for a DEM-sized area.
 const MIN_ZOOM: u32 = 8;
 /// Upper bound on the tiles of one orthophoto; a coarser zoom is used beyond.
-const MAX_TILES: usize = 1024;
+const MAX_TILES: usize = 2500;
 /// Output pixels between exact `proj4rs` transforms; the pixel positions in
 /// between are interpolated bilinearly (far below a pixel of error).
 const PROJ_GRID_STEP: u32 = 16;

@@ -106,6 +106,12 @@ All notable changes to this project might be documented in this file.
   changed with `update_settings` affect run again.
 
 ### Changed
+- The live viewer drapes orthophotos up to 8192 px per side instead of 4096 (or the GPU's texture
+  limit, if lower), so DEMs up to about 2 km across get native SWISSIMAGE / basemap.at resolution.
+  It keeps two orthophotos in memory instead of four, so the cache holds at most 512 MB of RGBA
+  (was 256 MB). `fetch_orthophoto` loads up to 2500 tiles instead of 1024 before it falls back to
+  a coarser zoom, so 8192 px images use zoom-19 tiles; building one holds up to about 640 MB of
+  decoded tiles.
 - The no-new-cells stop criterion keeps a running sum of the rolling window instead of summing every
   slot in a single GPU thread each step, so its cost no longer grows with the window length (an
   8000-step window took 2.7 instead of 0.9 ms per step on the 5 m Brienz case). `no_new_cells_travel`

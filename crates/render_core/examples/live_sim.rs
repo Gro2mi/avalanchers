@@ -60,11 +60,11 @@ const RELEASE_TEXTURE_SUFFIX: &str = "releaseTexture";
 /// `avaFooforestCover.png` (cover in percent in the alpha channel).
 const FOREST_COVER_SUFFIX: &str = "forestCover";
 const WINDOW_ICON: &[u8] = include_bytes!("../../../frontend/icons/android-chrome-512x512.png");
-/// Longest side of a draped orthophoto in pixels (64 MB of RGBA at 4096²).
-const ORTHO_MAX_DIM: u32 = 4096;
+/// Longest side of a draped orthophoto in pixels (256 MB of RGBA at 8192²).
+const ORTHO_MAX_DIM: u32 = 8192;
 /// Orthophotos kept in memory, so toggling and switching testcases back does
 /// not resample the tiles again.
-const ORTHO_MEMORY_CACHE: usize = 4;
+const ORTHO_MEMORY_CACHE: usize = 2;
 /// How often a running orthophoto download is checked for completion.
 const ORTHO_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
