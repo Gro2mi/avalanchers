@@ -537,17 +537,21 @@ mod tests {
         assert!(matches!(result, Err(OutputError::Format { .. })));
     }
 
-    /// The inputs of stores written as 0.2.0 (one array per run value) still
-    /// load: their DEM, release and outline layout is unchanged.
+    /// The inputs of stores of every readable format load: 0.2.0 (one array
+    /// per run value) and 0.3.0 (one array per series) keep the DEM, release
+    /// and outline where 0.4.0 has them.
     #[test_log::test]
     fn test_previous_format_stores_are_read() {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../python_module/tests/data/store_v0_2_0.zarr");
-        let path = fixture.to_str().unwrap().replace('\\', "/");
-        let dem = block_on(load_dem(&format!("{path}/Chamonix"))).unwrap();
-        assert_eq!((dem.width, dem.height), (4, 3));
-        let outline = read_outline(&format!("{path}/Chamonix/Valley_A")).unwrap();
-        assert!(outline.is_some());
+        for format in ["0_2_0", "0_3_0", "0_4_0"] {
+            let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+                "../../python_module/tests/data/store_v{format}.zarr"
+            ));
+            let path = fixture.to_str().unwrap().replace('\\', "/");
+            let dem = block_on(load_dem(&format!("{path}/Chamonix"))).unwrap();
+            assert_eq!((dem.width, dem.height), (4, 3), "{format}");
+            let outline = read_outline(&format!("{path}/Chamonix/Valley_A")).unwrap();
+            assert!(outline.is_some(), "{format}");
+        }
     }
 
     #[test_log::test]

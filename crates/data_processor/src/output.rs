@@ -1,13 +1,16 @@
 //! Native writer of the result stores, see [`crate::store_schema`] for the layout.
 //!
 //! A save is safe against crashes and other writers: every save holds a lock
-//! on the store, a group's metadata is written after its arrays, and a run only
+//! on its site, a group's metadata is written after its arrays, and a run only
 //! counts once `number_of_runs` has been replaced atomically. Anything left by
-//! an interrupted save is overwritten by the next one.
+//! an interrupted save is overwritten by the next one. Saves to different
+//! sites share no file, so they run side by side. A writer that is the only
+//! one saving to its sites can skip the site locks, see
+//! [`Output::without_site_locks`].
 
 use crate::store_schema::{
-    self, Attributes, FORMAT_VERSION, Outline, RUN_VALUES, RUN_VALUES_COLUMNS, RunField, RunRecord,
-    SOFTWARE_VERSION,
+    self, Attributes, FORMAT_VERSION, Outline, PEAK_FLOW, RUN_VALUES, RUN_VALUES_COLUMNS,
+    RunRecord, SOFTWARE_VERSION, TRAJECTORY,
 };
 use compute_core::dem::Dem;
 use half::f16;
@@ -26,6 +29,7 @@ use zarrs::array::{
     },
 };
 use zarrs::group::{Group, GroupBuilder};
+use zarrs::metadata::ChunkKeySeparator;
 use zarrs::storage::StorageError;
 use zarrs_filesystem::FilesystemStore;
 
@@ -38,7 +42,12 @@ const RUN_BLOCK: u64 = 1024;
 const VALUE_BLOCK: u64 = 128;
 /// Chunk of `run_values`: many runs with all their values.
 const RUN_VALUES_CHUNK: [u64; 2] = [256, VALUE_BLOCK];
-const TRACK_CHUNK: [u64; 2] = [64, 512];
+/// Chunk of the `(run, quantity, timestep)` trajectory: the whole trajectory
+/// of one run (up to 8192 steps), like the grids. A save writes it as one new
+/// file and reads nothing; chunks shared by several runs would be read,
+/// decoded and written again by every save. The steps past the end of a run
+/// are NaN and compress to almost nothing.
+const TRAJECTORY_CHUNK: [u64; 3] = [1, 3, 8192];
 const COMPRESSION_LEVEL: u8 = 3;
 
 #[derive(thiserror::Error, Debug)]
@@ -88,6 +97,7 @@ pub struct Output {
     path: PathBuf,
     store: Arc<FilesystemStore>,
     run_block: u64,
+    site_locks: bool,
 }
 
 impl Output {
@@ -106,6 +116,7 @@ impl Output {
             store: Arc::new(FilesystemStore::new(&path)?),
             path,
             run_block: RUN_BLOCK,
+            site_locks: true,
         };
 
         let _lock = output.lock()?;
@@ -120,6 +131,26 @@ impl Output {
         Ok(output)
     }
 
+    /// Path of the store.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Saves without locking the site, which saves opening and locking a
+    /// file per run (slow on network filesystems, and `flock` may not even
+    /// hold across nodes there). Only for a writer that is the only one
+    /// saving to its sites, e.g. a calibration shard that owns its
+    /// avalanches: two unlocked writers of one site can lose runs.
+    pub fn without_site_locks(mut self) -> Self {
+        self.site_locks = false;
+        self
+    }
+
+    /// Whether saves lock their site, see [`Self::without_site_locks`].
+    pub fn site_locks(&self) -> bool {
+        self.site_locks
+    }
+
     /// Appends a run to `<site>/<scenario>`, creating both as needed, and
     /// returns its run id. The `outline` is stored with the scenario; a
     /// scenario that already holds another outline is not appended to.
@@ -132,35 +163,70 @@ impl Output {
         outline: Option<Outline<'_>>,
         run: &RunRecord,
     ) -> Result<u64, OutputError> {
-        Self::validate(dem, release_area, outline, run)?;
+        Self::validate_inputs(dem, release_area, outline)?;
+        Self::validate(dem, run)?;
+        let _lock = self.lock_for_save(site_name)?;
+        let scenario = self.create_inputs(site_name, scenario_name, dem, release_area, outline)?;
+        self.append_run(&scenario, dem, run)
+    }
 
-        let _lock = self.lock()?;
+    /// Writes `<site>/<scenario>` with the DEM, release area and outline but
+    /// no run, unless they are there already; the runs saved later only add
+    /// their own chunks. A site and scenario are most of the files of a save,
+    /// so writing them ahead, e.g. while a calibration searches the run to
+    /// keep, takes them off the save.
+    pub fn add_inputs(
+        &self,
+        site_name: &str,
+        scenario_name: &str,
+        dem: &Dem,
+        release_area: &[f32],
+        outline: Option<Outline<'_>>,
+    ) -> Result<(), OutputError> {
+        Self::validate_inputs(dem, release_area, outline)?;
+        let _lock = self.lock_for_save(site_name)?;
+        self.create_inputs(site_name, scenario_name, dem, release_area, outline)?;
+        Ok(())
+    }
+
+    /// The site lock of a save, or none, see [`Self::without_site_locks`].
+    fn lock_for_save(&self, site_name: &str) -> Result<Option<File>, OutputError> {
+        match self.site_locks {
+            true => self.lock_site(site_name).map(Some),
+            false => Ok(None),
+        }
+    }
+
+    /// Creates what is missing of the site and scenario and returns the
+    /// scenario's node.
+    fn create_inputs(
+        &self,
+        site_name: &str,
+        scenario_name: &str,
+        dem: &Dem,
+        release_area: &[f32],
+        outline: Option<Outline<'_>>,
+    ) -> Result<String, OutputError> {
         if !self.node_exists(site_name) {
             self.create_site(site_name, dem)?;
         }
         let scenario = format!("{site_name}/{scenario_name}");
         if !self.node_exists(&scenario) {
-            self.create_scenario(&scenario, dem, release_area, run)?;
+            self.create_scenario(&scenario, dem, release_area)?;
         }
         if let Some(outline) = outline {
             self.store_outline(&scenario, dem, outline)?;
         }
-        self.append_run(&scenario, dem, run)
+        Ok(scenario)
     }
 
-    fn validate(
+    fn validate_inputs(
         dem: &Dem,
         release_area: &[f32],
         outline: Option<Outline<'_>>,
-        run: &RunRecord,
     ) -> Result<(), OutputError> {
         let cells = dem.width * dem.height;
-        let grids = run.grids(dem);
-        let mut sizes = vec![
-            ("release_area", release_area.len()),
-            (grids[0].name, grids[0].data.len()),
-            (grids[1].name, grids[1].data.len()),
-        ];
+        let mut sizes = vec![("release_area", release_area.len())];
         if let Some(outline) = outline {
             sizes.push(("outline", outline.cells.len()));
         }
@@ -168,6 +234,20 @@ impl Output {
             if size != cells {
                 return Err(OutputError::InvalidData(format!(
                     "{name} has {size} values, expected {cells}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate(dem: &Dem, run: &RunRecord) -> Result<(), OutputError> {
+        let cells = dem.width * dem.height;
+        for grid in run.grids(dem) {
+            if grid.data.len() != cells {
+                return Err(OutputError::InvalidData(format!(
+                    "{} has {} values, expected {cells}",
+                    grid.name,
+                    grid.data.len()
                 )));
             }
         }
@@ -180,18 +260,31 @@ impl Output {
         Ok(())
     }
 
-    /// Exclusive lock on the store, released when the returned file is dropped.
-    /// It sits next to the store because readers would trip over it inside.
+    /// Exclusive lock on the store, held while its root is created or checked,
+    /// released when the returned file is dropped. It sits next to the store
+    /// because readers would trip over it inside.
     fn lock(&self) -> Result<File, OutputError> {
         let mut path = self.path.clone().into_os_string();
         path.push(".lock");
-        let file = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)?;
-        file.lock()?;
-        Ok(file)
+        lock_file(Path::new(&path))
+    }
+
+    /// Exclusive lock on `site`, held while a run is saved to it. A save only
+    /// touches the files of its site (the root is written once, by
+    /// [`Self::new`]), so saves to other sites need not wait for it. The lock
+    /// files sit in `<store>.zarr.locks/`, next to the store.
+    fn lock_site(&self, site: &str) -> Result<File, OutputError> {
+        let mut directory = self.path.clone().into_os_string();
+        directory.push(".locks");
+        let directory = PathBuf::from(directory);
+        let path = directory.join(format!("{site}.lock"));
+        match lock_file(&path) {
+            Err(OutputError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(&directory)?;
+                lock_file(&path)
+            }
+            result => result,
+        }
     }
 
     fn node_path(&self, node: &str) -> PathBuf {
@@ -227,6 +320,7 @@ impl Output {
         attributes: Attributes,
     ) -> Result<Array<FilesystemStore>, OutputError> {
         let mut array = ArrayBuilder::new(shape, chunks, data_type, fill_value)
+            .chunk_key_encoding_default_separator(ChunkKeySeparator::Dot)
             .bytes_to_bytes_codecs(Self::blosc(typesize)?)
             .dimension_names(Some(
                 dimension_names
@@ -276,6 +370,7 @@ impl Output {
                 zarrs::array::data_type::int32(),
                 FillValue::from(0i32),
             )
+            .chunk_key_encoding_default_separator(ChunkKeySeparator::Dot)
             .build(self.store.clone(), &format!("/{group}/spatial_ref"))?;
             spatial_ref.attributes_mut().extend(attributes);
             spatial_ref.store_metadata()?;
@@ -313,7 +408,6 @@ impl Output {
         scenario: &str,
         dem: &Dem,
         release_area: &[f32],
-        run: &RunRecord,
     ) -> Result<(), OutputError> {
         let (height, width) = (dem.height as u64, dem.width as u64);
         self.create_coordinates(scenario, dem)?;
@@ -330,39 +424,27 @@ impl Output {
         )?;
         array.store_chunk(&[0, 0], release_area)?;
 
-        for RunField {
-            name, attributes, ..
-        } in run.grids(dem)
-        {
-            self.create_array(
-                &format!("{scenario}/{name}"),
-                vec![self.run_block, height, width],
-                vec![1, height, width],
-                zarrs::array::data_type::float16(),
-                FillValue::from(f16::from_f32(0.0)),
-                2,
-                &["run", "y", "x"],
-                attributes,
-            )?;
-        }
+        self.create_array(
+            &format!("{scenario}/{PEAK_FLOW}"),
+            vec![self.run_block, 2, height, width],
+            vec![1, 2, height, width],
+            zarrs::array::data_type::float16(),
+            FillValue::from(f16::from_f32(0.0)),
+            2,
+            &["run", "field", "y", "x"],
+            store_schema::peak_flow_attributes(dem),
+        )?;
 
-        for RunField {
-            name,
-            data,
-            attributes,
-        } in run.tracks()
-        {
-            self.create_array(
-                &format!("{scenario}/{name}"),
-                vec![self.run_block, track_width(data.len())],
-                TRACK_CHUNK.to_vec(),
-                zarrs::array::data_type::float32(),
-                FillValue::from(f32::NAN),
-                4,
-                &["run", "timestep"],
-                attributes,
-            )?;
-        }
+        self.create_array(
+            &format!("{scenario}/{TRAJECTORY}"),
+            vec![self.run_block, 3, track_width(0)],
+            TRAJECTORY_CHUNK.to_vec(),
+            zarrs::array::data_type::float32(),
+            FillValue::from(f32::NAN),
+            4,
+            &["run", "quantity", "timestep"],
+            store_schema::trajectory_attributes(),
+        )?;
 
         self.create_array(
             &format!("{scenario}/{RUN_VALUES}"),
@@ -438,26 +520,18 @@ impl Output {
         let run_label = register(group.attributes_mut(), "run_labels", &run.label)?;
 
         let capacity = self.grow_runs(scenario, run_id)?;
-        self.grow_tracks(scenario, run)?;
 
-        for RunField { name, data, .. } in run.grids(dem) {
-            let array = Array::open(self.store.clone(), &format!("/{scenario}/{name}"))?;
-            let subset =
-                ArraySubset::new_with_start_shape(vec![run_id, 0, 0], vec![1, height, width])?;
-            let data: Vec<f16> = data.iter().map(|v| f16::from_f32(*v)).collect();
-            array.store_array_subset(&subset, &data)?;
-        }
+        let peak_flow = Array::open(self.store.clone(), &format!("/{scenario}/{PEAK_FLOW}"))?;
+        let subset =
+            ArraySubset::new_with_start_shape(vec![run_id, 0, 0, 0], vec![1, 2, height, width])?;
+        peak_flow.store_array_subset(&subset, run.peak_flow())?;
 
-        for RunField { name, data, .. } in run.tracks() {
-            let array = Array::open(self.store.clone(), &format!("/{scenario}/{name}"))?;
-            // The whole row is written, as an interrupted save may have left
-            // a longer series in this slot.
-            let track_width = array.shape()[1];
-            let mut row = vec![f32::NAN; track_width as usize];
-            row[..data.len()].copy_from_slice(data);
-            let subset = ArraySubset::new_with_start_shape(vec![run_id, 0], vec![1, track_width])?;
-            array.store_array_subset(&subset, &row)?;
-        }
+        let trajectory = self.grow_trajectory(scenario, run)?;
+        // The whole width is written, as an interrupted save may have left a
+        // longer trajectory in this slot.
+        let width = trajectory.shape()[2];
+        let subset = ArraySubset::new_with_start_shape(vec![run_id, 0, 0], vec![1, 3, width])?;
+        trajectory.store_array_subset(&subset, run.trajectory(width as usize))?;
 
         debug_assert!(run_id < capacity);
         self.store_run_values(scenario, run_id, &run.columns(software_version, run_label))?;
@@ -535,7 +609,7 @@ impl Output {
     /// Makes room for `run_id` in every array along `run`, which all have to
     /// stay the same length, and returns the capacity.
     fn grow_runs(&self, scenario: &str, run_id: u64) -> Result<u64, OutputError> {
-        const CAPACITY_REFERENCE: &str = "peak_flow_velocity";
+        const CAPACITY_REFERENCE: &str = PEAK_FLOW;
         let reference = Array::open(
             self.store.clone(),
             &format!("/{scenario}/{CAPACITY_REFERENCE}"),
@@ -573,18 +647,21 @@ impl Output {
         Ok(capacity)
     }
 
-    /// Widens the series when a run has more steps than any run before it.
-    fn grow_tracks(&self, scenario: &str, run: &RunRecord) -> Result<(), OutputError> {
-        for RunField { name, data, .. } in run.tracks() {
-            let mut array = Array::open(self.store.clone(), &format!("/{scenario}/{name}"))?;
-            let mut shape = array.shape().to_vec();
-            if (data.len() as u64) > shape[1] {
-                shape[1] = track_width(data.len());
-                array.set_shape(shape)?;
-                array.store_metadata()?;
-            }
+    /// Opens the trajectory of `scenario`, widened first when `run` has more
+    /// steps than any run before it.
+    fn grow_trajectory(
+        &self,
+        scenario: &str,
+        run: &RunRecord,
+    ) -> Result<Array<FilesystemStore>, OutputError> {
+        let mut array = Array::open(self.store.clone(), &format!("/{scenario}/{TRAJECTORY}"))?;
+        let mut shape = array.shape().to_vec();
+        if (run.steps() as u64) > shape[2] {
+            shape[2] = track_width(run.steps());
+            array.set_shape(shape)?;
+            array.store_metadata()?;
         }
-        Ok(())
+        Ok(array)
     }
 
     /// Replaces the metadata of `group` atomically; this is what commits a run.
@@ -620,9 +697,22 @@ pub(crate) fn check_format(
     Ok(())
 }
 
-/// Width of the `timestep` dimension for a series of `length` values.
-fn track_width(length: usize) -> u64 {
-    (length as u64).div_ceil(TRACK_CHUNK[1]).max(1) * TRACK_CHUNK[1]
+/// Opens `path` (creating it) and locks it exclusively, waiting for other
+/// holders; the lock is released when the returned file is dropped.
+fn lock_file(path: &Path) -> Result<File, OutputError> {
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Width of the `timestep` dimension for a trajectory of `steps` steps.
+fn track_width(steps: usize) -> u64 {
+    let chunk = TRAJECTORY_CHUNK[2];
+    (steps as u64).div_ceil(chunk).max(1) * chunk
 }
 
 /// Index of `value` in the list attribute `key`, appended if missing.
@@ -774,6 +864,13 @@ mod tests {
             .to_vec()
     }
 
+    /// The trajectory of the scenario as `at(run_id, quantity, step)`.
+    fn trajectory(output: &Output) -> impl Fn(usize, usize, usize) -> f32 {
+        let values: Vec<f32> = read(output, &format!("{SCENARIO}/{TRAJECTORY}"));
+        let width = shape(output, TRAJECTORY)[2] as usize;
+        move |run_id, quantity, step| values[(run_id * 3 + quantity) * width + step]
+    }
+
     #[test_log::test]
     fn test_new_store_records_the_format() {
         let (_tmp_dir, path, output) = store("format.zarr");
@@ -818,16 +915,15 @@ mod tests {
         assert_eq!(add(&output, &run(20.0, 5)), 1);
 
         assert_eq!(number_of_runs(&output), 2);
-        assert!(path.join("Chamonix/dem/c/0/0").exists());
-        assert!(
-            path.join(SCENARIO)
-                .join("peak_flow_velocity/c/1/0/0")
-                .exists()
-        );
+        assert!(path.join("Chamonix/dem/c.0.0").exists());
+        assert!(path.join(SCENARIO).join("peak_flow/c.1.0.0.0").exists());
 
-        let velocity: Vec<f16> = read(&output, &format!("{SCENARIO}/peak_flow_velocity"));
-        assert_eq!(velocity[0].to_f32(), 10.0);
-        assert_eq!(velocity[CELLS].to_f32(), 20.0);
+        // Run, then velocity and thickness of the run.
+        let peak: Vec<f16> = read(&output, &format!("{SCENARIO}/{PEAK_FLOW}"));
+        assert_eq!(peak[0].to_f32(), 10.0);
+        assert_eq!(peak[CELLS].to_f32(), 5.0);
+        assert_eq!(peak[2 * CELLS].to_f32(), 20.0);
+        assert_eq!(peak[3 * CELLS].to_f32(), 10.0);
 
         let friction = column(&output, "friction_coefficient");
         assert_eq!(friction[..2], [10.0, 20.0]);
@@ -875,29 +971,16 @@ mod tests {
     fn test_a_saved_scenario_has_few_files() {
         let (_tmp_dir, path, output) = store("files.zarr");
         add_with_outline(&output, &OUTLINE, &run(1.0, 5)).unwrap();
-        let count = |dir: &Path| {
-            let mut files = 0;
-            let mut pending = vec![dir.to_path_buf()];
-            while let Some(directory) = pending.pop() {
-                for entry in fs::read_dir(directory).unwrap() {
-                    let entry = entry.unwrap();
-                    if entry.path().is_dir() {
-                        pending.push(entry.path());
-                    } else {
-                        files += 1;
-                    }
-                }
-            }
-            files
-        };
-        // x, y, spatial_ref, release_area, outline, 2 grids, 3 series,
-        // run_values and the group itself.
-        assert_eq!(count(&path.join(SCENARIO)), 22);
-        assert!(count(&path) <= 32, "{} files", count(&path));
+        // x, y, spatial_ref, release_area, outline, peak_flow, trajectory,
+        // run_values and the group itself; a directory per array and no more,
+        // as every chunk is one file.
+        assert_eq!(count(&path.join(SCENARIO)), (16, 8));
+        // The root, and the site with its DEM and coordinates.
+        assert_eq!(count(&path), (25, 14));
 
-        // A second run adds the chunks of its grids, not more arrays.
+        // A second run adds a chunk of peak_flow and of trajectory.
         add_with_outline(&output, &OUTLINE, &run(2.0, 5)).unwrap();
-        assert_eq!(count(&path.join(SCENARIO)), 24);
+        assert_eq!(count(&path.join(SCENARIO)), (18, 8));
     }
 
     #[test_log::test]
@@ -946,8 +1029,8 @@ mod tests {
             assert_eq!(add(&output, &run(id as f32 + 1.0, 3)), id);
         }
 
-        assert_eq!(shape(&output, "peak_flow_velocity")[0], 6);
-        assert_eq!(shape(&output, "center_of_mass_x")[0], 6);
+        assert_eq!(shape(&output, PEAK_FLOW)[0], 6);
+        assert_eq!(shape(&output, TRAJECTORY)[0], 6);
         assert_eq!(shape(&output, RUN_VALUES)[0], 6);
         assert_eq!(shape(&output, "x"), [WIDTH as u64], "x is not along run");
 
@@ -959,20 +1042,22 @@ mod tests {
     fn test_longer_series_widen_the_scenario_without_truncation() {
         let (_tmp_dir, _path, output) = store("tracks.zarr");
         add(&output, &run(1.0, 300));
-        let width = shape(&output, "time")[1];
+        let width = shape(&output, TRAJECTORY)[2];
 
         let steps = width as usize + 7;
         add(&output, &run(2.0, steps));
-        let wider = shape(&output, "center_of_mass_x")[1];
-        assert!(wider >= steps as u64);
-        assert_eq!(shape(&output, "time")[1], wider);
+        assert!(shape(&output, TRAJECTORY)[2] >= steps as u64);
 
-        let x: Vec<f32> = read(&output, &format!("{SCENARIO}/center_of_mass_x"));
-        let row = wider as usize;
-        assert_eq!(x[row + steps - 1], 2.0, "the last step of the run is kept");
-        assert!(x[row + steps].is_nan());
-        assert_eq!(x[299], 1.0);
-        assert!(x[300].is_nan());
+        let at = trajectory(&output);
+        for (quantity, value) in [(0, 2.0), (1, 3.0), (2, 0.5)] {
+            assert_eq!(at(1, quantity, steps - 1), value, "the last step is kept");
+            assert!(at(1, quantity, steps).is_nan());
+        }
+        assert_eq!(
+            (at(0, 0, 299), at(0, 1, 299), at(0, 2, 299)),
+            (1.0, 2.0, 0.5)
+        );
+        assert!(at(0, 0, 300).is_nan() && at(0, 2, 300).is_nan());
     }
 
     #[test_log::test]
@@ -1056,10 +1141,14 @@ mod tests {
         assert_eq!(number_of_runs(&output), 1);
 
         assert_eq!(add(&output, &run(4.0, 3)), 1);
-        let x: Vec<f32> = read(&output, &format!("{SCENARIO}/center_of_mass_x"));
-        let row = shape(&output, "center_of_mass_x")[1] as usize;
-        assert_eq!(x[row + 2], 4.0);
-        assert!(x[row + 3].is_nan(), "the longer abandoned series is gone");
+        let at = trajectory(&output);
+        assert_eq!(at(1, 0, 2), 4.0);
+        for quantity in 0..3 {
+            assert!(
+                at(1, quantity, 3).is_nan(),
+                "the longer abandoned series is gone"
+            );
+        }
     }
 
     #[test_log::test]
@@ -1091,6 +1180,130 @@ mod tests {
         values.sort_by(f64::total_cmp);
         let expected: Vec<f64> = (1..=WRITERS * RUNS).map(|v| v as f64).collect();
         assert_eq!(values, expected);
+    }
+
+    #[test_log::test]
+    fn test_a_save_waits_only_for_its_own_site() {
+        let (_tmp_dir, path, output) = store("sites.zarr");
+        let held = output.lock_site("Chamonix").unwrap();
+
+        // Another site goes ahead while Chamonix is locked.
+        output
+            .add_run(
+                "Zermatt",
+                "Valley_A",
+                &dem(),
+                &[1.5; CELLS],
+                None,
+                &run(1.0, 3),
+            )
+            .unwrap();
+
+        let (done, finished) = std::sync::mpsc::channel();
+        let path = path.to_str().unwrap().to_string();
+        let writer = std::thread::spawn(move || {
+            add(&Output::new(&path).unwrap(), &run(2.0, 3));
+            done.send(()).unwrap();
+        });
+        let waited = finished.recv_timeout(std::time::Duration::from_millis(300));
+        assert!(waited.is_err(), "the save to the locked site went ahead");
+        drop(held);
+        finished
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the save finishes once the lock is released");
+        writer.join().unwrap();
+        assert_eq!(number_of_runs(&output), 1);
+    }
+
+    #[test_log::test]
+    fn test_unlocked_saves_ignore_the_site_lock() {
+        let (_tmp_dir, path, output) = store("unlocked.zarr");
+        let held = output.lock_site("Chamonix").unwrap();
+        let unlocked = Output::new(path.to_str().unwrap())
+            .unwrap()
+            .without_site_locks();
+        assert!(output.site_locks() && !unlocked.site_locks());
+        assert_eq!(add(&unlocked, &run(1.0, 3)), 0, "did not wait for the lock");
+        drop(held);
+        assert_eq!(add(&unlocked, &run(2.0, 3)), 1);
+        assert_eq!(number_of_runs(&output), 2);
+    }
+
+    #[test_log::test]
+    fn test_writers_of_different_sites_keep_every_run() {
+        let (_tmp_dir, path, _output) = store("many_sites.zarr");
+        let path = path.to_str().unwrap().to_string();
+        const SITES: usize = 4;
+        const RUNS: usize = 3;
+        std::thread::scope(|scope| {
+            for site in 0..SITES {
+                let path = path.clone();
+                scope.spawn(move || {
+                    let output = Output::new(&path).unwrap();
+                    for id in 0..RUNS {
+                        let run = run((site * RUNS + id) as f32 + 1.0, 3);
+                        let site = format!("site-{site}");
+                        output
+                            .add_run(&site, "Valley_A", &dem(), &[1.5; CELLS], None, &run)
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let output = Output::new(&path).unwrap();
+        for site in 0..SITES {
+            let group = Group::open(output.store.clone(), &format!("/site-{site}/Valley_A"));
+            assert_eq!(group.unwrap().attributes()["number_of_runs"], RUNS as u64);
+        }
+    }
+
+    #[test_log::test]
+    fn test_the_trajectory_of_a_run_is_one_chunk() {
+        let (_tmp_dir, path, output) = store("one_chunk.zarr");
+        add(&output, &run(1.0, 5000));
+        add(&output, &run(2.0, 4000));
+        let mut files: Vec<String> = fs::read_dir(path.join(SCENARIO).join(TRAJECTORY))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        files.sort();
+        assert_eq!(files, ["c.0.0.0", "c.1.0.0", "zarr.json"]);
+
+        let at = trajectory(&output);
+        assert_eq!((at(0, 0, 4999), at(1, 0, 3999)), (1.0, 2.0));
+        assert_eq!((at(0, 1, 4999), at(1, 2, 3999)), (2.0, 0.5));
+        assert!(at(0, 0, 5000).is_nan() && at(1, 2, 4000).is_nan());
+    }
+
+    #[test_log::test]
+    fn test_the_trajectory_describes_its_rows() {
+        let (_tmp_dir, _path, output) = store("described_trajectory.zarr");
+        add(&output, &run(1.0, 5));
+        let array =
+            Array::open(output.store.clone(), &format!("/{SCENARIO}/{TRAJECTORY}")).unwrap();
+        let quantities = array.attributes()[store_schema::TRAJECTORY_QUANTITIES]
+            .as_array()
+            .unwrap();
+        let rows: Vec<(&str, &str)> = quantities
+            .iter()
+            .map(|q| (q["name"].as_str().unwrap(), q["units"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("center_of_mass_x", "m"),
+                ("center_of_mass_y", "m"),
+                ("time", "s")
+            ]
+        );
+        assert_eq!(
+            array.dimension_names().clone().unwrap(),
+            [
+                Some("run".to_string()),
+                Some("quantity".to_string()),
+                Some("timestep".to_string())
+            ]
+        );
     }
 
     /// `(data_type, dimension_names)` of every array below `path`.
@@ -1127,6 +1340,67 @@ mod tests {
         cells[2 * WIDTH] = true;
         cells
     };
+
+    /// (files, directories) below `dir`.
+    fn count(dir: &Path) -> (usize, usize) {
+        let (mut files, mut directories) = (0, 0);
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            for entry in fs::read_dir(directory).unwrap() {
+                let entry = entry.unwrap();
+                if entry.path().is_dir() {
+                    directories += 1;
+                    pending.push(entry.path());
+                } else {
+                    files += 1;
+                }
+            }
+        }
+        (files, directories)
+    }
+
+    fn add_inputs(output: &Output, cells: &[bool]) -> Result<(), OutputError> {
+        output.add_inputs(
+            "Chamonix",
+            "Valley_A",
+            &dem(),
+            &[1.5; CELLS],
+            outline(cells),
+        )
+    }
+
+    #[test_log::test]
+    fn test_inputs_saved_ahead_leave_two_files_per_run() {
+        let (_tmp_dir, path, output) = store("ahead.zarr");
+        add_inputs(&output, &OUTLINE).unwrap();
+        assert_eq!(number_of_runs(&output), 0);
+        let inputs = count(&path);
+        assert_eq!(inputs, (22, 14), "the store without the chunks of a run");
+        add_inputs(&output, &OUTLINE).unwrap();
+        assert_eq!(
+            count(&path),
+            inputs,
+            "saving the inputs again writes nothing"
+        );
+
+        assert_eq!(
+            add_with_outline(&output, &OUTLINE, &run(1.0, 9000)).unwrap(),
+            0
+        );
+        let (files, directories) = count(&path);
+        // The chunks of peak_flow, trajectory (two for 9000 steps) and
+        // run_values; the widened trajectory metadata replaces the old one.
+        assert_eq!((files - inputs.0, directories), (4, inputs.1));
+        assert_eq!(trajectory(&output)(0, 0, 8999), 1.0);
+
+        // A store holding the inputs of another outline takes no run for it.
+        let mut other = OUTLINE;
+        other[0] = !other[0];
+        assert!(matches!(
+            add_inputs(&output, &other),
+            Err(OutputError::InvalidData(_))
+        ));
+    }
 
     fn outline(cells: &[bool]) -> Option<Outline<'_>> {
         Some(Outline {
@@ -1293,7 +1567,7 @@ mod tests {
 
         let friction = column(&output, "friction_coefficient");
         assert_eq!(friction[..2], [1.0, 2.0]);
-        let velocity: Vec<f16> = read(&output, &format!("{SCENARIO}/peak_flow_velocity"));
-        assert_eq!(velocity[CELLS].to_f32(), 2.0);
+        let peak: Vec<f16> = read(&output, &format!("{SCENARIO}/{PEAK_FLOW}"));
+        assert_eq!(peak[2 * CELLS].to_f32(), 2.0);
     }
 }

@@ -8,6 +8,7 @@ import pytest
 import xarray as xr
 import zarr
 from avalanchers import AvalanchersOutput
+from avalanchers.output import STORE_FORMAT
 
 
 @pytest.mark.parametrize(
@@ -189,7 +190,7 @@ def test_simulation_save():
     data = AvalanchersOutput(path)
     print(data)
     assert data.avalanchers_version == avalanchers.__version__
-    assert data.avalanchers_format == "0.3.0"
+    assert data.avalanchers_format == STORE_FORMAT
     assert data.conventions == "CF-1.8"
     assert data.avalanchers_repo == "https://github.com/Gro2mi/avalanchers"
 

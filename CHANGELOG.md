@@ -5,6 +5,14 @@ All notable changes to this project might be documented in this file.
 ## [Unreleased]
 
 ### Added
+- Background saves: `PySimulation.save_in_background(path, label)` (Rust
+  `Simulation::save_labeled_in_background`) reads the results from the GPU and returns, so the next
+  run can start while the store is written. It returns a `PyPendingSave` with `store`, `site` and
+  `scenario`; `done()` checks and `result()` waits for the dict `save` returns (and raises if the
+  save failed). Four writer threads write runs of different sites side by side and the runs of one
+  site in the order they were queued; up to two runs per thread wait, then the call waits too.
+  `PySimulation.wait_for_saves()` waits for all of them, and dropping the simulation does as well.
+  The writer is `data_processor::background_writer::BackgroundWriter`.
 - Active tiles for the DAMPM global model (`enable_active_tiles`, default true; CLI
   `--enable-active-tiles`): the grid reset, grid physics and center-of-mass partials run only on
   the 16x16 tiles that hold particles. Each step rebuilds the tile list (`active_tiles.wgsl`:
@@ -124,6 +132,32 @@ All notable changes to this project might be documented in this file.
   reads one value. A saved run is now about 30 files instead of about 160, which took a save on
   a network filesystem (BeeGFS) from about 70 s to a few seconds. New runs are saved only to 0.3.0
   stores; 0.2.0 stores are still read (Python, as inputs in the settings and in the browser).
+- A save locks only its site (`<store>.zarr.locks/<site>.lock`) instead of the whole store, so
+  processes and threads that save different sites no longer wait for each other. Creating or
+  checking the root of a store still takes `<store>.zarr.lock`.
+- Store format 0.4.0 (work in progress), fewer files and directories per save:
+  - The center-of-mass series `center_of_mass_x`, `center_of_mass_y` and `time` are the rows of
+    one float32 array `trajectory` with dimensions `(run, quantity, timestep)`; its attribute
+    `quantities` names row `i` and gives its attributes. The trajectory of a run (up to 8192 steps)
+    is one chunk `[1, 3, 8192]`, written as one new file without reading a chunk shared with other
+    runs (0.3.0 stored three arrays chunked `[64, 512]`).
+  - The grids `peak_flow_velocity` and `peak_flow_thickness` are the fields of one float16 array
+    `peak_flow` with dimensions `(run, field, y, x)`, described by its attribute `fields`; the
+    grids of a run are one chunk.
+  - Chunk keys use `.` as separator (`c.0.0.0.0` instead of `c/0/0/0`), so a chunk is one file
+    and creates no directories.
+  - A new site with one run is 25 files in 14 directories instead of 45 to 47 files in about 45
+    directories, and each further run adds 2 files instead of 5. `AvalanchersScenario.dataset`
+    unpacks `peak_flow` and `trajectory` into the variables of the earlier formats, so it reads the
+    same in every format. New runs are saved only to 0.4.0 stores; 0.3.0 and 0.2.0 stores are
+    still read (Python, as inputs in the settings and in the browser).
+- `PySimulation.save_inputs(path)` (Rust `Simulation::save_inputs`, `Output::add_inputs`) writes
+  the site and scenario a save would write to (DEM, release area, outline) without a run, after
+  `store_initial_state`. The runs saved later only add their own chunks (2 to 3 files instead of
+  25 for a new site), so a calibration can write the inputs while it searches the run to keep.
+- Saves can skip the site lock: `sim.site_locks = False` (Rust `Simulation::set_site_locks`,
+  `Output::without_site_locks`), for a process that is the only one saving to its sites. It saves
+  opening and locking a file per save on network filesystems.
 - `enable_entrainment` now defaults to false (it had no effect before entrainment existed), and
   all verification scripts, settings files, examples and notebooks set it to false explicitly.
 - Grid models renamed: `3d-depth-averaged` is now **DAMPM global** (`dampm-global-cartesian`, short `global`),

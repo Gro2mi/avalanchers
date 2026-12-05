@@ -5,14 +5,21 @@ import zarr
 # Keep in sync with FORMAT_VERSION and READABLE_FORMATS in
 # crates/data_processor/src/store_schema.rs. New stores are written as
 # STORE_FORMAT; READABLE_FORMATS are read.
-STORE_FORMAT = "0.3.0"
-READABLE_FORMATS = ("0.2.0", STORE_FORMAT)
+STORE_FORMAT = "0.4.0"
+READABLE_FORMATS = ("0.2.0", "0.3.0", STORE_FORMAT)
 
 # The (run, value) array of the per-run scalars (format 0.3.0); its attribute
 # "values" describes column i: name, data_type and the variable attributes.
 RUN_VALUES = "run_values"
 # A uint32 run value without data (NaN in run_values).
 NO_DATA_U32 = np.iinfo(np.uint32).max
+# The (run, quantity, timestep) array of the center-of-mass track (format
+# 0.4.0); its attribute "quantities" describes row i: name and the variable
+# attributes.
+TRAJECTORY = "trajectory"
+# The (run, field, y, x) array of the peak grids (format 0.4.0); its attribute
+# "fields" describes field i like "quantities" does.
+PEAK_FLOW = "peak_flow"
 
 
 def unpack_run_values(dataset):
@@ -35,6 +42,42 @@ def unpack_run_values(dataset):
         variables[name] = xr.Variable(("run",), column.astype(data_type), attrs=attrs)
     unpacked = xr.decode_cf(xr.Dataset(variables), decode_coords=False)
     return dataset.drop_vars(RUN_VALUES).assign(unpacked.data_vars)
+
+
+def unpack_rows(dataset, name, dimension, described_by):
+    """Replaces the packed array ``name`` of a scenario dataset by one variable
+    per entry along ``dimension``, named and with the attributes the entry of
+    its attribute ``described_by`` gives, still loaded lazily. Datasets
+    without ``name`` are returned unchanged."""
+    if name not in dataset:
+        return dataset
+    packed = dataset[name]
+    variables = {}
+    for index, entry in enumerate(packed.attrs.get(described_by, [])):
+        attrs = dict(entry)
+        variable_name = attrs.pop("name")
+        variable = packed.variable[{dimension: index}].copy(deep=False)
+        variable.encoding = {}
+        # decode_coords="all" keeps the grid mapping in the encoding.
+        if "grid_mapping" in attrs:
+            variable.encoding["grid_mapping"] = attrs.pop("grid_mapping")
+        variable.attrs = attrs
+        variables[variable_name] = variable
+    return dataset.drop_vars(name).assign(variables)
+
+
+def unpack_trajectory(dataset):
+    """Replaces ``trajectory`` by one ``(run, timestep)`` variable per quantity
+    (``center_of_mass_x``, ``center_of_mass_y`` and ``time``), as format 0.3.0
+    stored them."""
+    return unpack_rows(dataset, TRAJECTORY, "quantity", "quantities")
+
+
+def unpack_peak_flow(dataset):
+    """Replaces ``peak_flow`` by one ``(run, y, x)`` variable per field
+    (``peak_flow_velocity`` and ``peak_flow_thickness``), as format 0.3.0
+    stored them."""
+    return unpack_rows(dataset, PEAK_FLOW, "field", "fields")
 
 
 class AvalanchersOutput:
@@ -245,8 +288,9 @@ class AvalanchersScenario:
 
     @property
     def dataset(self):
-        """The scenario with one ``(run)`` variable per run value, whatever the
-        store format."""
+        """The scenario with one ``(run)`` variable per run value, one
+        ``(run, timestep)`` variable per series and one ``(run, y, x)``
+        variable per grid, whatever the store format."""
         dataset = xr.open_dataset(
             self.path,
             engine="zarr",
@@ -254,7 +298,7 @@ class AvalanchersScenario:
             consolidated=False,
             decode_coords="all",
         ).isel(run=slice(0, self.number_of_runs))
-        return unpack_run_values(dataset)
+        return unpack_peak_flow(unpack_trajectory(unpack_run_values(dataset)))
 
     def plot(self, parameter="peak_flow_thickness", **kwargs):
         """Plots ``parameter`` of one run over the DEM; see ``avalanchers.plot_scenario``."""

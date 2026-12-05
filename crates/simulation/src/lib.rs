@@ -304,7 +304,14 @@ pub struct Simulation {
     /// every cell holds `SimSettings::entrainment_thickness`.
     entrainment_area: Option<Vec<f32>>,
     #[cfg(not(target_arch = "wasm32"))]
-    output: Option<data_processor::output::Output>,
+    output: Option<std::sync::Arc<data_processor::output::Output>>,
+    /// Writes the runs of [`Self::save_labeled_in_background`]; started on
+    /// first use. Dropping the simulation waits for its queued runs.
+    #[cfg(not(target_arch = "wasm32"))]
+    writer: Option<data_processor::background_writer::BackgroundWriter>,
+    /// Whether saves lock their site, see [`Self::set_site_locks`].
+    #[cfg(not(target_arch = "wasm32"))]
+    site_locks: bool,
 }
 
 /// Where [`Simulation::save`] stored a run.
@@ -316,6 +323,63 @@ pub struct SavedRun {
     pub scenario: String,
     /// Index of the run along the scenario's `run` dimension.
     pub run_id: u64,
+}
+
+/// Where [`Simulation::save_inputs`] stored the inputs of a simulation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedInputs {
+    /// Path of the Zarr store.
+    pub store: String,
+    pub site: String,
+    pub scenario: String,
+}
+
+/// Writer threads of [`Simulation::save_labeled_in_background`].
+#[cfg(not(target_arch = "wasm32"))]
+pub const SAVE_THREADS: usize = 4;
+/// Runs per writer thread that may wait to be written before
+/// [`Simulation::save_labeled_in_background`] waits too.
+#[cfg(not(target_arch = "wasm32"))]
+pub const SAVE_QUEUE: usize = 2;
+
+/// A run queued by [`Simulation::save_labeled_in_background`]. Its site and
+/// scenario are known at once, its run id once it is written.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct PendingSave {
+    /// Path of the Zarr store.
+    pub store: String,
+    pub site: String,
+    pub scenario: String,
+    write: data_processor::background_writer::PendingWrite,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PendingSave {
+    /// Whether the run is written or its save failed, without waiting.
+    pub fn is_done(&mut self) -> bool {
+        self.write.is_done()
+    }
+
+    /// Waits for the write and returns where the run was stored.
+    pub fn wait(&mut self) -> Result<SavedRun> {
+        let run_id = self.write.wait().map_err(anyhow::Error::msg)?;
+        Ok(SavedRun {
+            store: self.store.clone(),
+            site: self.site.clone(),
+            scenario: self.scenario.clone(),
+            run_id,
+        })
+    }
+}
+
+/// What [`Simulation::save_labeled`] reads before it writes.
+#[cfg(not(target_arch = "wasm32"))]
+struct GatheredSave {
+    output: std::sync::Arc<data_processor::output::Output>,
+    site: String,
+    scenario: String,
+    release_area: Vec<f32>,
+    run: RunRecord,
 }
 
 /// Values of a finished run that need no grid readback, see
@@ -474,6 +538,10 @@ impl Simulation {
             entrainment_area: None,
             #[cfg(not(target_arch = "wasm32"))]
             output: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            writer: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            site_locks: true,
         })
     }
 
@@ -1835,11 +1903,35 @@ impl Simulation {
     /// [`Self::save_labeled`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn save_with_path_labeled(&mut self, path: &str, label: &str) -> Result<SavedRun> {
+        self.use_output_path(path);
+        self.save_labeled(label).await
+    }
+
+    /// Native only: whether saves lock their site (default true). Turn it off
+    /// only when this process is the only one saving to its sites, e.g. a
+    /// calibration shard that owns its avalanches; it saves opening and
+    /// locking a file per save, see
+    /// [`data_processor::output::Output::without_site_locks`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_site_locks(&mut self, enabled: bool) {
+        if self.site_locks != enabled {
+            self.site_locks = enabled;
+            self.output = None;
+        }
+    }
+
+    /// Native only: whether saves lock their site, see [`Self::set_site_locks`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn site_locks(&self) -> bool {
+        self.site_locks
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn use_output_path(&mut self, path: &str) {
         if self.output_path != path {
             self.output = None;
             self.output_path = path.to_string();
         }
-        self.save_labeled(label).await
     }
 
     /// Name of the site this simulation writes to, derived from the DEM.
@@ -1958,30 +2050,168 @@ impl Simulation {
     /// `run_label` column of each run indexes into it.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn save_labeled(&mut self, label: &str) -> Result<SavedRun> {
-        let run = self.collect_run(label).await?;
-        let release_areas = self.fetch_release_areas().await?.to_vec();
-        timer_checkpoint("Peak data fetched");
-
-        let site = self.site_name();
-        let scenario = self.scenario_name(&release_areas);
-        if self.output.is_none() {
-            self.output = Some(data_processor::output::Output::new(&self.output_path)?);
-        }
-        let output = self.output.as_ref().unwrap();
-        let run_id = output.add_run(
-            &site,
-            &scenario,
+        let gathered = self.gather_save(label).await?;
+        let run_id = gathered.output.add_run(
+            &gathered.site,
+            &gathered.scenario,
             &self.dem,
-            &release_areas,
+            &gathered.release_area,
             self.outline(),
-            &run,
+            &gathered.run,
         )?;
         Ok(SavedRun {
             store: self.output_path.clone(),
-            site,
-            scenario,
+            site: gathered.site,
+            scenario: gathered.scenario,
             run_id,
         })
+    }
+
+    /// Native only: [`Self::save_labeled`] in the background. The results are
+    /// read from the GPU before it returns, so the simulation can run again at
+    /// once; the store is written on a background thread, and
+    /// [`PendingSave::wait`] tells where the run was stored.
+    ///
+    /// Runs of one site are written in the order they were queued, runs of
+    /// other sites side by side ([`SAVE_THREADS`] threads), which pays off on
+    /// network filesystems where every file operation waits for the server.
+    /// While [`SAVE_QUEUE`] runs per thread wait to be written, the next call
+    /// waits too. [`Self::wait_for_saves`] waits for all queued runs, and so
+    /// does dropping the simulation.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn save_labeled_in_background(&mut self, label: &str) -> Result<PendingSave> {
+        let gathered = self.gather_save(label).await?;
+        let run = data_processor::background_writer::RunToSave {
+            output: gathered.output,
+            site: gathered.site.clone(),
+            scenario: gathered.scenario.clone(),
+            dem: self.dem_for_store(),
+            release_area: gathered.release_area,
+            outline: self
+                .outline()
+                .map(|outline| (outline.cells.to_vec(), outline.source.to_string())),
+            run: gathered.run,
+        };
+        if self.writer.is_none() {
+            self.writer = Some(data_processor::background_writer::BackgroundWriter::new(
+                SAVE_THREADS,
+                SAVE_QUEUE,
+            )?);
+        }
+        let write = self.writer.as_ref().expect("set above").submit(run);
+        Ok(PendingSave {
+            store: self.output_path.clone(),
+            site: gathered.site,
+            scenario: gathered.scenario,
+            write,
+        })
+    }
+
+    /// Native only: [`Self::save_labeled_in_background`] to the store at
+    /// `path`, see [`Self::save_with_path`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn save_with_path_labeled_in_background(
+        &mut self,
+        path: &str,
+        label: &str,
+    ) -> Result<PendingSave> {
+        self.use_output_path(path);
+        self.save_labeled_in_background(label).await
+    }
+
+    /// Native only: waits until every run queued by
+    /// [`Self::save_labeled_in_background`] is written or its save failed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait_for_saves(&self) {
+        if let Some(writer) = &self.writer {
+            writer.wait();
+        }
+    }
+
+    /// Reads what a save writes from the GPU and opens the store.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn gather_save(&mut self, label: &str) -> Result<GatheredSave> {
+        let run = self.collect_run(label).await?;
+        let release_area = self.fetch_release_areas().await?.to_vec();
+        timer_checkpoint("Peak data fetched");
+
+        let site = self.site_name();
+        let scenario = self.scenario_name(&release_area);
+        Ok(GatheredSave {
+            output: self.open_output()?,
+            site,
+            scenario,
+            release_area,
+            run,
+        })
+    }
+
+    /// The store at [`Self::output_path`], opened on first use.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_output(&mut self) -> Result<std::sync::Arc<data_processor::output::Output>> {
+        if self.output.is_none() {
+            let mut output = data_processor::output::Output::new(&self.output_path)?;
+            if !self.site_locks {
+                output = output.without_site_locks();
+            }
+            self.output = Some(std::sync::Arc::new(output));
+        }
+        Ok(self.output.clone().expect("set above"))
+    }
+
+    /// Native only: writes the site and scenario that [`Self::save`] would
+    /// write to (DEM, release area and outline) without a run, unless the
+    /// store has them already. The runs saved later only add their own
+    /// chunks, so saving the inputs ahead, e.g. before a calibration searches
+    /// the run to keep, takes most files off those saves. Needs no run, only
+    /// the release areas: after [`Self::prepare`] or
+    /// [`Self::store_initial_state`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn save_inputs(&mut self) -> Result<SavedInputs> {
+        let release_area = self.fetch_release_areas().await?.to_vec();
+        let site = self.site_name();
+        let scenario = self.scenario_name(&release_area);
+        self.open_output()?.add_inputs(
+            &site,
+            &scenario,
+            &self.dem,
+            &release_area,
+            self.outline(),
+        )?;
+        Ok(SavedInputs {
+            store: self.output_path.clone(),
+            site,
+            scenario,
+        })
+    }
+
+    /// Native only: [`Self::save_inputs`] to the store at `path`, see
+    /// [`Self::save_with_path`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn save_inputs_with_path(&mut self, path: &str) -> Result<SavedInputs> {
+        self.use_output_path(path);
+        self.save_inputs().await
+    }
+
+    /// The DEM as the store reads it, for a save that outlives this borrow:
+    /// without the row-oriented copy `data`, which the store does not use.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dem_for_store(&self) -> Dem {
+        let dem = &self.dem;
+        Dem {
+            width: dem.width,
+            height: dem.height,
+            bounds: dem.bounds.clone(),
+            data1d: dem.data1d.clone(),
+            data: Vec::new(),
+            x: dem.x.clone(),
+            y: dem.y.clone(),
+            cell_size: dem.cell_size,
+            map_factor: dem.map_factor,
+            minimum_elevation: dem.minimum_elevation,
+            source: dem.source.clone(),
+            projection: dem.projection.clone(),
+        }
     }
 
     /// The outline stored with the results, if `roi` is one and still fits
@@ -7767,6 +7997,94 @@ fn test_trajectory() {
         assert_eq!(sim.get_state(), SimulationState::Finished);
         block_on(sim.save_with_path(&file_path.to_string_lossy()))
             .expect("Failed to save simulation");
+    }
+
+    /// A background save stores what a direct save stores, and the simulation
+    /// can run again before it is written.
+    #[test_log::test]
+    fn test_background_saves_match_direct_saves() {
+        let mut sim = setup_simple_sim(40.0, 4.0);
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let path = tmp_dir.path().join("runs.zarr").display().to_string();
+        block_on(sim.store_initial_state()).unwrap();
+        block_on(sim.run()).expect("Failed to run simulation");
+        let direct = block_on(sim.save_with_path_labeled(&path, "direct")).unwrap();
+
+        block_on(sim.restore_initial_state()).unwrap();
+        block_on(sim.run()).expect("Failed to run simulation");
+        let mut first = block_on(sim.save_with_path_labeled_in_background(&path, "first")).unwrap();
+        assert_eq!(
+            (&first.site, &first.scenario),
+            (&direct.site, &direct.scenario)
+        );
+        block_on(sim.restore_initial_state()).unwrap();
+        block_on(sim.run()).expect("Failed to run simulation");
+        let mut second = block_on(sim.save_labeled_in_background("second")).unwrap();
+        sim.wait_for_saves();
+
+        assert!(first.is_done() && second.is_done());
+        assert_eq!(first.wait().unwrap().run_id, 1);
+        assert_eq!(second.wait().unwrap().run_id, 2);
+        let metadata = std::fs::read(
+            std::path::Path::new(&path)
+                .join(&direct.site)
+                .join(&direct.scenario)
+                .join("zarr.json"),
+        )
+        .unwrap();
+        let attributes =
+            &serde_json::from_slice::<serde_json::Value>(&metadata).unwrap()["attributes"];
+        assert_eq!(attributes["number_of_runs"], 3);
+        assert_eq!(
+            attributes["run_labels"],
+            serde_json::json!(["direct", "first", "second"])
+        );
+    }
+
+    /// Inputs saved before the run hold the scenario its save appends to.
+    #[test_log::test]
+    fn test_inputs_saved_before_the_run_take_its_save() {
+        let mut sim = setup_simple_sim(40.0, 4.0);
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let path = tmp_dir.path().join("runs.zarr").display().to_string();
+        block_on(sim.store_initial_state()).unwrap();
+        let inputs = block_on(sim.save_inputs_with_path(&path)).unwrap();
+        let scenario_dir = std::path::Path::new(&path)
+            .join(&inputs.site)
+            .join(&inputs.scenario);
+        assert!(scenario_dir.join("release_area").join("zarr.json").exists());
+        assert!(!scenario_dir.join("peak_flow").join("c.0.0.0.0").exists());
+
+        block_on(sim.run()).expect("Failed to run simulation");
+        let saved = block_on(sim.save_with_path(&path)).unwrap();
+        assert_eq!(
+            (&saved.site, &saved.scenario),
+            (&inputs.site, &inputs.scenario)
+        );
+        assert_eq!(saved.run_id, 0);
+        assert!(scenario_dir.join("peak_flow").join("c.0.0.0.0").exists());
+        let scenarios = std::fs::read_dir(std::path::Path::new(&path).join(&inputs.site))
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().path().join("release_area").exists())
+            .count();
+        assert_eq!(scenarios, 1);
+    }
+
+    #[test_log::test]
+    fn test_saves_without_site_locks_create_no_lock_files() {
+        let mut sim = setup_simple_sim(40.0, 4.0);
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let path = tmp_dir.path().join("runs.zarr").display().to_string();
+        assert!(sim.site_locks());
+        sim.set_site_locks(false);
+        block_on(sim.run()).expect("Failed to run simulation");
+        let saved = block_on(sim.save_with_path(&path)).unwrap();
+        assert_eq!(saved.run_id, 0);
+        assert!(!tmp_dir.path().join("runs.zarr.locks").exists());
+
+        sim.set_site_locks(true);
+        block_on(sim.save_with_path(&path)).unwrap();
+        assert!(tmp_dir.path().join("runs.zarr.locks").exists());
     }
 
     /// A run started from a store continues the scenario it came from.

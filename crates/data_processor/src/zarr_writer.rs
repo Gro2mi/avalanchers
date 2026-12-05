@@ -7,8 +7,8 @@
 //! re-opened by every reader of the native stores.
 
 use crate::store_schema::{
-    self, Attributes, FORMAT_VERSION, Outline, RUN_VALUES, RUN_VALUES_COLUMNS, RunColumn, RunField,
-    RunRecord, SOFTWARE_VERSION,
+    self, Attributes, FORMAT_VERSION, Outline, PEAK_FLOW, RUN_VALUES, RUN_VALUES_COLUMNS,
+    RunColumn, RunRecord, SOFTWARE_VERSION, TRAJECTORY,
 };
 use compute_core::dem::Dem;
 use half::f16;
@@ -64,7 +64,7 @@ impl ZarrStoreBuilder {
             },
             "chunk_key_encoding": {
                 "name": "default",
-                "configuration": { "separator": "/" },
+                "configuration": { "separator": "." },
             },
             "fill_value": fill_value,
             "codecs": [{
@@ -80,9 +80,12 @@ impl ZarrStoreBuilder {
 
         if let Some(bytes) = bytes {
             // The single chunk always sits at index zero of every dimension.
-            let index = vec!["0"; shape.len()].join("/");
+            let key = std::iter::once("c")
+                .chain(std::iter::repeat_n("0", shape.len()))
+                .collect::<Vec<_>>()
+                .join(".");
             self.entries.push(ZarrEntry {
-                path: format!("{path}/c/{index}"),
+                path: format!("{path}/{key}"),
                 bytes,
             });
         }
@@ -129,13 +132,10 @@ impl ZarrStoreBuilder {
         shape: &[usize],
         dimension_names: &[&str],
         attributes: Attributes,
-        data: &[f32],
+        data: &[f16],
     ) {
         debug_assert_eq!(shape.iter().product::<usize>(), data.len());
-        let bytes = data
-            .iter()
-            .flat_map(|v| f16::from_f32(*v).to_le_bytes())
-            .collect();
+        let bytes = data.iter().flat_map(|v| v.to_le_bytes()).collect();
         self.add_array(
             path,
             "float16",
@@ -288,35 +288,23 @@ pub fn build_result_store(
             outline.to_u8(),
         );
     }
-    for RunField {
-        name,
-        data,
-        attributes,
-    } in run.grids(dem)
-    {
-        builder.add_f16_array(
-            &format!("{scenario_path}/{name}"),
-            &[1, height, width],
-            &["run", "y", "x"],
-            attributes,
-            data,
-        );
-    }
-    for RunField {
-        name,
-        data,
-        attributes,
-    } in run.tracks()
-    {
-        builder.add_f32_array(
-            &format!("{scenario_path}/{name}"),
-            &[1, data.len()],
-            &["run", "timestep"],
-            json!("NaN"),
-            attributes,
-            data,
-        );
-    }
+    builder.add_f16_array(
+        &format!("{scenario_path}/{PEAK_FLOW}"),
+        &[1, 2, height, width],
+        &["run", "field", "y", "x"],
+        store_schema::peak_flow_attributes(dem),
+        &run.peak_flow(),
+    );
+    // A zarr chunk cannot be empty, so a run without steps keeps one NaN step.
+    let steps = run.steps().max(1);
+    builder.add_f32_array(
+        &format!("{scenario_path}/{TRAJECTORY}"),
+        &[1, 3, steps],
+        &["run", "quantity", "timestep"],
+        json!("NaN"),
+        store_schema::trajectory_attributes(),
+        &run.trajectory(steps),
+    );
     builder.add_run_values(&format!("{scenario_path}/{RUN_VALUES}"), &run.columns(0, 0));
 
     builder.into_entries()
@@ -390,19 +378,19 @@ mod tests {
             "zarr.json",
             "site-a_1234/zarr.json",
             "site-a_1234/x/zarr.json",
-            "site-a_1234/x/c/0",
+            "site-a_1234/x/c.0",
             "site-a_1234/spatial_ref/zarr.json",
             "site-a_1234/dem/zarr.json",
-            "site-a_1234/dem/c/0/0",
+            "site-a_1234/dem/c.0.0",
             "site-a_1234/scenario-b_5678/zarr.json",
-            "site-a_1234/scenario-b_5678/x/c/0",
-            "site-a_1234/scenario-b_5678/release_area/c/0/0",
-            "site-a_1234/scenario-b_5678/peak_flow_velocity/c/0/0/0",
-            "site-a_1234/scenario-b_5678/peak_flow_thickness/c/0/0/0",
-            "site-a_1234/scenario-b_5678/center_of_mass_x/c/0/0",
-            "site-a_1234/scenario-b_5678/time/c/0/0",
+            "site-a_1234/scenario-b_5678/x/c.0",
+            "site-a_1234/scenario-b_5678/release_area/c.0.0",
+            "site-a_1234/scenario-b_5678/peak_flow/zarr.json",
+            "site-a_1234/scenario-b_5678/peak_flow/c.0.0.0.0",
+            "site-a_1234/scenario-b_5678/trajectory/zarr.json",
+            "site-a_1234/scenario-b_5678/trajectory/c.0.0.0",
             "site-a_1234/scenario-b_5678/run_values/zarr.json",
-            "site-a_1234/scenario-b_5678/run_values/c/0/0",
+            "site-a_1234/scenario-b_5678/run_values/c.0.0",
         ] {
             assert!(paths.contains(&expected.to_string()), "missing {expected}");
         }
@@ -410,6 +398,81 @@ mod tests {
             !paths.iter().any(|p| p.contains("/travel_length_2d/")),
             "run values are columns of run_values, not arrays"
         );
+        assert!(
+            !paths.iter().any(|p| p.contains("/center_of_mass_x/")),
+            "the series are rows of trajectory, not arrays"
+        );
+        assert!(
+            !paths.iter().any(|p| p.contains("/peak_flow_velocity/")),
+            "the grids are fields of peak_flow, not arrays"
+        );
+        assert!(
+            !paths.iter().any(|p| p.contains("/c/")),
+            "chunk keys are single files"
+        );
+    }
+
+    #[test]
+    fn test_peak_flow_holds_one_grid_per_field() {
+        let entries = build();
+        let prefix = "site-a_1234/scenario-b_5678/peak_flow";
+        let parsed = metadata(&entries, &format!("{prefix}/zarr.json"));
+        assert_eq!(parsed["shape"], json!([1, 2, 3, 4]));
+        assert_eq!(parsed["dimension_names"], json!(["run", "field", "y", "x"]));
+        assert_eq!(parsed["attributes"]["grid_mapping"], "spatial_ref");
+        let fields = parsed["attributes"]["fields"].as_array().unwrap();
+        let names: Vec<&str> = fields.iter().map(|f| f["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["peak_flow_velocity", "peak_flow_thickness"]);
+        assert_eq!(fields[0]["units"], "m/s");
+
+        let chunk = entries
+            .iter()
+            .find(|entry| entry.path == format!("{prefix}/c.0.0.0.0"))
+            .expect("peak_flow chunk");
+        let values: Vec<f32> = chunk
+            .bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| f16::from_le_bytes(*b).to_f32())
+            .collect();
+        let expected: Vec<f32> = (0..12).map(|i| i as f32).chain([0.5; 12]).collect();
+        assert_eq!(values, expected);
+    }
+
+    #[test]
+    fn test_trajectory_holds_one_row_per_quantity() {
+        let entries = build();
+        let prefix = "site-a_1234/scenario-b_5678/trajectory";
+        let parsed = metadata(&entries, &format!("{prefix}/zarr.json"));
+        assert_eq!(parsed["shape"], json!([1, 3, 3]));
+        assert_eq!(
+            parsed["dimension_names"],
+            json!(["run", "quantity", "timestep"])
+        );
+        let quantities = parsed["attributes"]["quantities"].as_array().unwrap();
+        let names: Vec<&str> = quantities
+            .iter()
+            .map(|q| q["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["center_of_mass_x", "center_of_mass_y", "time"]);
+        assert_eq!(quantities[2]["units"], "s");
+
+        let chunk = entries
+            .iter()
+            .find(|entry| entry.path == format!("{prefix}/c.0.0.0"))
+            .expect("trajectory chunk");
+        let values: Vec<f32> = chunk
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        assert!(values[0].is_nan() && values[3].is_nan() && values[6].is_nan());
+        assert_eq!(values[1..3], [1.0, 2.0]);
+        assert_eq!(values[4..6], [3.0, 4.0]);
+        assert_eq!(values[7..9], [0.5, 1.0]);
     }
 
     #[test]
@@ -423,7 +486,7 @@ mod tests {
         assert!(columns.iter().all(|c| c["name"] != "travel_length"));
         let chunk = entries
             .iter()
-            .find(|entry| entry.path == format!("{prefix}/c/0/0"))
+            .find(|entry| entry.path == format!("{prefix}/c.0.0"))
             .expect("run_values chunk");
         let values: Vec<f64> = chunk
             .bytes
@@ -458,7 +521,7 @@ mod tests {
 
         let chunk = entries
             .iter()
-            .find(|e| e.path == "site-a_1234/dem/c/0/0")
+            .find(|e| e.path == "site-a_1234/dem/c.0.0")
             .expect("dem chunk");
         assert_eq!(chunk.bytes.len(), dem.width * dem.height * 4);
 

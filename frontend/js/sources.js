@@ -14,7 +14,7 @@ const RELEASE_FILE_EXTENSIONS = ['gpx', 'tif', 'tiff', 'asc'];
  * READABLE_FORMATS in crates/data_processor/src/store_schema.rs; both keep the
  * site and scenario inputs at the same place.
  */
-const ZARR_STORE_FORMATS = ['0.2.0', '0.3.0'];
+const ZARR_STORE_FORMATS = ['0.2.0', '0.3.0', '0.4.0'];
 /** Name of the DEM array stored at the site level of a Zarr store. */
 const ZARR_DEM_ARRAY = 'dem';
 /** Name of the release area array stored inside a Zarr scenario. */
