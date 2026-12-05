@@ -22,6 +22,25 @@ All notable changes to this project might be documented in this file.
   from 1.16 to 0.20 ms and the grid physics from 1.29 to 0.38 ms. Benchmark 2 (1000 runs) went from
   4.2 to 2.2 min and Benchmark 1 from 23 to 18 s. The device now requests up to 16 storage buffers
   per stage; GPUs with fewer than 15 keep the whole-grid passes.
+- Less host overhead per run, mainly for ensembles of many runs:
+  - Preparing a run keeps the per-step record buffers (`CenterOfMass`, `TimestepData`) of the
+    previous run of the same `max_steps` and resets only the slots that run wrote, instead of
+    allocating and uploading them anew (320 MB at `max_steps = 1_000_000`, 260 to 380 ms per run on
+    an Iris Xe, now about 5 ms).
+  - The run loop submits the next chunk of `batch_compute_steps` before it reads back the
+    `SimInfo` of the previous one, so the GPU keeps working while the CPU waits and encodes. Steps
+    queued behind the stop do nothing, as before for the rest of the chunk in which a run stops.
+    With `profile_gpu_passes` every chunk is still read back before the next.
+  - The particle states are read back for the end-of-run warnings only when warnings are logged.
+  - The per-step trajectory record (`timestep_data`, a development aid) is off by default:
+    `enable_timestep_data` (CLI `--enable-timestep-data`, flag bit 12) turns it on. Without it the
+    `TimestepData` buffer holds a single slot instead of `3 * max_steps` records of 96 bytes,
+    the shaders skip the write, `timestep_data` raises and `fetch_results` leaves it out. The web
+    frontend plots the trajectory only when it was recorded.
+  - The Brienz benchmarks cap `max_steps` at 10,000 instead of 1,000,000; `max_time` ends their
+    runs after about 1300 (5 m) or 5000 (1 m) steps.
+
+  A one-run Brienz batch (5 m, 80 s) on an Iris Xe went from 1.0 to 0.39 s.
 - The tile-sorted P2G (GPUs without float atomics) flushes only the node box of each workgroup's
   particles instead of all 31 x 31 shared tile slots: about 100 instead of 961 slots per workgroup,
   1.25 to 1.03 ms per step for a 25-run Brienz batch on an Iris Xe. The grids are unchanged.

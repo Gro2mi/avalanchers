@@ -51,6 +51,7 @@ def test_restore_initial_state_repeats_run():
 def test_simulation_binding_smoke():
     sim = avalanchers.PySimulation.new()
     sim.create_example("data/avaframe/avaParabola.png")
+    sim.update_settings({"enable_timestep_data": True})
     sim.set_max_timesteps(3)
     sim.run()
 
@@ -164,7 +165,7 @@ def test_simulation_run_n_steps():
 
 def test_simulation_setters_and_getters():
     sim = avalanchers.PySimulation.new()
-    sim.create({"max_steps": 1})
+    sim.create({"max_steps": 1, "enable_timestep_data": True})
     dem = np.linspace(1000.0, 1100.0, 36, dtype=np.float32).reshape(6, 6)
     release_areas = np.zeros_like(dem)
     release_areas[0, :2] = 1.0

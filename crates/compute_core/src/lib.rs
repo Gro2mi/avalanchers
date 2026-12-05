@@ -213,6 +213,16 @@ impl GpuCache {
     }
 }
 
+/// Simulation steps on the GPU queue with a pending copy of their final
+/// [`SimInfo`], see [`ComputeOrchestrator::finish_steps`].
+struct SubmittedSteps {
+    staging: wgpu::Buffer,
+    /// Browsers cannot wait for a submission; the mapping resolves when the
+    /// copy is done.
+    #[cfg(not(target_arch = "wasm32"))]
+    submission: wgpu::SubmissionIndex,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct SimInfo {
@@ -831,6 +841,10 @@ pub struct ComputeOrchestrator {
     dispatch_number_workgroups_1d: u32,
     prepared_max_steps: Option<u32>,
     completed_steps: u32,
+    /// Slots of the per-step records (`CenterOfMass`, `TimestepData`) the
+    /// steps since the last preparation may have written: the highest
+    /// timestep reached plus one.
+    written_step_slots: usize,
     prepared_model: Option<u32>,
     simulation_pipelines: Option<SimulationPipelines>,
     simulation_bind_groups: Option<SimulationBindGroups>,
@@ -1148,6 +1162,7 @@ impl ComputeOrchestrator {
             float32_atomic_supported: has_float32_atomic,
             has_float32_atomic,
             completed_steps: 0,
+            written_step_slots: 0,
             enable_center_of_mass: true,
             center_of_mass_biggest_blob: false,
             initial_particles: None,
@@ -2289,23 +2304,38 @@ impl ComputeOrchestrator {
         // the center-of-mass shader writes the slot with the index of the
         // current sim_info.timestep, which runs from 1 to max_steps inclusive,
         // so slot 0 is unused and max_steps + 1 slots are needed
-        let center_of_mass_buffer_bytes: Vec<CenterOfMassResult> =
-            vec![CenterOfMassResult::default(); max_timesteps + 1];
-        self.add_buffer_with_data(
+        // the trajectory record (enable_timestep_data) is a development aid;
+        // without it the shaders never write the buffer, which keeps one slot
+        // for its binding
+        let timestep_buffer_count =
+            if SimFlags::from_u32(sim_settings.flags).is_timestep_data_enabled() {
+                max_timesteps
+                    .checked_mul(3)
+                    .ok_or_else(|| anyhow!("Timestep buffer size overflow"))?
+            } else {
+                3
+            };
+        // Both per-step records start as NaN ("not written"). A run writes
+        // the slot of each step it takes, so a buffer kept from an earlier run
+        // only needs its first `written_step_slots` slots reset; filling and
+        // uploading them whole costs hundreds of ms per run for a large
+        // max_steps (320 MB at 1,000,000).
+        let written_slots = std::mem::take(&mut self.written_step_slots);
+        let usage = BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC;
+        self.reset_or_add_buffer(
             BufferName::CenterOfMass,
-            &center_of_mass_buffer_bytes,
-            BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
-        );
-
-        let timestep_buffer_count = max_timesteps
-            .checked_mul(3)
-            .ok_or_else(|| anyhow!("Timestep buffer size overflow"))?;
-        let timestep_buffer_bytes = vec![TimestepDataAoS::default(); timestep_buffer_count];
-        self.add_buffer_with_data(
+            max_timesteps + 1,
+            CenterOfMassResult::default(),
+            written_slots,
+            usage,
+        )?;
+        self.reset_or_add_buffer(
             BufferName::TimestepData,
-            &timestep_buffer_bytes,
-            BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
-        );
+            timestep_buffer_count,
+            TimestepDataAoS::default(),
+            written_slots.saturating_mul(3),
+            usage,
+        )?;
 
         let sim_info = SimInfo {
             timestep: 0,
@@ -2592,6 +2622,59 @@ impl ComputeOrchestrator {
     }
 
     async fn step_simulation(&mut self, steps: u32, sim_model: SimModel) -> Result<SimInfo> {
+        match self.submit_steps(steps, sim_model).await? {
+            Some(submitted) => self.finish_steps(submitted).await,
+            None => self.get_sim_info().await,
+        }
+    }
+
+    /// Runs the prepared simulation for up to `max_steps` steps in chunks of
+    /// [`Self::batch_compute_steps`], until it stops.
+    ///
+    /// The next chunk is submitted before the [`SimInfo`] of the previous one
+    /// is read back, so the GPU keeps working while the CPU waits for the
+    /// readback and encodes. The steps of a chunk queued behind the stop do
+    /// nothing, as the passes skip their work once `SIM_STOPPED` is set (as
+    /// for the rest of the chunk in which the simulation stops). The GPU
+    /// profiler shares one timestamp buffer between chunks, so it reads every
+    /// chunk back before the next.
+    async fn run_steps(&mut self, max_steps: u32, sim_model: SimModel) -> Result<()> {
+        if self.batch_compute_steps == 0 {
+            return Err(anyhow!("batch_compute_steps must be greater than zero"));
+        }
+        let depth = if self.profiler.is_some() { 1 } else { 2 };
+        let mut queued = std::collections::VecDeque::with_capacity(depth);
+        let mut steps_run = 0;
+        loop {
+            while queued.len() < depth && steps_run < max_steps {
+                let steps = self.batch_compute_steps.min(max_steps - steps_run);
+                queued.extend(self.submit_steps(steps, sim_model).await?);
+                steps_run += steps;
+            }
+            let Some(oldest) = queued.pop_front() else {
+                return Ok(());
+            };
+            let flags = self.finish_steps(oldest).await?.parsed_flags();
+            if !flags.is_empty() {
+                trace!("Flags after {} submitted steps: {:?}", steps_run, flags);
+            }
+            if flags.contains(SimInfoFlags::SIM_STOPPED) {
+                // the queued chunk changes nothing, but must not be left in flight
+                while let Some(submitted) = queued.pop_front() {
+                    self.finish_steps(submitted).await?;
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    /// Encodes and submits `steps` simulation steps, followed by a copy of the
+    /// [`SimInfo`] for [`Self::finish_steps`]; `None` for zero steps.
+    async fn submit_steps(
+        &mut self,
+        steps: u32,
+        sim_model: SimModel,
+    ) -> Result<Option<SubmittedSteps>> {
         let prepared_model = self
             .prepared_model
             .ok_or_else(|| anyhow!("Simulation has not been prepared"))?;
@@ -2611,7 +2694,7 @@ impl ComputeOrchestrator {
             ));
         }
         if steps == 0 {
-            return self.get_sim_info().await;
+            return Ok(None);
         }
         if self.profiler.is_some() {
             // the resources are replaced on terrain analysis
@@ -2902,14 +2985,64 @@ impl ComputeOrchestrator {
             );
         }
         drop(dispatches);
-        self.queue.submit(Some(command_encoder.finish()));
+        let sim_info_buffer = self
+            .resources
+            .get_buffer(&BufferName::SimInfo)
+            .ok_or_else(|| anyhow!("SimInfo buffer not found"))?;
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("SimInfo Staging Buffer"),
+            size: sim_info_buffer.size(),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        command_encoder.copy_buffer_to_buffer(sim_info_buffer, 0, &staging, 0, staging.size());
+        let submission = self.queue.submit(Some(command_encoder.finish()));
         self.steps_since_particle_sort = steps_since_particle_sort;
         self.full_grid_step_pending = full_grid_step;
         if !timed.is_empty() {
             self.accumulate_pass_times(&timed).await?;
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = submission;
+        Ok(Some(SubmittedSteps {
+            staging,
+            #[cfg(not(target_arch = "wasm32"))]
+            submission,
+        }))
+    }
 
-        self.get_sim_info().await
+    /// Waits for the steps of [`Self::submit_steps`] and returns their
+    /// [`SimInfo`]; later submissions keep running.
+    async fn finish_steps(&mut self, submitted: SubmittedSteps) -> Result<SimInfo> {
+        let slice = submitted.staging.slice(..);
+        let (sender, receiver) = futures_intrusive::channel::shared::oneshot_channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submitted.submission),
+                timeout: None,
+            })
+            .map_err(|error| anyhow!("Failed to poll device: {error:?}"))?;
+        #[cfg(target_arch = "wasm32")]
+        self.device
+            .poll(wgpu::PollType::Poll)
+            .map_err(|error| anyhow!("Failed to poll device: {error:?}"))?;
+        receiver
+            .receive()
+            .await
+            .ok_or_else(|| anyhow!("Failed to receive the SimInfo map result"))??;
+        let sim_info = {
+            let data = slice
+                .get_mapped_range()
+                .map_err(|error| anyhow!("Failed to get mapped range: {error:?}"))?;
+            bytemuck::pod_read_unaligned::<SimInfo>(&data[..size_of::<SimInfo>()])
+        };
+        submitted.staging.unmap();
+        self.written_step_slots = self.written_step_slots.max(sim_info.timestep as usize + 1);
+        Ok(sim_info)
     }
 
     /// Whether the prepared simulation uses the tile-sorted P2G.
@@ -3030,28 +3163,14 @@ impl ComputeOrchestrator {
         )
         .await?;
 
-        let mut steps_run = 0;
-        while steps_run < sim_settings.max_steps {
-            let steps = self
-                .batch_compute_steps
-                .min(sim_settings.max_steps - steps_run);
-            let sim_info = if sim_settings.sim_model == SimModel::SlidingBlock.as_int() {
-                self.step_sliding_block(steps).await?
-            } else if sim_settings.sim_model == SimModel::GlobalCartesian.as_int() {
-                self.step_3d(steps).await?
-            } else {
-                self.step_terrain_following(steps).await?
-            };
-            steps_run += steps;
-            let flags = sim_info.parsed_flags();
-            if !flags.is_empty() {
-                trace!("Flags after {} submitted steps: {:?}", steps_run, flags);
-            }
-            if flags.contains(SimInfoFlags::SIM_STOPPED) {
-                break;
-            }
-        }
-        Ok(())
+        let sim_model = if sim_settings.sim_model == SimModel::SlidingBlock.as_int() {
+            SimModel::SlidingBlock
+        } else if sim_settings.sim_model == SimModel::GlobalCartesian.as_int() {
+            SimModel::GlobalCartesian
+        } else {
+            SimModel::TerrainFollowing
+        };
+        self.run_steps(sim_settings.max_steps, sim_model).await
     }
 
     pub async fn run_sim(
@@ -3131,7 +3250,9 @@ impl ComputeOrchestrator {
             | SimInfoFlags::PARTICLE_OUT_OF_DEM_DATA
             | SimInfoFlags::OUT_OF_BOUNDS
             | SimInfoFlags::IS_NAN;
-        if !flags.intersects(problems) {
+        // the counts only go into warnings; reading every particle's state
+        // costs a readback per run, e.g. in ensembles that log only errors
+        if !flags.intersects(problems) || !tracing::enabled!(tracing::Level::WARN) {
             return Ok(());
         }
         let states: Vec<ParticleState> = self
@@ -3207,22 +3328,8 @@ impl ComputeOrchestrator {
         )
         .await?;
 
-        let mut steps_run = 0;
-        while steps_run < sim_settings.max_steps {
-            let steps = self
-                .batch_compute_steps
-                .min(sim_settings.max_steps - steps_run);
-            let sim_info = self.step_curvilinear(steps).await?;
-            steps_run += steps;
-            let flags = sim_info.parsed_flags();
-            if !flags.is_empty() {
-                trace!("Flags after {} submitted steps: {:?}", steps_run, flags);
-            }
-            if flags.contains(SimInfoFlags::SIM_STOPPED) {
-                break;
-            }
-        }
-        Ok(())
+        self.run_steps(sim_settings.max_steps, SimModel::Curvilinear)
+            .await
     }
 
     pub async fn prepare_mpmdac(
@@ -3259,22 +3366,8 @@ impl ComputeOrchestrator {
         )
         .await?;
 
-        let mut steps_run = 0;
-        while steps_run < sim_settings.max_steps {
-            let steps = self
-                .batch_compute_steps
-                .min(sim_settings.max_steps - steps_run);
-            let sim_info = self.step_mpmdac(steps).await?;
-            steps_run += steps;
-            let flags = sim_info.parsed_flags();
-            if !flags.is_empty() {
-                trace!("Flags after {} submitted steps: {:?}", steps_run, flags);
-            }
-            if flags.contains(SimInfoFlags::SIM_STOPPED) {
-                break;
-            }
-        }
-        Ok(())
+        self.run_steps(sim_settings.max_steps, SimModel::MpmDaC)
+            .await
     }
 
     pub async fn read_texture<T: bytemuck::Pod + Send + Sync>(
@@ -3325,6 +3418,34 @@ impl ComputeOrchestrator {
         if !exists {
             self.add_buffer(name, size_bytes, usage);
         }
+    }
+
+    /// Makes `name` a buffer of `len` copies of `value`. A buffer of that size
+    /// and usage is kept and only its first `written` elements are reset;
+    /// otherwise a new one is allocated and filled.
+    fn reset_or_add_buffer<T: bytemuck::Pod + Send + Sync>(
+        &mut self,
+        name: BufferName,
+        len: usize,
+        value: T,
+        written: usize,
+        usage: BufferUsages,
+    ) -> Result<()> {
+        let size = (len * size_of::<T>()).next_multiple_of(16) as u64;
+        let reusable = self
+            .resources
+            .get_buffer(&name)
+            .is_some_and(|buffer| buffer.size() == size && buffer.usage() == usage);
+        if reusable {
+            let written = written.min(len);
+            if written > 0 {
+                self.resources
+                    .write_buffer(&self.queue, name, &vec![value; written])?;
+            }
+        } else {
+            self.add_buffer_with_data(name, &vec![value; len], usage);
+        }
+        Ok(())
     }
 
     pub fn add_buffer(&mut self, name: BufferName, size_bytes: usize, usage: BufferUsages) {

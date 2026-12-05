@@ -70,6 +70,7 @@ CALIBRATION_PARAMETER_DEFAULTS = {
     "enable_weak_pressure": False,
     "detachment": "none",
     "enable_grid_occupied": False,
+    "enable_timestep_data": False,
     "flight_terminal_velocity": 40.0,
     "enable_forest": True,
     "forest_drag_coefficient": 1.0,

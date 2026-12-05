@@ -802,11 +802,20 @@ async function renderResults(taskId) {
         // pre-run state.
         refreshWorkflowState();
 
-        const timestepData = await sim.get_timestep_data();
+        // the trajectory plot needs the enable_timestep_data setting (a
+        // development aid, off by default); without it there is nothing to plot
+        let timestepData = null;
+        try {
+            timestepData = await sim.get_timestep_data();
+        } catch (error) {
+            if (!String(error).includes('enable_timestep_data')) throw error;
+        }
         if (!isCurrent()) return;
-        await plotTimestepData(timestepData);
-        await nextFrame();
-        if (!isCurrent()) return;
+        if (timestepData) {
+            await plotTimestepData(timestepData);
+            await nextFrame();
+            if (!isCurrent()) return;
+        }
 
         plotTimer();
         await nextFrame();

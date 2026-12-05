@@ -52,15 +52,19 @@ from brienz_benchmark_common import (
     WARNING_FLAGS_NOTE,
     adapter_description,
     base_settings,
+    collect_pass_times,
     download_data,
     format_duration,
     print_comparison,
+    print_pass_times,
     quiet_logs,
     run_to_end_time,
     terrain_file,
 )
 
 RESOLUTION = 5  # m
+# simulation steps of the profiled batches (--profile)
+pass_steps = [0]
 # Missing DEM data between the tiles, in cells: wider than the 3-cell transfer stencil, so no node
 # of one tile ever receives mass from another
 DEFAULT_GUTTER = 8
@@ -232,6 +236,8 @@ def run_batched(
         sim.set_friction_map(batch.friction_coefficient, batch.drag_coefficient)
         sim.restore_initial_state()
         info = run_to_end_time(sim)
+        collect_pass_times(sim)
+        pass_steps[0] += info.timestep
         pft = sim.peak_flow_thickness
         pv = sim.peak_velocity
         for tile, (index, _) in zip(batch.tiles, members):
@@ -404,11 +410,18 @@ def main() -> None:
         default=2,
         help="runs of the ensemble, the shortest is reported (paper: 2)",
     )
+    parser.add_argument(
+        "--profile",
+        action="store_true",
+        help="time every GPU pass and print the totals (makes the run slower)",
+    )
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     parser.add_argument(
         "--out-dir", type=Path, default=REPO_ROOT / "outputs" / "brienz_benchmark2"
     )
     args = parser.parse_args()
+    if args.profile:
+        os.environ["BRIENZ_PROFILE"] = "1"
     if not args.sequential and (args.workers != 1 or args.zarr):
         parser.error("--workers and --zarr need --sequential")
     if args.batch_size < 1 or args.gutter < 4:
@@ -489,6 +502,7 @@ def main() -> None:
     if scale != 1:
         print(f"Extrapolated to 1000 runs: {format_duration(best * scale)}")
     print_comparison("1000 runs", best * scale, PAPER_RUNTIMES_S)
+    print_pass_times(pass_steps[0])
     print(f"Results in {args.out_dir}")
 
 

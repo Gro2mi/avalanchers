@@ -49,6 +49,11 @@ impl SimFlags {
     /// simulation when it has a friction map; the friction map texture is
     /// only allocated at full size with it.
     pub const FRICTION_MAP: u32 = 1 << 11;
+    /// The particle shaders record the trajectory of a few tracked particles
+    /// in the `TimestepData` buffer, one slot per step
+    /// ([`Settings::enable_timestep_data`]). Without it the buffer holds a
+    /// single slot that is never written.
+    pub const TIMESTEP_DATA: u32 = 1 << 12;
 
     pub fn new(
         curvature: bool,
@@ -123,6 +128,9 @@ impl SimFlags {
     }
     pub fn is_friction_map_enabled(&self) -> bool {
         (self.mask & Self::FRICTION_MAP) != 0
+    }
+    pub fn is_timestep_data_enabled(&self) -> bool {
+        (self.mask & Self::TIMESTEP_DATA) != 0
     }
 }
 #[repr(C)]
@@ -1070,6 +1078,13 @@ impl SimSettings {
                 settings.flags &= !SimFlags::GRID_OCCUPIED;
             }
         }
+        if let Some(val) = patch.enable_timestep_data {
+            if val {
+                settings.flags |= SimFlags::TIMESTEP_DATA;
+            } else {
+                settings.flags &= !SimFlags::TIMESTEP_DATA;
+            }
+        }
     }
 
     pub fn to_json(&self, path: &str) -> std::io::Result<()> {
@@ -1854,6 +1869,12 @@ pub struct Settings {
     /// not mark untouched neighbour cells (defaults to false: every node with
     /// mass records peaks).
     pub enable_grid_occupied: Option<bool>,
+    /// Record the trajectory of a few tracked particles per step (velocity,
+    /// accelerations, position, normal, ...) for `timestep_data`; a
+    /// development aid (defaults to false). It allocates `3 * max_steps`
+    /// records of 96 bytes (288 MB at `max_steps = 1_000_000`) and does not
+    /// change the results.
+    pub enable_timestep_data: Option<bool>,
     /// 3D lift-off: terminal velocity (m/s) of the air drag on flying
     /// particles; 0 disables it (defaults to
     /// [`DEFAULT_FLIGHT_TERMINAL_VELOCITY`]).
@@ -2210,6 +2231,7 @@ mod tests {
             enable_weak_pressure: Some(false),
             detachment: Some(Detachment::None),
             enable_grid_occupied: Some(false),
+            enable_timestep_data: None,
             enable_center_of_mass: Some(true),
             enable_active_tiles: None,
             profile_gpu_passes: None,
@@ -2306,6 +2328,11 @@ mod tests {
         patch.enable_grid_occupied = Some(true);
         sim_settings = SimSettings::from_settings(&patch, &dem);
         assert!(SimFlags::from_u32(sim_settings.flags).is_grid_occupied_enabled());
+
+        assert!(!SimFlags::from_u32(sim_settings.flags).is_timestep_data_enabled());
+        patch.enable_timestep_data = Some(true);
+        sim_settings = SimSettings::from_settings(&patch, &dem);
+        assert!(SimFlags::from_u32(sim_settings.flags).is_timestep_data_enabled());
     }
 
     #[test_log::test]

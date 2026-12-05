@@ -20,6 +20,7 @@ Differences to the paper's setup:
 from __future__ import annotations
 
 import math
+import os
 import urllib.request
 from pathlib import Path
 
@@ -85,8 +86,45 @@ def base_settings(data_dir: Path, resolution: int, active_tiles: bool = True) ->
         "enable_center_of_mass": False,
         # grid passes only on the tiles that hold particles (same results)
         "enable_active_tiles": active_tiles,
-        "max_steps": 1_000_000,
+        # GPU time per pass (--profile); separate compute passes make the run slower
+        "profile_gpu_passes": profiling(),
+        # far above the steps of an 80 s run (about 5000 at 1 m, 1300 at 5 m);
+        # max_time ends the runs, and run_to_end_time checks that it did
+        "max_steps": 10_000,
     }
+
+
+def profiling() -> bool:
+    """Whether the passes are timed on the GPU (``--profile``, inherited by worker processes)."""
+    return os.environ.get("BRIENZ_PROFILE") == "1"
+
+
+_pass_totals: dict[str, list[float]] = {}
+
+
+def collect_pass_times(sim) -> None:
+    """Adds the GPU pass times of ``sim`` since the last call to the totals of this process."""
+    if not profiling():
+        return
+    for name, (ms, count) in sim.gpu_pass_times.items():
+        total = _pass_totals.setdefault(name, [0.0, 0])
+        total[0] += ms
+        total[1] += count
+    sim.reset_gpu_pass_times()
+
+
+def print_pass_times(steps: int) -> None:
+    """Prints the collected GPU time per pass, per simulation step of ``steps`` steps in all."""
+    if not _pass_totals:
+        return
+    total = sum(ms for ms, _ in _pass_totals.values())
+    print(f"GPU time per pass ({total / 1000:.1f} s in all, {steps} steps):")
+    for name, (ms, count) in sorted(_pass_totals.items(), key=lambda item: -item[1][0]):
+        print(f"  {name:<26}{ms / steps:9.4f} ms/step {100 * ms / total:6.1f} %")
+    print(
+        "Note: profiling runs every pass in its own compute pass, so the run itself is slower."
+    )
+    _pass_totals.clear()
 
 
 def quiet_logs(avalanchers) -> None:

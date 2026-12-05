@@ -1680,6 +1680,9 @@ impl PySimulation {
     }
 
     /// :class:`PyTimestepData` trace of the first particle.
+    ///
+    /// Recorded only with the ``enable_timestep_data`` setting (default
+    /// ``False``, a development aid); raises otherwise.
     #[getter]
     pub fn get_timestep_data(&mut self) -> PyResult<PyTimestepData> {
         let data = self

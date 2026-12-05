@@ -232,6 +232,11 @@ fn friction_map_enabled() -> bool {
     return (sim_settings.flags & SIM_FLAG_FRICTION_MAP) != 0u;
 }
 
+// SimFlags::TIMESTEP_DATA (settings.rs): the particle shaders record the
+// tracked trajectories in out_timestep_data; without it the buffer has a
+// single slot and must not be written
+const SIM_FLAG_TIMESTEP_DATA: u32 = 1u << 12u;
+
 // SimFlags::ENTRAINMENT (settings.rs): the DAMPM global model entrains the
 // erodible snow cover (entrainment.wgsl)
 const SIM_FLAG_ENTRAINMENT: u32 = 1u << 3u;

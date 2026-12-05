@@ -31,9 +31,11 @@ from brienz_benchmark_common import (
     WARNING_FLAGS_NOTE,
     adapter_description,
     base_settings,
+    collect_pass_times,
     download_data,
     format_duration,
     print_comparison,
+    print_pass_times,
     quiet_logs,
     run_to_end_time,
 )
@@ -60,6 +62,7 @@ def run_once(
     sim.prepare()
     t_prepared = time.perf_counter()
     info = run_to_end_time(sim)
+    collect_pass_times(sim)
     t_simulated = time.perf_counter()
     sim.write_asc("peak_flow_thickness", str(out_dir / "peak_flow_thickness.asc"))
     sim.write_asc("peak_velocity", str(out_dir / "peak_velocity.asc"))
@@ -91,11 +94,18 @@ def main() -> None:
         default=2,
         help="runs of the simulation, the shortest is reported (paper: 2)",
     )
+    parser.add_argument(
+        "--profile",
+        action="store_true",
+        help="time every GPU pass and print the totals (makes the run slower)",
+    )
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     parser.add_argument(
         "--out-dir", type=Path, default=REPO_ROOT / "outputs" / "brienz_benchmark1"
     )
     args = parser.parse_args()
+    if args.profile:
+        os.environ["BRIENZ_PROFILE"] = "1"
 
     import avalanchers
 
@@ -136,6 +146,7 @@ def main() -> None:
         )
     print()
     print_comparison("1 run", best["total"], PAPER_RUNTIMES_S)
+    print_pass_times(sum(r["info"].timestep for r in results))
     print(f"Results in {args.out_dir}")
 
 

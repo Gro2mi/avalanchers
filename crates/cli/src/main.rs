@@ -268,6 +268,10 @@ struct Args {
     /// depositing particle (allocates the grid occupied buffer)
     #[arg(long, value_parser = parse_bool)]
     enable_grid_occupied: Option<bool>,
+    /// Record the trajectory of a few tracked particles per step (a
+    /// development aid, default false)
+    #[arg(long, value_parser = parse_bool)]
+    enable_timestep_data: Option<bool>,
     #[arg(long, value_parser = parse_bool)]
     enable_center_of_mass: Option<bool>,
     /// DAMPM global model: run the grid passes only on the tiles that hold
@@ -535,6 +539,9 @@ impl Args {
         }
         if let Some(value) = self.enable_grid_occupied {
             settings.enable_grid_occupied = Some(value);
+        }
+        if let Some(value) = self.enable_timestep_data {
+            settings.enable_timestep_data = Some(value);
         }
         if let Some(value) = self.center_of_mass_biggest_blob {
             settings.center_of_mass_biggest_blob = Some(value);
@@ -985,6 +992,7 @@ mod tests {
             entrainment_velocity_coefficient: None,
             enable_weak_pressure: None,
             enable_grid_occupied: None,
+            enable_timestep_data: None,
             detachment: None,
             center_of_mass_biggest_blob: None,
             release_area_fraction: None,

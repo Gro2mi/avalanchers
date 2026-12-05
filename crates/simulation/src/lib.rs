@@ -3112,10 +3112,14 @@ impl Simulation {
 
     /// Per-step trajectory record of a randomly tracked particle.
     /// velocity, position, dt, uv, travel distances and CFL numbers, one
-    /// entry per completed step. Requires [`SimulationState::Finished`].
+    /// entry per completed step. Requires [`SimulationState::Finished`] and
+    /// the `enable_timestep_data` setting.
     pub async fn fetch_timestep_data(&mut self) -> Result<&TimestepData> {
         if self.state < SimulationState::Finished {
             bail!("Simulation must run and be finished before reading timestep data");
+        }
+        if !SimFlags::from_u32(self.settings.flags).is_timestep_data_enabled() {
+            bail!("The run recorded no timestep data; set enable_timestep_data to record it");
         }
         if self.gpu_cache.timestep_data.is_none() {
             self.gpu_cache.read_count += 1;
@@ -3418,7 +3422,9 @@ impl Simulation {
         self.fetch_peak_flow_thickness().await?;
         self.fetch_peak_velocity().await?;
         self.fetch_particles_all().await?;
-        self.fetch_timestep_data().await?;
+        if SimFlags::from_u32(self.settings.flags).is_timestep_data_enabled() {
+            self.fetch_timestep_data().await?;
+        }
         self.fetch_roughness().await?;
         self.fetch_slope_angle().await?;
         self.fetch_slope_aspect().await?;
@@ -4234,6 +4240,7 @@ fn test_trajectory() {
         let number_cache_elements = 14;
         let number_sim_results_elements = 8;
         let mut sim: Simulation = setup_simple_sim(0.0, 1.0);
+        sim.settings.flags |= SimFlags::TIMESTEP_DATA;
         block_on(sim.run()).expect("Failed to run simulation");
         let count_before = sim.get_gpu_cache_read_count();
 
@@ -4305,6 +4312,7 @@ fn test_trajectory() {
     #[test_log::test]
     pub fn test_automatic_gpu_cache_reset() {
         let mut sim: Simulation = setup_simple_sim(0.0, 1.0);
+        sim.settings.flags |= SimFlags::TIMESTEP_DATA;
         assert!(
             sim.gpu_cache.particles_mass.is_none()
                 && sim.gpu_cache.particles_position.is_none()
@@ -5077,6 +5085,7 @@ fn test_trajectory() {
         }
         let mut sim: Simulation = block_on(Simulation::new()).expect("Failed to create Simulation");
         let settings = Settings {
+            enable_timestep_data: Some(true),
             dem_path: Some(INCLINED_PLANE_PATH.to_string()),
             release_areas_path: Some(
                 INCLINED_PLANE_PATH
@@ -6733,6 +6742,40 @@ fn test_trajectory() {
         }
     }
 
+    /// The per-step records are kept between runs of the same `max_steps`
+    /// and only the slots of the previous run are reset: a shorter run after
+    /// a longer one leaves no records of the longer one behind.
+    #[test_log::test]
+    fn test_restore_resets_the_step_records_of_the_previous_run() {
+        let mut sim = setup_restore_sim(SimModel::GlobalCartesian);
+        block_on(sim.store_initial_state()).expect("Failed to store initial state");
+        let (long_steps, _, _) = run_and_collect(&mut sim);
+
+        sim.update_settings(&Settings {
+            max_time: Some(0.5 * sim.sim_info.elapsed_time),
+            ..Default::default()
+        })
+        .expect("Failed to shorten the run");
+        block_on(sim.restore_initial_state()).expect("Failed to restore");
+        let (short_steps, _, _) = run_and_collect(&mut sim);
+        assert!(
+            short_steps < long_steps,
+            "{short_steps} steps after {long_steps}"
+        );
+
+        let records = block_on(sim.fetch_center_of_mass())
+            .expect("Failed to fetch the center of mass")
+            .clone();
+        for (slot, record) in records.iter().enumerate() {
+            let written = (1..=short_steps as usize).contains(&slot);
+            assert_eq!(
+                record.time.is_finite(),
+                written,
+                "slot {slot} of a run of {short_steps} steps (the previous one took {long_steps})"
+            );
+        }
+    }
+
     /// Switching integer_atomics on a stored simulation prepares it again with
     /// the other grid variant on the next restore. Runs on the integer grid
     /// repeat exactly and stay close to the float run; switching back returns
@@ -8108,9 +8151,37 @@ fn test_trajectory() {
         );
     }
 
+    /// The trajectory record is off by default: its buffer keeps one slot,
+    /// reading it fails with a hint, and `fetch_results` leaves it out.
+    #[test_log::test]
+    fn test_timestep_data_is_off_by_default() {
+        let mut sim = setup_simple_sim(40.0, 4.0);
+        assert!(!SimFlags::from_u32(sim.settings.flags).is_timestep_data_enabled());
+        block_on(sim.run()).expect("Failed to run simulation");
+        let Err(error) = block_on(sim.fetch_timestep_data()) else {
+            panic!("timestep data read without enable_timestep_data");
+        };
+        assert!(
+            error.to_string().contains("enable_timestep_data"),
+            "{error}"
+        );
+        block_on(sim.fetch_results()).expect("Failed to fetch the results");
+        assert!(sim.gpu_cache.timestep_data.is_none());
+        let buffer = sim
+            .orchestrator
+            .resources
+            .get_buffer(&BufferName::TimestepData)
+            .expect("the shaders bind the buffer");
+        assert_eq!(
+            buffer.size(),
+            3 * size_of::<compute_core::TimestepDataAoS>() as u64
+        );
+    }
+
     #[test_log::test]
     fn test_get_gpu_data() {
         let mut sim = setup_simple_sim(40.0, 4.0);
+        sim.settings.flags |= SimFlags::TIMESTEP_DATA;
         block_on(sim.run()).expect("Failed to run simulation");
         block_on(sim.get_curvature()).expect("Failed to get normals_x");
         block_on(sim.get_terrain_geometry_x()).expect("Failed to get terrain_geometry_x");
