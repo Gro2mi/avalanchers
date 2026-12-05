@@ -84,6 +84,9 @@ def base_settings(data_dir: Path, resolution: int, active_tiles: bool = True) ->
         "max_time": END_TIME,
         # not part of the paper's model; costs two passes per step
         "enable_center_of_mass": False,
+        # fixed-point grid even on GPUs with float atomics: the sorted P2G accumulates in
+        # workgroup memory and issues far fewer global atomics (faster on NVIDIA)
+        "integer_atomics": True,
         # grid passes only on the tiles that hold particles (same results)
         "enable_active_tiles": active_tiles,
         # GPU time per pass (--profile); separate compute passes make the run slower

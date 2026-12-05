@@ -946,6 +946,10 @@ fn adapted_quantization_scale(scale: f32, fill: f32) -> f32 {
 // this step, which reset_grid reads at the start of the next one. Needs
 // atomic_values; called from the grid physics on the integer grid only.
 fn record_quantization_fill(mass_units: u32, momentum_units: vec3<i32>) {
+    // an empty node cannot raise a maximum: skip the loads of the hot atomics
+    if mass_units == 0u && all(momentum_units == vec3i(0)) {
+        return;
+    }
     if mass_units > atomicLoad(&atomic_values.max_mass_units) {
         atomicMax(&atomic_values.max_mass_units, mass_units);
     }

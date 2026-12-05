@@ -2765,14 +2765,23 @@ impl ComputeOrchestrator {
         let mut timed: Vec<&'static str> = Vec::new();
         let mut steps_since_particle_sort = self.steps_since_particle_sort;
         let mut full_grid_step = self.full_grid_step_pending;
-        let mut dispatches: Vec<Dispatch> = Vec::with_capacity(16);
+        // All steps of the chunk go into one compute pass unless the profiler
+        // times every dispatch or a buffer copy separates the steps: wgpu
+        // records every pass as its own command buffers, and on Windows
+        // (without hardware GPU scheduling) the GPU idles between them while
+        // the OS schedules the next one.
+        let single_pass = profiler.is_none() && !snapshot_mass;
+        let mut dispatches: Vec<Dispatch> =
+            Vec::with_capacity(if single_pass { 16 * steps as usize } else { 16 });
         for _ in 0..steps {
             if let (Some(source), Some(destination)) =
                 (mass_buffer.as_ref(), mass_previous_buffer.as_ref())
             {
                 command_encoder.copy_buffer_to_buffer(source, 0, destination, 0, mass_copy_bytes);
             }
-            dispatches.clear();
+            if !single_pass {
+                dispatches.clear();
+            }
             // the active tiles of this step; the first step of a run still
             // runs the grid passes on the whole grid
             if let Some(tiles) = active_tiles {
@@ -2960,6 +2969,8 @@ impl ComputeOrchestrator {
                         dispatch.record(&mut compute_pass);
                     }
                 }
+                // recorded after the loop
+                None if single_pass => {}
                 None => {
                     let mut compute_pass =
                         command_encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -2970,6 +2981,16 @@ impl ComputeOrchestrator {
                         dispatch.record(&mut compute_pass);
                     }
                 }
+            }
+        }
+        if single_pass {
+            let mut compute_pass =
+                command_encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("Simulation Steps Pass"),
+                    timestamp_writes: None,
+                });
+            for dispatch in &dispatches {
+                dispatch.record(&mut compute_pass);
             }
         }
         if let (Some(profiler), false) = (profiler, timed.is_empty()) {

@@ -205,7 +205,8 @@ fn update_node(xy: vec2u, n: vec3f, velocity: vec3f, mass: f32, record_peaks: bo
     let idx = xy_to_idx(xy);
     let hessian = textureLoad(curvature_texture, vec2<i32>(xy), 0).xyz;
 
-    let h = get_h(xy.x, xy.y);
+    // get_h(xy) from the node's own mass and bed normal, without reloading them
+    let h = mass / (sim_settings.snow_density * sim_settings.cell_size * sim_settings.cell_size) * n.z;
     let current_peak_flow_thickness = peak_flow_thickness[idx];
     if record_peaks && current_peak_flow_thickness < h {
         // only if previously cell was empty, we count it as a new cell for diagnostics
@@ -1254,6 +1255,10 @@ const INV_PRESSURE_FACTOR: f32 = 1 / PRESSURE_FACTOR;
 // this step, which reset_grid reads at the start of the next one. Needs
 // atomic_values; called from the grid physics on the integer grid only.
 fn record_quantization_fill(mass_units: u32, momentum_units: vec3<i32>) {
+    // an empty node cannot raise a maximum: skip the loads of the hot atomics
+    if mass_units == 0u && all(momentum_units == vec3i(0)) {
+        return;
+    }
     if mass_units > atomicLoad(&atomic_values.max_mass_units) {
         atomicMax(&atomic_values.max_mass_units, mass_units);
     }
