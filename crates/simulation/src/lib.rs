@@ -6345,13 +6345,21 @@ fn test_trajectory() {
 
     /// Peak flow thickness and velocity of two runs (the second restored onto
     /// the grid the first left) of a DAMPM global run on a `size` x `size` DEM
-    /// of `slope_angle`, with the active tiles on or off.
+    /// of `slope_angle`, with the active tiles on or off, on the integer grid
+    /// or with float atomics. The integer grid's sums do not depend on the
+    /// order the dispatches add them in, so its variants match exactly; float
+    /// atomics round in whatever order the threads run. `None` when float
+    /// atomics are asked for and the GPU has none.
     fn run_active_tiles_case(
         slope_angle: f32,
         size: usize,
         active_tiles: bool,
-    ) -> Vec<(Vec<f32>, Vec<f32>)> {
+        integer_atomics: bool,
+    ) -> Option<Vec<(Vec<f32>, Vec<f32>)>> {
         let mut sim = setup_simple_sim(slope_angle, 5.0);
+        if !integer_atomics && !sim.orchestrator.float32_atomic_supported() {
+            return None;
+        }
         sim.settings.sim_model = SimModel::GlobalCartesian.as_int();
         sim.settings.friction_coefficient = 0.2;
         sim.settings.velocity_threshold = 0.0;
@@ -6360,6 +6368,7 @@ fn test_trajectory() {
         sim.settings.max_steps = 100_000;
         sim.update_settings(&Settings {
             enable_active_tiles: Some(active_tiles),
+            integer_atomics: Some(integer_atomics),
             ..Default::default()
         })
         .unwrap();
@@ -6379,6 +6388,7 @@ fn test_trajectory() {
             block_on(sim.restore_initial_state()).expect("Failed to restore");
             block_on(sim.run()).expect("Failed to run");
             assert_eq!(sim.active_tiles_enabled(), active_tiles);
+            assert_eq!(sim.orchestrator.has_float32_atomic(), !integer_atomics);
             let info = sim.sim_info;
             assert!(
                 info.parsed_flags().contains(SimInfoFlags::MAX_TIME),
@@ -6392,7 +6402,24 @@ fn test_trajectory() {
                 .to_vec();
             runs.push((thickness, velocity));
         }
-        runs
+        Some(runs)
+    }
+
+    /// Asserts `left` and `right` agree within `1e-3` of the larger field
+    /// maximum (at least 1).
+    fn assert_close_fields(left: &[f32], right: &[f32], what: &str) {
+        assert_eq!(left.len(), right.len(), "{what}");
+        let max = left
+            .iter()
+            .chain(right)
+            .fold(0.0f32, |acc, v| acc.max(v.abs()));
+        let tolerance = 1e-3 * max.max(1.0);
+        for (i, (l, r)) in left.iter().zip(right).enumerate() {
+            assert!(
+                (l - r).abs() <= tolerance,
+                "{what}, cell {i}: {l} != {r} (tolerance {tolerance})"
+            );
+        }
     }
 
     #[test_log::test]
@@ -6400,8 +6427,8 @@ fn test_trajectory() {
         // a block spreading on flat ground, and a slab sliding down a slope
         // across many tiles
         for (slope_angle, size) in [(0.0, 64), (30.0, 96)] {
-            let whole = run_active_tiles_case(slope_angle, size, false);
-            let tiled = run_active_tiles_case(slope_angle, size, true);
+            let whole = run_active_tiles_case(slope_angle, size, false, true).unwrap();
+            let tiled = run_active_tiles_case(slope_angle, size, true, true).unwrap();
             for (run, ((whole_h, whole_v), (tiled_h, tiled_v))) in
                 whole.iter().zip(&tiled).enumerate()
             {
@@ -6418,6 +6445,36 @@ fn test_trajectory() {
             }
             // the restored run repeats the first
             assert_eq!(tiled[0], tiled[1], "slope {slope_angle}: restored run");
+        }
+    }
+
+    /// With float atomics the sums round in thread order, so the active tiles
+    /// match the whole grid only within a tolerance. Skipped on GPUs without
+    /// float atomics.
+    #[test_log::test]
+    fn test_active_tiles_stay_close_to_the_whole_grid_with_float_atomics() {
+        for (slope_angle, size) in [(0.0, 64), (30.0, 96)] {
+            let Some(whole) = run_active_tiles_case(slope_angle, size, false, false) else {
+                info!("The GPU has no 32-bit float atomics; skipping");
+                return;
+            };
+            let tiled = run_active_tiles_case(slope_angle, size, true, false).unwrap();
+            for (run, ((whole_h, whole_v), (tiled_h, tiled_v))) in
+                whole.iter().zip(&tiled).enumerate()
+            {
+                let reached = whole_h.iter().filter(|&&h| h > 0.0).count();
+                assert!(
+                    reached > 200,
+                    "slope {slope_angle}: only {reached} cells reached"
+                );
+                let what = format!("slope {slope_angle}, run {run}");
+                assert_close_fields(whole_h, tiled_h, &format!("{what}: thickness"));
+                assert_close_fields(whole_v, tiled_v, &format!("{what}: velocity"));
+            }
+            // the restored run repeats the first
+            let what = format!("slope {slope_angle}: restored run");
+            assert_close_fields(&tiled[0].0, &tiled[1].0, &format!("{what} thickness"));
+            assert_close_fields(&tiled[0].1, &tiled[1].1, &format!("{what} velocity"));
         }
     }
 
