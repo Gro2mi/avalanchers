@@ -2,7 +2,8 @@
 //! (e.g. simulate the next run) while a slow filesystem is written.
 //!
 //! Every run of a site is written by the same thread, in the order it was
-//! queued, so its run id follows that order. Runs of other sites are written
+//! queued, so its run id follows that order. The inputs of a site (see
+//! [`Output::add_inputs`]) can be queued the same way, ahead of its runs. Runs of other sites are written
 //! side by side: [`Output::add_run`] locks only the site it writes to. On a
 //! network filesystem, where every file operation waits for the server, a few
 //! threads write several times as many runs per second as one.
@@ -20,6 +21,7 @@ use std::thread::JoinHandle;
 use tracing::{debug, error, info, trace, warn};
 
 /// Everything a save writes, owned, so it outlives the simulation it came from.
+/// Without a run only the site and scenario are written.
 pub struct RunToSave {
     pub output: Arc<Output>,
     pub site: String,
@@ -28,30 +30,47 @@ pub struct RunToSave {
     pub release_area: Vec<f32>,
     /// Cells and source of the outline, see [`Outline`].
     pub outline: Option<(Vec<bool>, String)>,
-    pub run: RunRecord,
+    /// `None` writes only the inputs, see [`Output::add_inputs`].
+    pub run: Option<RunRecord>,
 }
 
 impl RunToSave {
     /// Appends the run to its scenario and returns its run id, see
-    /// [`Output::add_run`].
-    pub fn save(&self) -> Result<u64, OutputError> {
+    /// [`Output::add_run`]; without a run writes the inputs and returns
+    /// `None`.
+    pub fn save(&self) -> Result<Option<u64>, OutputError> {
         let outline = self.outline.as_ref().map(|(cells, source)| Outline {
             cells: cells.as_slice(),
             source: source.as_str(),
         });
-        self.output.add_run(
-            &self.site,
-            &self.scenario,
-            &self.dem,
-            &self.release_area,
-            outline,
-            &self.run,
-        )
+        match &self.run {
+            Some(run) => self
+                .output
+                .add_run(
+                    &self.site,
+                    &self.scenario,
+                    &self.dem,
+                    &self.release_area,
+                    outline,
+                    run,
+                )
+                .map(Some),
+            None => self
+                .output
+                .add_inputs(
+                    &self.site,
+                    &self.scenario,
+                    &self.dem,
+                    &self.release_area,
+                    outline,
+                )
+                .map(|()| None),
+        }
     }
 }
 
-/// Run id of a written run, or why the save failed.
-pub type WriteResult = Result<u64, String>;
+/// Run id of a written run (`None` for inputs only), or why the save failed.
+pub type WriteResult = Result<Option<u64>, String>;
 
 type Job = (RunToSave, Sender<WriteResult>);
 
@@ -254,7 +273,7 @@ mod tests {
             dem: dem(),
             release_area: vec![1.0; CELLS],
             outline: Some((vec![true; CELLS], "polygon".to_string())),
-            run: RunRecord {
+            run: Some(RunRecord {
                 peak_flow_velocity: vec![value; CELLS],
                 peak_flow_thickness: vec![value; CELLS],
                 center_of_mass_x: vec![value; 4],
@@ -272,7 +291,7 @@ mod tests {
                 created_at: 1.0,
                 label: format!("label-{value}"),
                 settings: SimSettings::default(),
-            },
+            }),
         }
     }
 
@@ -295,7 +314,11 @@ mod tests {
             }
         }
         for (_, value, write) in &mut pending {
-            assert_eq!(write.wait(), Ok(*value as u64), "run ids follow the queue");
+            assert_eq!(
+                write.wait(),
+                Ok(Some(*value as u64)),
+                "run ids follow the queue"
+            );
         }
     }
 
@@ -306,7 +329,7 @@ mod tests {
         let mut first = writer.submit(run_to_save(&output, "a", 1.0));
         writer.wait();
         assert!(first.is_done());
-        assert_eq!(first.wait(), Ok(0));
+        assert_eq!(first.wait(), Ok(Some(0)));
 
         // Dropped handles and a dropped writer still write the run.
         drop(writer.submit(run_to_save(&output, "a", 2.0)));
@@ -314,7 +337,7 @@ mod tests {
         let mut again = BackgroundWriter::new(1, 1)
             .unwrap()
             .submit(run_to_save(&output, "a", 3.0));
-        assert_eq!(again.wait(), Ok(2));
+        assert_eq!(again.wait(), Ok(Some(2)));
     }
 
     #[test_log::test]
@@ -326,6 +349,25 @@ mod tests {
         let error = writer.submit(bad).wait().unwrap_err();
         assert!(error.contains("release_area"), "{error}");
         // The thread goes on with the next run.
-        assert_eq!(writer.submit(run_to_save(&output, "a", 2.0)).wait(), Ok(0));
+        assert_eq!(
+            writer.submit(run_to_save(&output, "a", 2.0)).wait(),
+            Ok(Some(0))
+        );
+    }
+
+    #[test_log::test]
+    fn test_inputs_are_written_ahead_of_the_runs_of_their_site() {
+        let (tmp_dir, output) = output();
+        let writer = BackgroundWriter::new(2, 2).unwrap();
+        let inputs = RunToSave {
+            run: None,
+            ..run_to_save(&output, "a", 0.0)
+        };
+        let mut inputs = writer.submit(inputs);
+        let mut run = writer.submit(run_to_save(&output, "a", 1.0));
+        assert_eq!(inputs.wait(), Ok(None));
+        assert_eq!(run.wait(), Ok(Some(0)), "the inputs added no run");
+        let scenario = tmp_dir.path().join("runs.zarr").join("a").join("release");
+        assert!(scenario.join("release_area").join("zarr.json").exists());
     }
 }

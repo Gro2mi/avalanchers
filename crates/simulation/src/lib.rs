@@ -362,12 +362,44 @@ impl PendingSave {
 
     /// Waits for the write and returns where the run was stored.
     pub fn wait(&mut self) -> Result<SavedRun> {
-        let run_id = self.write.wait().map_err(anyhow::Error::msg)?;
+        let run_id = self
+            .write
+            .wait()
+            .map_err(anyhow::Error::msg)?
+            .ok_or_else(|| anyhow::anyhow!("The save wrote no run"))?;
         Ok(SavedRun {
             store: self.store.clone(),
             site: self.site.clone(),
             scenario: self.scenario.clone(),
             run_id,
+        })
+    }
+}
+
+/// Inputs queued by [`Simulation::save_inputs_in_background`].
+#[cfg(not(target_arch = "wasm32"))]
+pub struct PendingInputs {
+    /// Path of the Zarr store.
+    pub store: String,
+    pub site: String,
+    pub scenario: String,
+    write: data_processor::background_writer::PendingWrite,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PendingInputs {
+    /// Whether the inputs are written or their save failed, without waiting.
+    pub fn is_done(&mut self) -> bool {
+        self.write.is_done()
+    }
+
+    /// Waits for the write and returns where the inputs were stored.
+    pub fn wait(&mut self) -> Result<SavedInputs> {
+        self.write.wait().map_err(anyhow::Error::msg)?;
+        Ok(SavedInputs {
+            store: self.store.clone(),
+            site: self.site.clone(),
+            scenario: self.scenario.clone(),
         })
     }
 }
@@ -2087,24 +2119,76 @@ impl Simulation {
             scenario: gathered.scenario.clone(),
             dem: self.dem_for_store(),
             release_area: gathered.release_area,
-            outline: self
-                .outline()
-                .map(|outline| (outline.cells.to_vec(), outline.source.to_string())),
-            run: gathered.run,
+            outline: self.outline_for_store(),
+            run: Some(gathered.run),
         };
-        if self.writer.is_none() {
-            self.writer = Some(data_processor::background_writer::BackgroundWriter::new(
-                SAVE_THREADS,
-                SAVE_QUEUE,
-            )?);
-        }
-        let write = self.writer.as_ref().expect("set above").submit(run);
+        let write = self.submit_write(run)?;
         Ok(PendingSave {
             store: self.output_path.clone(),
             site: gathered.site,
             scenario: gathered.scenario,
             write,
         })
+    }
+
+    /// Native only: [`Self::save_inputs`] in the background. The release
+    /// areas are read from the GPU before it returns; the site and scenario
+    /// are written on the writer thread of the site, ahead of the runs of the
+    /// site queued after them (see [`Self::save_labeled_in_background`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn save_inputs_in_background(&mut self) -> Result<PendingInputs> {
+        let release_area = self.fetch_release_areas().await?.to_vec();
+        let site = self.site_name();
+        let scenario = self.scenario_name(&release_area);
+        let inputs = data_processor::background_writer::RunToSave {
+            output: self.open_output()?,
+            site: site.clone(),
+            scenario: scenario.clone(),
+            dem: self.dem_for_store(),
+            release_area,
+            outline: self.outline_for_store(),
+            run: None,
+        };
+        let write = self.submit_write(inputs)?;
+        Ok(PendingInputs {
+            store: self.output_path.clone(),
+            site,
+            scenario,
+            write,
+        })
+    }
+
+    /// Native only: [`Self::save_inputs_in_background`] to the store at
+    /// `path`, see [`Self::save_with_path`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn save_inputs_with_path_in_background(
+        &mut self,
+        path: &str,
+    ) -> Result<PendingInputs> {
+        self.use_output_path(path);
+        self.save_inputs_in_background().await
+    }
+
+    /// Queues `write` on the background writer, started on first use.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn submit_write(
+        &mut self,
+        write: data_processor::background_writer::RunToSave,
+    ) -> Result<data_processor::background_writer::PendingWrite> {
+        if self.writer.is_none() {
+            self.writer = Some(data_processor::background_writer::BackgroundWriter::new(
+                SAVE_THREADS,
+                SAVE_QUEUE,
+            )?);
+        }
+        Ok(self.writer.as_ref().expect("set above").submit(write))
+    }
+
+    /// The outline as a background save owns it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn outline_for_store(&self) -> Option<(Vec<bool>, String)> {
+        self.outline()
+            .map(|outline| (outline.cells.to_vec(), outline.source.to_string()))
     }
 
     /// Native only: [`Self::save_labeled_in_background`] to the store at
@@ -8125,6 +8209,23 @@ fn test_trajectory() {
             .filter(|entry| entry.as_ref().unwrap().path().join("release_area").exists())
             .count();
         assert_eq!(scenarios, 1);
+    }
+
+    #[test_log::test]
+    fn test_inputs_saved_in_the_background_take_the_runs_queued_after_them() {
+        let mut sim = setup_simple_sim(40.0, 4.0);
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let path = tmp_dir.path().join("runs.zarr").display().to_string();
+        block_on(sim.store_initial_state()).unwrap();
+        let mut inputs = block_on(sim.save_inputs_with_path_in_background(&path)).unwrap();
+        block_on(sim.run()).expect("Failed to run simulation");
+        let mut run = block_on(sim.save_labeled_in_background("best")).unwrap();
+        let written = inputs.wait().unwrap();
+        let saved = run.wait().unwrap();
+        assert_eq!(
+            (&written.site, &written.scenario, 0),
+            (&saved.site, &saved.scenario, saved.run_id)
+        );
     }
 
     #[test_log::test]

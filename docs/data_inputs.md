@@ -48,6 +48,7 @@ unlocked writers of one site can lose runs.
 
 `sim.save_inputs(path)` writes the site and scenario a save would write to (DEM, release area, outline) without a run,
 once the release areas are computed (after `sim.store_initial_state()`); the runs saved later only add their chunks.
+`sim.save_inputs_in_background(path)` does the same on the writer thread of the site, ahead of its runs queued later.
 
 `sim.save_in_background(path, label=...)` saves on a background thread: it returns once the results are read from the
 GPU, so the next run can start while a slow (network) filesystem is written. Its `result()` waits and returns what

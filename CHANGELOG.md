@@ -155,6 +155,9 @@ All notable changes to this project might be documented in this file.
   the site and scenario a save would write to (DEM, release area, outline) without a run, after
   `store_initial_state`. The runs saved later only add their own chunks (2 to 3 files instead of
   25 for a new site), so a calibration can write the inputs while it searches the run to keep.
+  `PySimulation.save_inputs_in_background(path)` (Rust `Simulation::save_inputs_in_background`)
+  writes them on the site's writer thread, ahead of the site's runs queued after them; its
+  `PyPendingSave.result()` returns what `save_inputs` returns.
 - Saves can skip the site lock: `sim.site_locks = False` (Rust `Simulation::set_site_locks`,
   `Output::without_site_locks`), for a process that is the only one saving to its sites. It saves
   opening and locking a file per save on network filesystems.

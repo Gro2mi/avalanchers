@@ -30,7 +30,9 @@ use pyo3::{
     types::PyDict,
 };
 use pythonize::depythonize;
-use simulation::{LogLevel, PendingSave, SavedRun, Simulation, init_logging};
+use simulation::{
+    LogLevel, PendingInputs, PendingSave, SavedInputs, SavedRun, Simulation, init_logging,
+};
 
 // A helper trait to make error conversion less verbose
 trait IntoPyResult<T> {
@@ -536,14 +538,45 @@ fn saved_run_dict(py: Python<'_>, saved: SavedRun) -> PyResult<Bound<'_, PyDict>
     Ok(dict)
 }
 
-/// A run queued by :meth:`PySimulation.save_in_background`.
+fn saved_inputs_dict(py: Python<'_>, saved: SavedInputs) -> PyResult<Bound<'_, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("store", saved.store)?;
+    dict.set_item("site", saved.site)?;
+    dict.set_item("scenario", saved.scenario)?;
+    Ok(dict)
+}
+
+/// A run or the inputs of a simulation, queued to be written.
+enum Pending {
+    Run(PendingSave),
+    Inputs(PendingInputs),
+}
+
+impl Pending {
+    fn names(&self) -> (&str, &str, &str) {
+        match self {
+            Pending::Run(p) => (&p.store, &p.site, &p.scenario),
+            Pending::Inputs(p) => (&p.store, &p.site, &p.scenario),
+        }
+    }
+
+    fn is_done(&mut self) -> bool {
+        match self {
+            Pending::Run(p) => p.is_done(),
+            Pending::Inputs(p) => p.is_done(),
+        }
+    }
+}
+
+/// A run queued by :meth:`PySimulation.save_in_background`, or inputs queued
+/// by :meth:`PySimulation.save_inputs_in_background`.
 #[pyclass]
 pub struct PyPendingSave {
-    inner: std::sync::Mutex<PendingSave>,
+    inner: std::sync::Mutex<Pending>,
 }
 
 impl PyPendingSave {
-    fn lock(&self) -> std::sync::MutexGuard<'_, PendingSave> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Pending> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -555,19 +588,19 @@ impl PyPendingSave {
     /// Path of the Zarr store.
     #[getter]
     pub fn store(&self) -> String {
-        self.lock().store.clone()
+        self.lock().names().0.to_string()
     }
 
     /// Site the run is saved to.
     #[getter]
     pub fn site(&self) -> String {
-        self.lock().site.clone()
+        self.lock().names().1.to_string()
     }
 
     /// Scenario the run is saved to.
     #[getter]
     pub fn scenario(&self) -> String {
-        self.lock().scenario.clone()
+        self.lock().names().2.to_string()
     }
 
     /// Whether the run is written or its save failed, without waiting.
@@ -578,22 +611,37 @@ impl PyPendingSave {
     /// Wait for the save.
     ///
     /// Returns:
-    ///     dict: what :meth:`PySimulation.save` returns.
+    ///     dict: what :meth:`PySimulation.save` returns, or for inputs what
+    ///     :meth:`PySimulation.save_inputs` returns.
     ///
     /// Raises:
     ///     RuntimeError: if the save failed; the run is then not in the store.
     pub fn result<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let saved = py.detach(|| self.lock().wait()).map_runtime_err()?;
-        saved_run_dict(py, saved)
+        enum Saved {
+            Run(SavedRun),
+            Inputs(SavedInputs),
+        }
+        let saved = py
+            .detach(|| match &mut *self.lock() {
+                Pending::Run(p) => p.wait().map(Saved::Run),
+                Pending::Inputs(p) => p.wait().map(Saved::Inputs),
+            })
+            .map_runtime_err()?;
+        match saved {
+            Saved::Run(saved) => saved_run_dict(py, saved),
+            Saved::Inputs(saved) => saved_inputs_dict(py, saved),
+        }
     }
 
     pub fn __repr__(&self) -> String {
         let mut pending = self.lock();
         let state = if pending.is_done() { "done" } else { "pending" };
-        format!(
-            "PendingSave({}/{}, {state})",
-            pending.site, pending.scenario
-        )
+        let kind = match &*pending {
+            Pending::Run(_) => "PendingSave",
+            Pending::Inputs(_) => "PendingInputs",
+        };
+        let (_, site, scenario) = pending.names();
+        format!("{kind}({site}/{scenario}, {state})")
     }
 }
 
@@ -1047,11 +1095,36 @@ impl PySimulation {
                 None => inner.save_inputs().block_on(),
             })
             .map_runtime_err()?;
-        let dict = PyDict::new(py);
-        dict.set_item("store", saved.store)?;
-        dict.set_item("site", saved.site)?;
-        dict.set_item("scenario", saved.scenario)?;
-        Ok(dict)
+        saved_inputs_dict(py, saved)
+    }
+
+    /// Like :meth:`save_inputs`, but the store is written on a background
+    /// thread: the release area is read from the GPU before it returns, so the
+    /// simulation can run at once. The inputs are written ahead of the runs
+    /// of the site saved in the background after them.
+    ///
+    /// Args:
+    ///     path: Output zarr path, as for :meth:`save`.
+    ///
+    /// Returns:
+    ///     PyPendingSave: ``store``, ``site`` and ``scenario`` at once;
+    ///     ``result()`` waits and returns what :meth:`save_inputs` returns.
+    #[pyo3(signature = (path=None))]
+    pub fn save_inputs_in_background(
+        &mut self,
+        py: Python<'_>,
+        path: Option<String>,
+    ) -> PyResult<PyPendingSave> {
+        let inner = &mut self.inner;
+        let pending = py
+            .detach(|| match path {
+                Some(path) => inner.save_inputs_with_path_in_background(&path).block_on(),
+                None => inner.save_inputs_in_background().block_on(),
+            })
+            .map_runtime_err()?;
+        Ok(PyPendingSave {
+            inner: std::sync::Mutex::new(Pending::Inputs(pending)),
+        })
     }
 
     /// Like :meth:`save`, but the store is written on a background thread.
@@ -1090,7 +1163,7 @@ impl PySimulation {
             })
             .map_runtime_err()?;
         Ok(PyPendingSave {
-            inner: std::sync::Mutex::new(pending),
+            inner: std::sync::Mutex::new(Pending::Run(pending)),
         })
     }
 
