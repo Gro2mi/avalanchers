@@ -26,6 +26,8 @@ struct RelaxParams {
 @group(0) @binding(10) var<storage, read_write> start_elevation: array<f32>;
 
 const LINKED_LIST_END: u32 = 0xFFFFFFFFu;
+// fixed-point units of a target spacing in the relaxation's displacement sum
+const DISPLACEMENT_UNITS: f32 = 4194304.0;
 // must match RELEASE_THICKNESS_THRESHOLD in lib.rs and initialize_particles.wgsl
 const RELEASE_THICKNESS_THRESHOLD: f32 = 0.01;
 
@@ -83,7 +85,13 @@ fn relax_particles(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     let position = particles_position_snapshot[index];
     let base_cellf = floor(position / sim_settings.cell_size);
-    var displacement = vec2f(0.0);
+    // The neighbor lists come in the order of the atomicExchange pushes,
+    // which changes from run to run; summing the pushes in fixed point makes
+    // the result independent of it. A push is at most
+    // move_factor * target_spacing, and DISPLACEMENT_UNITS per target spacing
+    // leave room for 500 full pushes in an i32.
+    let units = DISPLACEMENT_UNITS / target_spacing;
+    var displacement_units = vec2i(0);
 
     for (var dy: i32 = -1; dy <= 1; dy++) {
         for (var dx: i32 = -1; dx <= 1; dx++) {
@@ -106,7 +114,7 @@ fn relax_particles(@builtin(global_invocation_id) global_id: vec3<u32>) {
                     // repulsion if closer than the desired equilibrium spacing
                     if (dist < target_spacing && dist > 1e-4) {
                         let overlap = target_spacing - dist;
-                        displacement += diff / dist * (relax_params.move_factor * overlap);
+                        displacement_units += vec2i(round(diff / dist * (relax_params.move_factor * overlap) * units));
                     }
                 }
                 j = particle_next[j];
@@ -114,6 +122,7 @@ fn relax_particles(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
     }
 
+    var displacement = vec2f(displacement_units) / units;
     // clamp the per-iteration displacement for stability
     let max_step = relax_params.max_step_fraction * target_spacing;
     let displacement_len = length(displacement);
@@ -242,6 +251,10 @@ struct SimSettings {
 };
 
 @group(0) @binding(0) var<uniform> sim_settings: SimSettings;
+
+// SimFlags::WEAK_PRESSURE (settings.rs): the weak-form pressure pass
+// deposits grid forces (p2g_weak_pressure.wgsl)
+const SIM_FLAG_WEAK_PRESSURE: u32 = 1u << 5u;
 
 // SimFlags::GRID_OCCUPIED (settings.rs): p2g marks the cells holding a
 // depositing particle in grid_occupied and only those record peak maps

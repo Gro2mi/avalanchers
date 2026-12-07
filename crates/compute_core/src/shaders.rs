@@ -142,6 +142,9 @@ define_shaders! {
     SortCountParticles => "sort_particles" entry_point "sort_count_particles",
     SortScanBins => "sort_particles" entry_point "sort_scan_bins",
     SortScatterParticles => "sort_particles" entry_point "sort_scatter_particles",
+    // 3D model: the particles physically in sort order
+    ReorderGather => "reorder_particles" entry_point "reorder_gather",
+    ReorderScatter => "reorder_particles" entry_point "reorder_scatter",
     P2GMPMDAC => "p2g_mpmdac",
     GridPhysicsCurvilinear => "grid_physics_curvilinear",
     GridPhysicsMPMDAC => "grid_physics_mpmdac",
@@ -155,10 +158,14 @@ define_shaders! {
     // active tiles of the 3D model: the list, and the grid passes over it
     MarkActiveTiles => "active_tiles" entry_point "mark_active_tiles",
     BuildActiveTiles => "active_tiles" entry_point "build_active_tiles",
+    // build_active_tiles that also ends the previous step on the SimInfo
+    BuildActiveTilesUpdate => "active_tiles" entry_point "build_active_tiles_update",
     ResetGridTiled => "reset_grid" entry_point "reset_grid_tiled",
     GridPhysics3DTiled => "grid_physics_terrain_following" entry_point "grid_physics_3d_tiled",
     CenterOfMassPartialsTiled => "center_of_mass" entry_point "center_of_mass_partials_tiled",
     G2P3D => "g2p_terrain_following" entry_point "g2p_3d",
+    // g2p_3d that also marks the active tiles of the next step
+    G2P3DMark => "g2p_terrain_following" entry_point "g2p_3d_mark",
     // 3D model: entrained mass onto the particles, between grid physics and g2p
     EntrainParticles => "entrain_particles",
     Friction => "friction",
@@ -171,6 +178,8 @@ define_shaders! {
     // shared import modules (each without imports of its own)
     Constants => "constants",
     ActiveTileIndex => "active_tile_index",
+    TileMarking => "tile_marking",
+    AdvanceSimInfo => "advance_sim_info",
     SimSettingsModule => "sim_settings",
     SimInfoModule => "sim_info",
     ParticleState => "particle_state",
@@ -2443,6 +2452,39 @@ fn collect_shader_configs(
             )?,
         );
     }
+    let reorder_bindings = [
+        // Binding 0:
+        (
+            BufferName::SimSettings.to_string(),
+            BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+        ),
+        (BufferName::SimInfo.to_string(), storage_buffer(false)),
+        (BufferName::SortedParticleIndex.to_string(), storage_buffer(false)),
+        (BufferName::ParticlesReorder.to_string(), storage_buffer(false)),
+        (BufferName::ParticlesPosition.to_string(), storage_buffer(false)),
+        (BufferName::ParticlesVelocity.to_string(), storage_buffer(false)),
+        (BufferName::ParticlesAffineMatrix.to_string(), storage_buffer(false)),
+        (BufferName::ParticlesAffineZ.to_string(), storage_buffer(false)),
+        (BufferName::ParticlesMass.to_string(), storage_buffer(false)),
+        (BufferName::ParticlesElevation.to_string(), storage_buffer(false)),
+        (BufferName::ParticlesVelocityZ.to_string(), storage_buffer(false)),
+        (BufferName::ParticlesState.to_string(), storage_buffer(false)),
+    ];
+    for shader in [ShaderName::ReorderGather, ShaderName::ReorderScatter] {
+        shader_configs.insert(
+            shader,
+            PendingShader::new_with_constants(
+                shader,
+                load_shader_source(shader, has_float32_atomic),
+                &reorder_bindings,
+                &[("WG_SIZE_1D", max_compute_invocations_per_workgroup as f64)],
+            )?,
+        );
+    }
     shader_configs.insert(
         ShaderName::SortScanBins,
         PendingShader::new(
@@ -2883,6 +2925,13 @@ fn collect_shader_configs(
             BufferName::ActiveTileArgs.to_string(),
             storage_buffer(false),
         ),
+        // Binding 6:
+        (BufferName::AtomicValues.to_string(), storage_buffer(false)),
+        // Binding 7:
+        (
+            BufferName::NewCellsRollingWindow.to_string(),
+            storage_buffer(false),
+        ),
     ];
     shader_configs.insert(
         ShaderName::GridPhysicsTerrainFollowing,
@@ -2935,7 +2984,30 @@ fn collect_shader_configs(
             &[("WG_SIZE_1D", max_compute_invocations_per_workgroup as f64)],
         )?,
     );
-    for shader in [ShaderName::MarkActiveTiles, ShaderName::BuildActiveTiles] {
+    let mut three_d_g2p_mark_bindings = three_d_g2p_bindings.clone();
+    three_d_g2p_mark_bindings.extend([
+        // Binding 19:
+        (BufferName::TileFlags.to_string(), storage_buffer(false)),
+        // Binding 20:
+        (
+            BufferName::ActiveTileArgs.to_string(),
+            storage_buffer(false),
+        ),
+    ]);
+    shader_configs.insert(
+        ShaderName::G2P3DMark,
+        PendingShader::new_with_constants(
+            ShaderName::G2P3DMark,
+            load_shader_source(ShaderName::G2P3DMark, has_float32_atomic),
+            &three_d_g2p_mark_bindings,
+            &[("WG_SIZE_1D", max_compute_invocations_per_workgroup as f64)],
+        )?,
+    );
+    for shader in [
+        ShaderName::MarkActiveTiles,
+        ShaderName::BuildActiveTiles,
+        ShaderName::BuildActiveTilesUpdate,
+    ] {
         shader_configs.insert(
             shader,
             PendingShader::new_with_constants(

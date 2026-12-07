@@ -45,8 +45,11 @@ fn reset_cell(cell: vec2u) {
         if (sim_settings.flags & SIM_FLAG_GRID_OCCUPIED) != 0u {
             grid_occupied[idx] = 0u;
         }
-        grid_forces_atomic[idx * 2u] = 0; // Reset grid forces (x) for the new timestep
-        grid_forces_atomic[idx * 2u + 1u] = 0; // Reset grid forces (y) for the new timestep
+        // only MPMDAC and the weak pressure pass deposit grid forces
+        if sim_settings.model_type == 2u || (sim_settings.flags & SIM_FLAG_WEAK_PRESSURE) != 0u {
+            grid_forces_atomic[idx * 2u] = 0; // Reset grid forces (x) for the new timestep
+            grid_forces_atomic[idx * 2u + 1u] = 0; // Reset grid forces (y) for the new timestep
+        }
     }
 }
 
@@ -211,6 +214,10 @@ struct SimSettings {
 };
 
 @group(0) @binding(0) var<uniform> sim_settings: SimSettings;
+
+// SimFlags::WEAK_PRESSURE (settings.rs): the weak-form pressure pass
+// deposits grid forces (p2g_weak_pressure.wgsl)
+const SIM_FLAG_WEAK_PRESSURE: u32 = 1u << 5u;
 
 // SimFlags::GRID_OCCUPIED (settings.rs): p2g marks the cells holding a
 // depositing particle in grid_occupied and only those record peak maps

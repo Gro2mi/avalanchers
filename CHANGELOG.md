@@ -133,6 +133,27 @@ All notable changes to this project might be documented in this file.
   changed with `update_settings` affect run again.
 
 ### Changed
+- Fewer and cheaper passes per step of the DAMPM global model on the integer-atomic grid, with
+  bit-identical results. Benchmark 2 (1000 runs) on an RTX 2080 takes 18.0 instead of about 20 s
+  (about -13 % batch time in alternating A/B runs, from the four changes below):
+  - The grid physics loads the neighbourhood of a node up front (`load_neighbourhood` in
+    `grid_physics_terrain_following.wgsl`: the nine node masses, the bed normals of the four
+    neighbours, the curvature and the previous peaks) instead of one load after another, so the
+    memory waits overlap (-4.7 % batch time). The flow thickness of the node comes from its own
+    mass and bed normal instead of a second load.
+  - Every 4th particle sort (every 100 steps) also moves the particle data into the sorted order
+    (`reorder_particles.wgsl`: a gather into one packed scratch buffer, `ParticlesReorder`, and a
+    copy back), so neighbouring threads of P2G and G2P read neighbouring particles (-4 % P2G and
+    G2P time). Particle buffers therefore change order during a run; the reorder is off when
+    `enable_timestep_data` tracks a particle by its index.
+  - Without the center of mass, G2P marks the active tiles of the next step (`g2p_3d_mark`) and
+    the next step's `build_active_tiles_update` runs `update_sim_info` in its first invocation:
+    two dispatches fewer per step. The last step of a chunk still ends with `update_sim_info`, and
+    a restore, particle initialization or a write to `ParticlesPosition` marks the tiles in a
+    separate pass again. The shared code moved to the modules `tile_marking.wgsl` and
+    `advance_sim_info.wgsl`.
+  - The grid reset clears the grid forces only for MPMDAC and the weak pressure pass, which alone
+    deposit them (`SIM_FLAG_WEAK_PRESSURE` in `sim_settings.wgsl`); -30 % reset time.
 - The live viewer drapes orthophotos up to 8192 px per side instead of 4096 (or the GPU's texture
   limit, if lower), so DEMs up to about 2 km across get native SWISSIMAGE / basemap.at resolution.
   It keeps two orthophotos in memory instead of four, so the cache holds at most 512 MB of RGBA
@@ -204,6 +225,19 @@ All notable changes to this project might be documented in this file.
   release areas nor seeds particles again.
 
 ### Fixed
+- Repeated runs of every model on the integer-atomic grid give identical results again
+  (`tests/determinism.rs`), which changes results slightly (benchmark 2: mean peak thickness
+  difference 0.0016 m, reached cells -0.003 %):
+  - The relaxed particle placement summed the neighbour pushes in the order of the lock-free
+    neighbour lists, which changes from run to run; the pushes are now summed in fixed point.
+  - The shared-tile P2G of the curvilinear and terrain-following models and its direct fallback
+    deposit through one function (`quantized_deposit` in `transfer_p2g.wgsl`), so they give the
+    same integers whichever path a workgroup takes.
+  - All P2G kernels compute the node-unit particle position as a product with the reciprocal cell
+    size (`p2g_grid_position`): the division compiled to differently rounded code in the sorted
+    and the direct P2G, so a run with the particle sort differed from one without it.
+- The float-atomic determinism test leaves out MPMDAC, whose float-atomic runs part far beyond
+  rounding.
 - Repeated DAMPM global runs on the integer-atomic grid give identical results. The shared-tile
   P2G rounded the momentum of a contribution in another order than the direct P2G that
   workgroups spanning more than the tile fall back to, and which workgroups fall back depends on

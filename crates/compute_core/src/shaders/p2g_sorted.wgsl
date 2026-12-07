@@ -122,7 +122,7 @@ fn load_sorted_particle(lane: u32, group: u32) -> SortedParticle {
     }
     if particle.valid {
         // same stencil as transfer_p2g_with_affine
-        particle.grid_pos = particles_position[particle.p_idx] / sim_settings.cell_size - vec2f(0.5);
+        particle.grid_pos = p2g_grid_position(particles_position[particle.p_idx]);
         particle.base_node = vec2u(floor(particle.grid_pos - vec2f(0.5)));
         atomicMin(&box_min[0], particle.base_node.x);
         atomicMin(&box_min[1], particle.base_node.y);
@@ -160,17 +160,14 @@ fn deposit_to_tile(particle: SortedParticle, node_box: vec4u) {
         for (var j: u32 = 0; j < 3; j++) {
             let node_coords = particle.base_node + vec2u(i, j);
             let distance = calculate_distance_to_node(particle.grid_pos, node_coords);
-            let weight = calculate_weight(distance);
             let local = node_coords - node_box.xy;
             let tile_idx = local.y * SHARED_TILE + local.x;
-            let affine_velocity = p_velocity - affine_matrix * distance;
-            let mass = quantize_mass(p_mass * weight);
-            if mass == 0u { continue; } // no momentum without mass, see quantize_mass
-            let momentum_x = quantize_momentum_component(p_mass * affine_velocity.x * weight * momentum_factor());
-            let momentum_y = quantize_momentum_component(p_mass * affine_velocity.y * weight * momentum_factor());
-            if mass != 0u { atomicAdd(&tile_mass[tile_idx], mass); }
-            if momentum_x != 0 { atomicAdd(&tile_momentum_x[tile_idx], momentum_x); }
-            if momentum_y != 0 { atomicAdd(&tile_momentum_y[tile_idx], momentum_y); }
+            // the integers of the direct path (transfer_p2g_with_affine)
+            let deposit = quantized_deposit(p_mass, p_velocity, affine_matrix, distance);
+            if deposit.mass == 0u { continue; }
+            atomicAdd(&tile_mass[tile_idx], deposit.mass);
+            if deposit.momentum.x != 0 { atomicAdd(&tile_momentum_x[tile_idx], deposit.momentum.x); }
+            if deposit.momentum.y != 0 { atomicAdd(&tile_momentum_y[tile_idx], deposit.momentum.y); }
         }
     }
 }
@@ -259,8 +256,7 @@ fn flush_node(tile_idx: u32, idx: u32) {
 // particle buffers, grid_mass_atomic, grid_momentum_atomic and
 // grid_momentum_z_atomic, and imports transfer_p2g.wgsl (quantize_*).
 fn transfer_p2g_3d(p_idx: u32, affine_matrix: mat2x2f) {
-    // the stencil is offset by half a cell as it is in the middle of the cell
-    let grid_pos = particles_position[p_idx] / sim_settings.cell_size - vec2f(0.5);
+    let grid_pos = p2g_grid_position(particles_position[p_idx]);
     let base_node = vec2u(floor(grid_pos - vec2f(0.5)));
     let p_mass = particles_mass[p_idx];
     let p_velocity = particles_velocity[p_idx];
@@ -313,13 +309,44 @@ fn quantize_mass(value: f32) -> u32 {
     return u32(round(value * mass_factor()));
 }
 
+// Position of a particle in node units of the P2G stencil, which is offset by
+// half a cell as the nodes sit in the cell centers. Every P2G kernel computes
+// it here, as a product with the reciprocal: a division by the cell size
+// compiled to differently rounded code in different kernels, so the sorted
+// and direct P2G deposited different integers.
+fn p2g_grid_position(position: vec2f) -> vec2f {
+    return position * (1.0 / sim_settings.cell_size) - vec2f(0.5);
+}
+
+// The quantized deposit of one particle on one node of the integer grid.
+// The direct P2G and the shared tile of p2g_sorted.wgsl both deposit through
+// it: which workgroups of the sorted P2G fall back to the direct path depends
+// on the thread order of the sort, so both must give the same integers.
+struct QuantizedDeposit {
+    mass: u32,
+    momentum: vec2<i32>,
+}
+
+fn quantized_deposit(p_mass: f32, p_velocity: vec2f, affine_matrix: mat2x2f, distance: vec2f) -> QuantizedDeposit {
+    let weight = calculate_weight(distance);
+    let mass = quantize_mass(p_mass * weight);
+    // no momentum without mass, see quantize_mass
+    if mass == 0u {
+        return QuantizedDeposit(0u, vec2i(0));
+    }
+    let affine_velocity = p_velocity - affine_matrix * distance;
+    return QuantizedDeposit(mass, vec2i(
+        quantize_momentum_component(p_mass * affine_velocity.x * weight * momentum_factor()),
+        quantize_momentum_component(p_mass * affine_velocity.y * weight * momentum_factor()),
+    ));
+}
+
 fn transfer_p2g(p_idx: u32) {
     transfer_p2g_with_affine(p_idx, mat2x2f(vec2f(0.0), vec2f(0.0)));
 }
 
 fn transfer_p2g_with_affine(p_idx: u32, affine_matrix: mat2x2f) {
-    // the stencil is offset by half a cell as it is in the middle of the cell
-    let grid_pos = particles_position[p_idx] / sim_settings.cell_size - vec2f(0.5);
+    let grid_pos = p2g_grid_position(particles_position[p_idx]);
     let base_node = vec2u(floor(grid_pos - vec2f(0.5)));
     
     let p_mass = particles_mass[p_idx];
@@ -345,16 +372,12 @@ fn transfer_p2g_with_affine(p_idx: u32, affine_matrix: mat2x2f) {
             // atomicAdd(&grid_momentum_atomic[idx * 2u], p_mass * affine_velocity.x * weight);
             // atomicAdd(&grid_momentum_atomic[idx * 2u + 1u], p_mass * affine_velocity.y * weight);
 
-            let quantized_mass = quantize_mass(p_mass * weight); // no_atomic_float
-            if quantized_mass == 0u { continue; } // no_atomic_float
-            atomicAdd(&grid_mass_atomic[idx], quantized_mass); // no_atomic_float
-            let momentum_x = p_mass * affine_velocity.x * weight * momentum_factor(); // no_atomic_float
-            let momentum_y = p_mass * affine_velocity.y * weight * momentum_factor(); // no_atomic_float
+            let deposit = quantized_deposit(p_mass, p_velocity, affine_matrix, distance); // no_atomic_float
+            if deposit.mass == 0u { continue; } // no_atomic_float
+            atomicAdd(&grid_mass_atomic[idx], deposit.mass); // no_atomic_float
             // resting particles carry no momentum; skipping zero adds saves most of their atomics
-            let quantized_x = quantize_momentum_component(momentum_x); // no_atomic_float
-            let quantized_y = quantize_momentum_component(momentum_y); // no_atomic_float
-            if quantized_x != 0 { atomicAdd(&grid_momentum_atomic[idx * 2u], quantized_x); } // no_atomic_float
-            if quantized_y != 0 { atomicAdd(&grid_momentum_atomic[idx * 2u + 1u], quantized_y); } // no_atomic_float
+            if deposit.momentum.x != 0 { atomicAdd(&grid_momentum_atomic[idx * 2u], deposit.momentum.x); } // no_atomic_float
+            if deposit.momentum.y != 0 { atomicAdd(&grid_momentum_atomic[idx * 2u + 1u], deposit.momentum.y); } // no_atomic_float
         }
     }
 }
@@ -442,6 +465,10 @@ struct SimSettings {
 };
 
 @group(0) @binding(0) var<uniform> sim_settings: SimSettings;
+
+// SimFlags::WEAK_PRESSURE (settings.rs): the weak-form pressure pass
+// deposits grid forces (p2g_weak_pressure.wgsl)
+const SIM_FLAG_WEAK_PRESSURE: u32 = 1u << 5u;
 
 // SimFlags::GRID_OCCUPIED (settings.rs): p2g marks the cells holding a
 // depositing particle in grid_occupied and only those record peak maps

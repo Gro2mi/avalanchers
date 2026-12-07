@@ -175,6 +175,10 @@ struct SimSettings {
 
 @group(0) @binding(0) var<uniform> sim_settings: SimSettings;
 
+// SimFlags::WEAK_PRESSURE (settings.rs): the weak-form pressure pass
+// deposits grid forces (p2g_weak_pressure.wgsl)
+const SIM_FLAG_WEAK_PRESSURE: u32 = 1u << 5u;
+
 // SimFlags::GRID_OCCUPIED (settings.rs): p2g marks the cells holding a
 // depositing particle in grid_occupied and only those record peak maps
 const SIM_FLAG_GRID_OCCUPIED: u32 = 1u << 9u;

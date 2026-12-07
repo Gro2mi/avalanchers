@@ -256,6 +256,8 @@ pub enum BufferName {
     ParticleBinRank,
     /// particle indices ordered by sort bin
     SortedParticleIndex,
+    /// scratch copy of the particles in sorted order (reorder_particles.wgsl)
+    ParticlesReorder,
     /// per 16x16-cell tile: holds particles this step (first half), held
     /// them in the last step (second half), see active_tiles.wgsl
     TileFlags,
@@ -329,6 +331,7 @@ impl BufferName {
             BufferName::SortBins => "sort_bins",
             BufferName::ParticleBinRank => "particle_bin_rank",
             BufferName::SortedParticleIndex => "sorted_particle_index",
+            BufferName::ParticlesReorder => "particles_reorder",
             BufferName::TileFlags => "tile_flags",
             BufferName::ActiveTiles => "active_tiles",
             BufferName::ActiveTileArgs => "active_tile_args",
@@ -405,6 +408,7 @@ impl std::str::FromStr for BufferName {
             "sort_bins" => Ok(BufferName::SortBins),
             "particle_bin_rank" => Ok(BufferName::ParticleBinRank),
             "sorted_particle_index" => Ok(BufferName::SortedParticleIndex),
+            "particles_reorder" => Ok(BufferName::ParticlesReorder),
             "tile_flags" => Ok(BufferName::TileFlags),
             "active_tiles" => Ok(BufferName::ActiveTiles),
             "active_tile_args" => Ok(BufferName::ActiveTileArgs),

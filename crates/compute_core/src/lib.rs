@@ -700,6 +700,10 @@ struct SimulationPipelines {
 struct ActiveTilePasses {
     mark: (ComputePipeline, BindGroup),
     build: (ComputePipeline, BindGroup),
+    /// build that also runs the update_sim_info of the previous step
+    build_update: (ComputePipeline, BindGroup),
+    /// g2p that also marks the tiles of the next step
+    g2p_mark: (ComputePipeline, BindGroup),
     reset_grid: (ComputePipeline, BindGroup),
     grid_physics: (ComputePipeline, BindGroup),
     center_of_mass_partials: (ComputePipeline, BindGroup),
@@ -749,6 +753,11 @@ impl Dispatch<'_> {
     }
 }
 
+/// Particle sorts per physical reorder of the particles (reorder_particles.wgsl):
+/// at every 4th sort the reorder (about two particle copies) costs less than
+/// the coherent particle loads it gives the steps until the next one.
+const PARTICLE_REORDER_SORTS: u32 = 4;
+
 /// Pipelines and bind groups of the optional tile-sorted P2G.
 struct ParticleSort {
     clear_bins: (ComputePipeline, BindGroup),
@@ -756,6 +765,9 @@ struct ParticleSort {
     scan_bins: (ComputePipeline, BindGroup),
     scatter_particles: (ComputePipeline, BindGroup),
     p2g: (ComputePipeline, BindGroup),
+    /// gather into and scatter back from the sorted scratch copy of the
+    /// particles (3D model without tracked trajectories)
+    reorder: Option<[(ComputePipeline, BindGroup); 2]>,
     dispatch_bins: u32,
     dispatch_p2g: u32,
 }
@@ -822,6 +834,7 @@ pub struct ComputeOrchestrator {
     pub particle_sort_interval: u32,
     particle_sort: Option<ParticleSort>,
     steps_since_particle_sort: u32,
+    sorts_since_particle_reorder: u32,
     /// Integer-atomic grid range the first step starts with, in reference
     /// nodes (`SimInfo::mass_scale`), sized from the seeded particles.
     initial_mass_scale: f32,
@@ -864,6 +877,10 @@ pub struct ComputeOrchestrator {
     /// The next step runs the grid passes on the whole grid: the first step
     /// of a run, which clears what a previous run left on the grid.
     full_grid_step_pending: bool,
+    /// The last g2p marked the active tiles of the next step at the current
+    /// particle positions (g2p_3d_mark), so the next step needs no
+    /// mark_active_tiles; false whenever the positions change otherwise.
+    tiles_marked: bool,
     /// Storage buffers per shader stage of the device.
     max_storage_buffers_per_shader_stage: u32,
     /// Per-pass GPU timing, see [`Self::set_profile_passes`].
@@ -1155,6 +1172,7 @@ impl ComputeOrchestrator {
             particle_sort_interval: 25,
             particle_sort: None,
             steps_since_particle_sort: 0,
+            sorts_since_particle_reorder: 0,
             initial_mass_scale: 1.0,
             initial_max_thickness: 0.0,
             weak_pressure: None,
@@ -1169,6 +1187,7 @@ impl ComputeOrchestrator {
             enable_active_tiles: true,
             active_tiles: None,
             full_grid_step_pending: true,
+            tiles_marked: false,
             max_storage_buffers_per_shader_stage,
             profiler: None,
         })
@@ -1212,6 +1231,8 @@ impl ComputeOrchestrator {
         self.prepared_max_steps = None;
         self.particle_sort = None;
         self.steps_since_particle_sort = 0;
+        self.sorts_since_particle_reorder = 0;
+        self.tiles_marked = false;
         self.weak_pressure = None;
         self.entrain_particles = None;
         self.initial_particles = None;
@@ -1901,6 +1922,7 @@ impl ComputeOrchestrator {
         number_release_particles: u32,
         placement: settings::ParticlePlacement,
     ) -> Result<()> {
+        self.tiles_marked = false;
         if sim_settings.sim_model > 4 {
             return Err(anyhow!(
                 "Unsupported simulation model: {}",
@@ -2547,6 +2569,7 @@ impl ComputeOrchestrator {
     fn prepare_active_tiles(&mut self, sim_settings: &settings::SimSettings) -> Result<()> {
         self.active_tiles = None;
         self.full_grid_step_pending = true;
+        self.tiles_marked = false;
         if !self.enable_active_tiles || sim_settings.sim_model != SimModel::GlobalCartesian.as_int()
         {
             return Ok(());
@@ -2578,6 +2601,8 @@ impl ComputeOrchestrator {
         let shaders = [
             ShaderName::MarkActiveTiles,
             ShaderName::BuildActiveTiles,
+            ShaderName::BuildActiveTilesUpdate,
+            ShaderName::G2P3DMark,
             ShaderName::ResetGridTiled,
             ShaderName::GridPhysics3DTiled,
             ShaderName::CenterOfMassPartialsTiled,
@@ -2599,6 +2624,8 @@ impl ComputeOrchestrator {
         self.active_tiles = Some(ActiveTilePasses {
             mark: next(),
             build: next(),
+            build_update: next(),
+            g2p_mark: next(),
             reset_grid: next(),
             grid_physics: next(),
             center_of_mass_partials: next(),
@@ -2764,6 +2791,7 @@ impl ComputeOrchestrator {
         // labels of the timed dispatches, in query order
         let mut timed: Vec<&'static str> = Vec::new();
         let mut steps_since_particle_sort = self.steps_since_particle_sort;
+        let mut sorts_since_particle_reorder = self.sorts_since_particle_reorder;
         let mut full_grid_step = self.full_grid_step_pending;
         // All steps of the chunk go into one compute pass unless the profiler
         // times every dispatch or a buffer copy separates the steps: wgpu
@@ -2773,7 +2801,14 @@ impl ComputeOrchestrator {
         let single_pass = profiler.is_none() && !snapshot_mass;
         let mut dispatches: Vec<Dispatch> =
             Vec::with_capacity(if single_pass { 16 * steps as usize } else { 16 });
-        for _ in 0..steps {
+        // Without the center of mass (which reads the active tiles and the
+        // SimInfo after g2p), g2p marks the tiles of the next step and the
+        // next step's build_active_tiles runs update_sim_info: two passes
+        // fewer per step. The last step of the chunk still ends with
+        // update_sim_info, which the readback needs.
+        let fused_step_end = active_tiles.is_some() && !self.enable_center_of_mass;
+        let mut tiles_marked = self.tiles_marked;
+        for step in 0..steps {
             if let (Some(source), Some(destination)) =
                 (mass_buffer.as_ref(), mass_previous_buffer.as_ref())
             {
@@ -2785,16 +2820,25 @@ impl ComputeOrchestrator {
             // the active tiles of this step; the first step of a run still
             // runs the grid passes on the whole grid
             if let Some(tiles) = active_tiles {
-                dispatches.push(Dispatch {
-                    label: "mark_active_tiles",
-                    pipeline: &tiles.mark.0,
-                    bind_group: &tiles.mark.1,
-                    workgroups: particles_1d,
-                });
+                if !tiles_marked {
+                    dispatches.push(Dispatch {
+                        label: "mark_active_tiles",
+                        pipeline: &tiles.mark.0,
+                        bind_group: &tiles.mark.1,
+                        workgroups: particles_1d,
+                    });
+                }
+                // the first step of the chunk follows the update_sim_info
+                // that ended the last chunk
+                let (pipeline, bind_group) = if fused_step_end && step > 0 {
+                    &tiles.build_update
+                } else {
+                    &tiles.build
+                };
                 dispatches.push(Dispatch {
                     label: "build_active_tiles",
-                    pipeline: &tiles.build.0,
-                    bind_group: &tiles.build.1,
+                    pipeline,
+                    bind_group,
                     workgroups: Workgroups::Direct(tiles.dispatch_tiles, 1, 1),
                 });
             }
@@ -2843,6 +2887,26 @@ impl ComputeOrchestrator {
                             bind_group,
                             workgroups: Workgroups::Direct(workgroups, 1, 1),
                         });
+                    }
+                    // the order decays slowly: every sort leaves p2g its
+                    // index, every PARTICLE_REORDER_SORTS-th also moves the
+                    // particles for g2p and the particle loads of p2g
+                    sorts_since_particle_reorder += 1;
+                    if let (Some(reorder), true) = (
+                        &sort.reorder,
+                        sorts_since_particle_reorder >= PARTICLE_REORDER_SORTS,
+                    ) {
+                        sorts_since_particle_reorder = 0;
+                        for (label, (pipeline, bind_group)) in
+                            ["reorder_gather", "reorder_scatter"].into_iter().zip(reorder)
+                        {
+                            dispatches.push(Dispatch {
+                                label,
+                                pipeline,
+                                bind_group,
+                                workgroups: particles_1d,
+                            });
+                        }
                     }
                     steps_since_particle_sort = 0;
                 }
@@ -2897,18 +2961,28 @@ impl ComputeOrchestrator {
                 });
             }
 
+            let (pipeline, bind_group) = match active_tiles {
+                Some(tiles) if fused_step_end => (&tiles.g2p_mark.0, &tiles.g2p_mark.1),
+                _ => (
+                    &simulation_pipelines.particle_update,
+                    &simulation_bind_groups.particle_update,
+                ),
+            };
             dispatches.push(Dispatch {
                 label: "g2p",
-                pipeline: &simulation_pipelines.particle_update,
-                bind_group: &simulation_bind_groups.particle_update,
+                pipeline,
+                bind_group,
                 workgroups: particles_1d,
             });
-            dispatches.push(Dispatch {
-                label: "update_sim_info",
-                pipeline: &simulation_pipelines.update_sim_info,
-                bind_group: &simulation_bind_groups.update_sim_info,
-                workgroups: Workgroups::Direct(1, 1, 1),
-            });
+            tiles_marked = fused_step_end;
+            if !fused_step_end || step + 1 == steps {
+                dispatches.push(Dispatch {
+                    label: "update_sim_info",
+                    pipeline: &simulation_pipelines.update_sim_info,
+                    bind_group: &simulation_bind_groups.update_sim_info,
+                    workgroups: Workgroups::Direct(1, 1, 1),
+                });
+            }
 
             if self.enable_center_of_mass {
                 if self.center_of_mass_biggest_blob {
@@ -3019,6 +3093,8 @@ impl ComputeOrchestrator {
         command_encoder.copy_buffer_to_buffer(sim_info_buffer, 0, &staging, 0, staging.size());
         let submission = self.queue.submit(Some(command_encoder.finish()));
         self.steps_since_particle_sort = steps_since_particle_sort;
+        self.sorts_since_particle_reorder = sorts_since_particle_reorder;
+        self.tiles_marked = tiles_marked;
         self.full_grid_step_pending = full_grid_step;
         if !timed.is_empty() {
             self.accumulate_pass_times(&timed).await?;
@@ -3115,6 +3191,20 @@ impl ComputeOrchestrator {
             &(0..number_release_particles).collect::<Vec<u32>>(),
             usage,
         );
+        // the 3D model keeps its particles physically in sort order, unless
+        // a tracked trajectory follows a fixed particle index
+        let reorder = sorted_p2g == ShaderName::P2G3DSorted
+            && !SimFlags::from_u32(sim_settings.flags).is_timestep_data_enabled();
+        if reorder {
+            // ReorderedParticle of reorder_particles.wgsl
+            self.add_buffer(
+                BufferName::ParticlesReorder,
+                56 * number_release_particles as usize,
+                BufferUsages::STORAGE,
+            );
+            self.shader_configs
+                .prepare(&[ShaderName::ReorderGather, ShaderName::ReorderScatter]);
+        }
         self.shader_configs.prepare(&[
             ShaderName::SortClearBins,
             ShaderName::SortCountParticles,
@@ -3138,12 +3228,21 @@ impl ComputeOrchestrator {
             scan_bins: stage(ShaderName::SortScanBins)?,
             scatter_particles: stage(ShaderName::SortScatterParticles)?,
             p2g: stage(sorted_p2g)?,
+            reorder: if reorder {
+                Some([
+                    stage(ShaderName::ReorderGather)?,
+                    stage(ShaderName::ReorderScatter)?,
+                ])
+            } else {
+                None
+            },
             dispatch_bins: number_bins.div_ceil(self.max_compute_invocations_per_workgroup),
             // p2g_sorted.wgsl uses a fixed workgroup size of 256
             dispatch_p2g: number_release_particles.div_ceil(256),
         });
-        // sort before the first step
+        // sort and reorder before the first step
         self.steps_since_particle_sort = self.particle_sort_interval;
+        self.sorts_since_particle_reorder = PARTICLE_REORDER_SORTS;
         Ok(())
     }
 
@@ -3427,6 +3526,9 @@ impl ComputeOrchestrator {
         name: BufferName,
         data: &[T],
     ) -> Result<()> {
+        if name == BufferName::ParticlesPosition {
+            self.tiles_marked = false;
+        }
         self.resources.write_buffer(&self.queue, name, data)
     }
 
@@ -3556,6 +3658,7 @@ impl ComputeOrchestrator {
         mass_scale: f32,
         volume_scale: f32,
     ) -> Result<()> {
+        self.tiles_marked = false;
         let initial = self
             .initial_particles
             .as_ref()

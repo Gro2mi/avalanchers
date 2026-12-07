@@ -6442,12 +6442,15 @@ fn test_trajectory() {
     /// or with float atomics. The integer grid's sums do not depend on the
     /// order the dispatches add them in, so its variants match exactly; float
     /// atomics round in whatever order the threads run. `None` when float
-    /// atomics are asked for and the GPU has none.
+    /// atomics are asked for and the GPU has none. Without the center of
+    /// mass, the active tiles take the fused path (g2p marks the next step's
+    /// tiles, build_active_tiles ends the previous step on the SimInfo).
     fn run_active_tiles_case(
         slope_angle: f32,
         size: usize,
         active_tiles: bool,
         integer_atomics: bool,
+        center_of_mass: bool,
     ) -> Option<Vec<(Vec<f32>, Vec<f32>)>> {
         let mut sim = setup_simple_sim(slope_angle, 5.0);
         if !integer_atomics && !sim.orchestrator.float32_atomic_supported() {
@@ -6462,6 +6465,7 @@ fn test_trajectory() {
         sim.update_settings(&Settings {
             enable_active_tiles: Some(active_tiles),
             integer_atomics: Some(integer_atomics),
+            enable_center_of_mass: Some(center_of_mass),
             ..Default::default()
         })
         .unwrap();
@@ -6520,8 +6524,10 @@ fn test_trajectory() {
         // a block spreading on flat ground, and a slab sliding down a slope
         // across many tiles
         for (slope_angle, size) in [(0.0, 64), (30.0, 96)] {
-            let whole = run_active_tiles_case(slope_angle, size, false, true).unwrap();
-            let tiled = run_active_tiles_case(slope_angle, size, true, true).unwrap();
+            let whole = run_active_tiles_case(slope_angle, size, false, true, true).unwrap();
+            let tiled = run_active_tiles_case(slope_angle, size, true, true, true).unwrap();
+            let fused = run_active_tiles_case(slope_angle, size, true, true, false).unwrap();
+            assert_eq!(tiled, fused, "slope {slope_angle}: fused step end");
             for (run, ((whole_h, whole_v), (tiled_h, tiled_v))) in
                 whole.iter().zip(&tiled).enumerate()
             {
@@ -6547,11 +6553,11 @@ fn test_trajectory() {
     #[test_log::test]
     fn test_active_tiles_stay_close_to_the_whole_grid_with_float_atomics() {
         for (slope_angle, size) in [(0.0, 64), (30.0, 96)] {
-            let Some(whole) = run_active_tiles_case(slope_angle, size, false, false) else {
+            let Some(whole) = run_active_tiles_case(slope_angle, size, false, false, true) else {
                 info!("The GPU has no 32-bit float atomics; skipping");
                 return;
             };
-            let tiled = run_active_tiles_case(slope_angle, size, true, false).unwrap();
+            let tiled = run_active_tiles_case(slope_angle, size, true, false, true).unwrap();
             for (run, ((whole_h, whole_v), (tiled_h, tiled_v))) in
                 whole.iter().zip(&tiled).enumerate()
             {

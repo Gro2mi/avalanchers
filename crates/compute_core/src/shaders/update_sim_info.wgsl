@@ -3,11 +3,25 @@
 @group(0) @binding(2) var<storage, read_write> atomic_values: AtomicValues;
 @group(0) @binding(3) var<storage, read_write> new_cells_rolling_window: array<u32>;
 
+@compute @workgroup_size(1, 1, 1)
+fn update_sim_info(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    advance_sim_info();
+}
+
+// import advance_sim_info.wgsl;
+// BEGIN advance_sim_info.wgsl
+// The end of a simulation step on the SimInfo: advances the time, sets the
+// stop flags and computes the dt of the next step. Run by one invocation
+// after g2p: update_sim_info.wgsl, or build_active_tiles_update
+// (active_tiles.wgsl) at the start of the next step. Pure library module:
+// the importing shader declares sim_info, atomic_values and
+// new_cells_rolling_window and imports constants.wgsl, sim_settings.wgsl,
+// sim_info.wgsl and float_checks.wgsl.
+
 // relative tolerance of the max_time stop, ~10 f32 ulps
 const MAX_TIME_TOLERANCE: f32 = 1e-6;
 
-@compute @workgroup_size(1, 1, 1)
-fn update_sim_info(@builtin(global_invocation_id) global_id: vec3<u32>) {
+fn advance_sim_info() {
     if (sim_info.flags & SIM_INFO_STOPPED) != 0u {
         return;
     }
@@ -105,6 +119,7 @@ fn update_sim_info(@builtin(global_invocation_id) global_id: vec3<u32>) {
     sim_info.max_flow_thickness = max_flow_thickness;
 }
 
+// END advance_sim_info.wgsl
 // import constants.wgsl;
 // BEGIN constants.wgsl
 // Shared constants without dependencies.
@@ -196,6 +211,10 @@ struct SimSettings {
 };
 
 @group(0) @binding(0) var<uniform> sim_settings: SimSettings;
+
+// SimFlags::WEAK_PRESSURE (settings.rs): the weak-form pressure pass
+// deposits grid forces (p2g_weak_pressure.wgsl)
+const SIM_FLAG_WEAK_PRESSURE: u32 = 1u << 5u;
 
 // SimFlags::GRID_OCCUPIED (settings.rs): p2g marks the cells holding a
 // depositing particle in grid_occupied and only those record peak maps

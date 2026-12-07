@@ -4,8 +4,7 @@
 // particle buffers, grid_mass_atomic, grid_momentum_atomic and
 // grid_momentum_z_atomic, and imports transfer_p2g.wgsl (quantize_*).
 fn transfer_p2g_3d(p_idx: u32, affine_matrix: mat2x2f) {
-    // the stencil is offset by half a cell as it is in the middle of the cell
-    let grid_pos = particles_position[p_idx] / sim_settings.cell_size - vec2f(0.5);
+    let grid_pos = p2g_grid_position(particles_position[p_idx]);
     let base_node = vec2u(floor(grid_pos - vec2f(0.5)));
     let p_mass = particles_mass[p_idx];
     let p_velocity = particles_velocity[p_idx];
