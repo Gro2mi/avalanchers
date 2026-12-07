@@ -26,6 +26,8 @@ struct RelaxParams {
 @group(0) @binding(10) var<storage, read_write> start_elevation: array<f32>;
 
 const LINKED_LIST_END: u32 = 0xFFFFFFFFu;
+// fixed-point units of a target spacing in the relaxation's displacement sum
+const DISPLACEMENT_UNITS: f32 = 4194304.0;
 // must match RELEASE_THICKNESS_THRESHOLD in lib.rs and initialize_particles.wgsl
 const RELEASE_THICKNESS_THRESHOLD: f32 = 0.01;
 
@@ -83,7 +85,13 @@ fn relax_particles(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     let position = particles_position_snapshot[index];
     let base_cellf = floor(position / sim_settings.cell_size);
-    var displacement = vec2f(0.0);
+    // The neighbor lists come in the order of the atomicExchange pushes,
+    // which changes from run to run; summing the pushes in fixed point makes
+    // the result independent of it. A push is at most
+    // move_factor * target_spacing, and DISPLACEMENT_UNITS per target spacing
+    // leave room for 500 full pushes in an i32.
+    let units = DISPLACEMENT_UNITS / target_spacing;
+    var displacement_units = vec2i(0);
 
     for (var dy: i32 = -1; dy <= 1; dy++) {
         for (var dx: i32 = -1; dx <= 1; dx++) {
@@ -106,7 +114,7 @@ fn relax_particles(@builtin(global_invocation_id) global_id: vec3<u32>) {
                     // repulsion if closer than the desired equilibrium spacing
                     if (dist < target_spacing && dist > 1e-4) {
                         let overlap = target_spacing - dist;
-                        displacement += diff / dist * (relax_params.move_factor * overlap);
+                        displacement_units += vec2i(round(diff / dist * (relax_params.move_factor * overlap) * units));
                     }
                 }
                 j = particle_next[j];
@@ -114,6 +122,7 @@ fn relax_particles(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
     }
 
+    var displacement = vec2f(displacement_units) / units;
     // clamp the per-iteration displacement for stability
     let max_step = relax_params.max_step_fraction * target_spacing;
     let displacement_len = length(displacement);
@@ -237,9 +246,15 @@ struct SimSettings {
     // constant c_mu and the fraction of the Coulomb work producing k
     k_epsilon_c_mu: f32,
     k_epsilon_contact_production: f32,
+    // simulated time (s) at which the run ends; 0 disables it
+    max_time: f32,
 };
 
 @group(0) @binding(0) var<uniform> sim_settings: SimSettings;
+
+// SimFlags::WEAK_PRESSURE (settings.rs): the weak-form pressure pass
+// deposits grid forces (p2g_weak_pressure.wgsl)
+const SIM_FLAG_WEAK_PRESSURE: u32 = 1u << 5u;
 
 // SimFlags::GRID_OCCUPIED (settings.rs): p2g marks the cells holding a
 // depositing particle in grid_occupied and only those record peak maps
@@ -252,6 +267,19 @@ const SIM_FLAG_FOREST: u32 = 1u << 10u;
 fn forest_enabled() -> bool {
     return (sim_settings.flags & SIM_FLAG_FOREST) != 0u;
 }
+
+// SimFlags::FRICTION_MAP (settings.rs): the DAMPM global model reads mu and
+// xi per cell from the friction map texture
+const SIM_FLAG_FRICTION_MAP: u32 = 1u << 11u;
+
+fn friction_map_enabled() -> bool {
+    return (sim_settings.flags & SIM_FLAG_FRICTION_MAP) != 0u;
+}
+
+// SimFlags::TIMESTEP_DATA (settings.rs): the particle shaders record the
+// tracked trajectories in out_timestep_data; without it the buffer has a
+// single slot and must not be written
+const SIM_FLAG_TIMESTEP_DATA: u32 = 1u << 12u;
 
 // SimFlags::ENTRAINMENT (settings.rs): the DAMPM global model entrains the
 // erodible snow cover (entrainment.wgsl)
@@ -269,9 +297,21 @@ fn gully_walls_enabled() -> bool {
 
 // length in steps of the no-new-cells rolling window: the fastest material
 // moves at most cfl cells per step, so round(travel / cfl) steps cover the same
-// front travel at any cfl; at least 10 steps
+// front travel at any cfl; at least 10 steps. The rolling window buffer holds
+// one slot per step plus the running sum at index no_new_cells_window().
 fn no_new_cells_window() -> u32 {
-    return max(10u, u32(round(sim_settings.no_new_cells_travel / sim_settings.cfl)));
+    return max(10u, u32(round(max(sim_settings.no_new_cells_travel, 0.0) / sim_settings.cfl)));
+}
+
+// max_time 0 runs without an end time; must match SimSettings::max_time_enabled
+fn max_time_enabled() -> bool {
+    return sim_settings.max_time > 0.0;
+}
+
+// no_new_cells_travel <= 0 disables the no-new-cells stop criterion; must
+// match SimSettings::no_new_cells_enabled
+fn no_new_cells_enabled() -> bool {
+    return sim_settings.no_new_cells_travel > 0.0;
 }
 
 // END sim_settings.wgsl

@@ -1,0 +1,20 @@
+{
+  "zarr_format": 3,
+  "node_type": "group",
+  "attributes": {
+    "dem_width": 4,
+    "dem_height": 3,
+    "dem_cell_size": 5.0,
+    "dem_map_factor": 1.0,
+    "dem_minimum_elevation": 2000.0,
+    "dem_source": "test_dem",
+    "dem_projection": "EPSG:2056",
+    "dem_hash": "525d2c5e4bda286a",
+    "dem_bounds": {
+      "xmin": 500.0,
+      "xmax": 520.0,
+      "ymin": 900.0,
+      "ymax": 915.0
+    }
+  }
+}

@@ -92,8 +92,8 @@ def viewer_settings(out_dir: Path) -> dict:
 def write_testcase(out_dir: Path, settings_path: Path | None = None) -> None:
     """Writes DEM, bounds and release texture to out_dir and, if given, the
     live viewer settings to settings_path."""
-    nx = int(round(LENGTH / CELL_SIZE)) + 1
-    ny = int(round(WIDTH / CELL_SIZE)) + 1
+    nx = round(LENGTH / CELL_SIZE) + 1
+    ny = round(WIDTH / CELL_SIZE) + 1
     x = np.arange(nx) * CELL_SIZE
     y = np.arange(ny) * CELL_SIZE
 
@@ -110,16 +110,21 @@ def write_testcase(out_dir: Path, settings_path: Path | None = None) -> None:
 
     xx, yy = np.meshgrid(x, y)
     inside = (
-        (xx >= RELEASE_X[0]) & (xx < RELEASE_X[1]) & (yy >= RELEASE_Y[0]) & (yy < RELEASE_Y[1])
+        (xx >= RELEASE_X[0])
+        & (xx < RELEASE_X[1])
+        & (yy >= RELEASE_Y[0])
+        & (yy < RELEASE_Y[1])
     )
     release = np.zeros((ny, nx, 4), dtype=np.uint8)
-    release[inside] = (255, 0, 0, int(round(RELEASE_THICKNESS * 100)))
+    release[inside] = (255, 0, 0, round(RELEASE_THICKNESS * 100))
     Image.fromarray(release, mode="RGBA").save(release_path)
 
     foot = float(parabola(WALL_X - CELL_SIZE))
-    print(f"{CASE}: {nx} x {ny} cells of {CELL_SIZE} m, elevation {dem.min():.1f}..{dem.max():.1f} m, "
-          f"wall step {foot:.1f} -> {float(profile(WALL_X)):.1f} m at x = {WALL_X} m "
-          f"({np.degrees(np.arctan(WALL_HEIGHT / (2 * CELL_SIZE))):.0f} deg in the bed normal)")
+    print(
+        f"{CASE}: {nx} x {ny} cells of {CELL_SIZE} m, elevation {dem.min():.1f}..{dem.max():.1f} m, "
+        f"wall step {foot:.1f} -> {float(profile(WALL_X)):.1f} m at x = {WALL_X} m "
+        f"({np.degrees(np.arctan(WALL_HEIGHT / (2 * CELL_SIZE))):.0f} deg in the bed normal)"
+    )
     print(f"wrote {dem_path.with_suffix('')}.{{png,aabb}} and {release_path.name}")
     if settings_path is not None:
         settings_path.write_text(json.dumps(viewer_settings(out_dir), indent=2) + "\n")
@@ -127,9 +132,13 @@ def write_testcase(out_dir: Path, settings_path: Path | None = None) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--out-dir", type=Path, default=ROOT / "data" / "avaframe")
-    parser.add_argument("--settings", type=Path, default=ROOT / "verification" / "wall_settings.json")
+    parser.add_argument(
+        "--settings", type=Path, default=ROOT / "verification" / "wall_settings.json"
+    )
     args = parser.parse_args()
     write_testcase(args.out_dir.resolve(), args.settings.resolve())
 

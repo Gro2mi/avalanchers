@@ -51,6 +51,7 @@ def test_restore_initial_state_repeats_run():
 def test_simulation_binding_smoke():
     sim = avalanchers.PySimulation.new()
     sim.create_example("data/avaframe/avaParabola.png")
+    sim.update_settings({"enable_timestep_data": True})
     sim.set_max_timesteps(3)
     sim.run()
 
@@ -114,7 +115,6 @@ def test_simulation_binding_smoke():
     assert elevations.ndim == 1
     assert stopped.ndim == 1
 
-    
     positions_xy = sim.particles_position_xy
     velocities_xy = sim.particles_velocity_xy
 
@@ -165,7 +165,7 @@ def test_simulation_run_n_steps():
 
 def test_simulation_setters_and_getters():
     sim = avalanchers.PySimulation.new()
-    sim.create({"max_steps": 1})
+    sim.create({"max_steps": 1, "enable_timestep_data": True})
     dem = np.linspace(1000.0, 1100.0, 36, dtype=np.float32).reshape(6, 6)
     release_areas = np.zeros_like(dem)
     release_areas[0, :2] = 1.0
@@ -251,7 +251,9 @@ def test_evaluate_peak_flow_pressure_threshold():
     unthresholded = sim.evaluate(min_peak_flow_thickness=0.1)
     # rho * v^2 >= p is the same mask as v >= sqrt(p / rho)
     pressure = 0.5 * density * float(velocity.max()) ** 2
-    by_pressure = sim.evaluate(min_peak_flow_thickness=0.1, min_peak_flow_pressure=pressure)
+    by_pressure = sim.evaluate(
+        min_peak_flow_thickness=0.1, min_peak_flow_pressure=pressure
+    )
     by_velocity = sim.evaluate(
         min_peak_flow_thickness=0.1, min_peak_velocity=(pressure / density) ** 0.5
     )
@@ -265,3 +267,97 @@ def test_evaluate_peak_flow_pressure_threshold():
     np.testing.assert_array_equal(np.asarray(sim.peak_velocity), velocity)
     with pytest.raises(ValueError):
         sim.evaluate(min_peak_flow_pressure=-1.0)
+
+
+def friction_map_simulation():
+    sim = avalanchers.PySimulation.new()
+    sim.create(
+        {
+            "sim_model": "dampm-global-cartesian",
+            "friction_model": "voellmy",
+            "friction_coefficient": 0.6,
+            "drag_coefficient": 300.0,
+            "velocity_threshold": 0.0,
+            "no_new_cells_travel": 0.0,
+            "max_time": 3.0,
+            "max_steps": 100_000,
+        }
+    )
+    n = 48
+    _y, x = np.mgrid[:n, :n] * 5.0
+    dem = np.ascontiguousarray(
+        (1000.0 - np.tan(np.radians(30.0)) * x).astype(np.float32)
+    )
+    release = np.zeros((n, n), dtype=np.float32)
+    release[20:28, 6:14] = 2.0
+    sim.set_dem_with_bounds(dem, 5.0, 0.0, n * 5.0, 0.0, n * 5.0, 1.0)
+    sim.set_release_areas(release)
+    return sim, (n, n)
+
+
+def test_friction_map_replaces_the_settings_per_cell():
+    sim, shape = friction_map_simulation()
+    sim.store_initial_state()
+    sim.run()
+    settings_run = sim.peak_flow_thickness.copy()
+
+    # a uniform low-friction map reaches further than the settings
+    sim, shape = friction_map_simulation()
+    sim.set_friction_map(
+        np.full(shape, 0.1, np.float32), np.full(shape, 4000.0, np.float32)
+    )
+    sim.store_initial_state()
+    sim.run()
+    low = sim.peak_flow_thickness.copy()
+    assert (low > 0.01).sum() > (settings_run > 0.01).sum()
+
+    # changing the map values keeps the stored state; NaN keeps the settings
+    sim.set_friction_map(np.full(shape, np.nan, np.float32), None)
+    assert sim.has_initial_state
+    sim.restore_initial_state()
+    sim.run()
+    np.testing.assert_allclose(sim.peak_flow_thickness, settings_run, atol=1e-3)
+
+    with pytest.raises(RuntimeError, match="does not match|cells"):
+        sim.set_friction_map(np.zeros((3, 3), np.float32))
+    with pytest.raises(RuntimeError, match="positive"):
+        sim.set_friction_map(None, np.zeros(shape, np.float32))
+
+
+def test_friction_map_needs_the_global_model():
+    sim, shape = friction_map_simulation()
+    sim.update_settings({"sim_model": "dampm-terrain-following"})
+    sim.set_friction_map(np.full(shape, 0.3, np.float32))
+    with pytest.raises(RuntimeError, match="friction map"):
+        sim.prepare()
+
+
+def test_active_tiles_match_the_whole_grid():
+    results = []
+    for active_tiles in (True, False):
+        sim, _ = friction_map_simulation()
+        sim.update_settings({"enable_active_tiles": active_tiles})
+        sim.run()
+        assert sim.active_tiles_enabled == active_tiles
+        results.append((sim.peak_flow_thickness.copy(), sim.peak_velocity.copy()))
+    (tiled_h, tiled_v), (whole_h, whole_v) = results
+    assert (whole_h > 0.0).sum() > 20
+    np.testing.assert_array_equal(tiled_h, whole_h)
+    np.testing.assert_array_equal(tiled_v, whole_v)
+
+
+def test_gpu_pass_times():
+    sim, _ = friction_map_simulation()
+    assert sim.gpu_pass_times == {}
+    try:
+        sim.update_settings({"profile_gpu_passes": True})
+    except RuntimeError as error:
+        pytest.skip(f"no timestamp queries: {error}")
+    sim.run()
+    times = sim.gpu_pass_times
+    assert {"mark_active_tiles", "reset_grid", "p2g", "grid_physics", "g2p"} <= set(
+        times
+    )
+    assert all(ms >= 0.0 and count > 0 for ms, count in times.values())
+    sim.reset_gpu_pass_times()
+    assert sim.gpu_pass_times == {}

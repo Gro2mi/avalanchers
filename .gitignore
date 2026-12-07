@@ -40,6 +40,7 @@ data/single_avalanche_outlines_switzerland_2018/
 test.zarr/
 avalanchers.zarr/
 *.zarr.lock
+*.zarr.locks/
 prompts.md
 questions.md
 dev.ipynb
@@ -257,3 +258,4 @@ frontend/data/
 
 # generated PDF versions of the doc figures (PNGs are used in the docs)
 docs/figures/*.pdf
+data/brienz/

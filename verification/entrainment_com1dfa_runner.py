@@ -27,11 +27,16 @@ def main():
     parser.add_argument("--avaframe", required=True, help="AvaFrame repository root")
     parser.add_argument("--case", default="avaHockeyChannel")
     parser.add_argument("--release", default="release1HS")
-    parser.add_argument("--out", required=True, help="directory receiving the avalanche directory")
+    parser.add_argument(
+        "--out", required=True, help="directory receiving the avalanche directory"
+    )
     parser.add_argument("--friction-model", default="samosAT")
     parser.add_argument("--sim-types", default="null|ent")
-    parser.add_argument("--entrainment-thickness", type=float,
-                        help="uniform erodible depth (m) instead of the shapefile thickness")
+    parser.add_argument(
+        "--entrainment-thickness",
+        type=float,
+        help="uniform erodible depth (m) instead of the shapefile thickness",
+    )
     args = parser.parse_args()
 
     avaframe_root = pathlib.Path(args.avaframe).resolve()

@@ -6,14 +6,40 @@
 //!   <site>_<dem hash>/           dem, x, y, spatial_ref
 //!     <scenario>_<release hash>/ x, y, spatial_ref, release_area,
 //!                                outline (y, x; optional, attrs: outline_hash),
-//!                                peak_flow_velocity, peak_flow_thickness (run, y, x),
-//!                                center_of_mass_x/y, time (run, timestep),
-//!                                one 1-D array per run value (see RunRecord::columns)
+//!                                peak_flow (run, field, y, x),
+//!                                trajectory (run, quantity, timestep),
+//!                                run_values (run, value)
 //! ```
 //!
 //! Row 0 of every grid is the south edge and `x`/`y` are cell centers. The `run`
 //! dimension can be longer than the number of runs: `number_of_runs` in the
 //! scenario attributes is authoritative and is the last thing written per run.
+//!
+//! `run_values` holds every scalar of a run (see [`RunRecord::columns`]) as one
+//! row of float64, which represents the float32, uint32 and float64 values
+//! exactly. Its attribute `values` describes column `i`: its `name`, the
+//! `data_type` to read it back as and the attributes of the variable (units,
+//! long_name, flags). Readers unpack it into one variable per column; a NaN in
+//! a `uint32` column reads as [`NO_DATA_U32`]. A single array keeps a saved run
+//! at a few dozen files instead of two per value, which matters on network
+//! filesystems. Format 0.2.0 stored one 1-D array per value instead and is
+//! still read, but no longer written.
+//!
+//! `peak_flow` holds the float16 grids of every run, one per field:
+//! `peak_flow_velocity` (m/s) and `peak_flow_thickness` (m). Its attribute
+//! `fields` describes field `i` (`name` and the attributes of the variable),
+//! and readers unpack it into one `(run, y, x)` variable per field, as format
+//! 0.3.0 stored them.
+//!
+//! Chunk keys use `.` as separator (`c.0.0.0.0`), so a chunk is one file and
+//! needs no directories of its own; formats 0.2.0 and 0.3.0 use `/`.
+//!
+//! `trajectory` holds the center-of-mass track of every run, one float32 row
+//! per quantity: `center_of_mass_x`, `center_of_mass_y` (m) and `time` (s),
+//! indexed by timestep and NaN where a step has no record. Its attribute
+//! `quantities` describes row `i` (`name` and the attributes of the variable),
+//! and readers unpack it into one `(run, timestep)` variable per quantity.
+//! Format 0.3.0 stored the three as arrays of their own, which is still read.
 //!
 //! Runs are told apart by their settings and by `run_label`, an index into the
 //! scenario attribute `run_labels` (e.g. `["", "cma_best", "predicted"]`); the
@@ -25,8 +51,30 @@ use compute_core::settings::SimSettings;
 use compute_core::utils::cell_centers_f64;
 use serde_json::{Map, Value, json};
 
-/// Version of the layout. Stores of any other version are rejected on open.
-pub const FORMAT_VERSION: &str = "0.2.0";
+/// Version of the layout that is written. Writers reject stores of any other
+/// version.
+pub const FORMAT_VERSION: &str = "0.4.0";
+
+/// Versions whose sites and scenarios can be read (DEM, release, outline).
+pub const READABLE_FORMATS: [&str; 3] = ["0.2.0", "0.3.0", FORMAT_VERSION];
+
+/// Name of the `(run, value)` array of the per-run scalars.
+pub const RUN_VALUES: &str = "run_values";
+
+/// Attribute of [`RUN_VALUES`] that describes its columns.
+pub const RUN_VALUES_COLUMNS: &str = "values";
+
+/// Name of the `(run, field, y, x)` array of the peak grids.
+pub const PEAK_FLOW: &str = "peak_flow";
+
+/// Attribute of [`PEAK_FLOW`] that describes its fields.
+pub const PEAK_FLOW_FIELDS: &str = "fields";
+
+/// Name of the `(run, quantity, timestep)` array of the center-of-mass track.
+pub const TRAJECTORY: &str = "trajectory";
+
+/// Attribute of [`TRAJECTORY`] that describes its quantities.
+pub const TRAJECTORY_QUANTITIES: &str = "quantities";
 
 /// Identifies the build that wrote a run: `<version>+<short commit>`, with
 /// `.dirty` appended when the build sources differed from the commit.
@@ -259,7 +307,7 @@ pub fn outline_attributes(dem: &Dem, source: &str) -> Attributes {
     )
 }
 
-/// A value of one run, stored as one element of a 1-D array along `run`.
+/// A value of one run, stored as one column of [`RUN_VALUES`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scalar {
     U32(u32),
@@ -267,10 +315,129 @@ pub enum Scalar {
     F64(f64),
 }
 
+impl Scalar {
+    /// The data type the column is read back as.
+    pub fn data_type(&self) -> &'static str {
+        match self {
+            Scalar::U32(_) => "uint32",
+            Scalar::F32(_) => "float32",
+            Scalar::F64(_) => "float64",
+        }
+    }
+
+    /// The value as stored in [`RUN_VALUES`]; exact for every variant.
+    pub fn as_f64(&self) -> f64 {
+        match *self {
+            Scalar::U32(value) => value as f64,
+            Scalar::F32(value) => value as f64,
+            Scalar::F64(value) => value,
+        }
+    }
+}
+
 pub struct RunColumn {
     pub name: String,
     pub value: Scalar,
     pub attributes: Attributes,
+}
+
+impl RunColumn {
+    /// Entry of the [`RUN_VALUES_COLUMNS`] attribute describing this column.
+    pub fn description(&self) -> Value {
+        let mut entry = Map::new();
+        entry.insert("name".to_string(), json!(self.name));
+        entry.insert("data_type".to_string(), json!(self.value.data_type()));
+        entry.extend(self.attributes.clone());
+        Value::Object(entry)
+    }
+}
+
+/// Attributes of a new, empty [`RUN_VALUES`] array.
+pub fn run_values_attributes() -> Attributes {
+    attributes(json!({
+        "long_name": "Scalar values of every run",
+        "description": "Column i is described by entry i of the 'values' attribute: its name, \
+            the data_type to read it as (NaN in a uint32 column is 4294967295, no data) and \
+            the attributes of the variable",
+        "values": [],
+    }))
+}
+
+/// Name and attributes of the rows of [`TRAJECTORY`], in order.
+fn trajectory_quantities() -> [(&'static str, Attributes); 3] {
+    [
+        (
+            "center_of_mass_x",
+            attributes(json!({"long_name": "Center of Mass X", "units": "m"})),
+        ),
+        (
+            "center_of_mass_y",
+            attributes(json!({"long_name": "Center of Mass Y", "units": "m"})),
+        ),
+        (
+            "time",
+            attributes(json!({"long_name": "Simulated time", "units": "s"})),
+        ),
+    ]
+}
+
+/// Attributes of the [`TRAJECTORY`] array; [`TRAJECTORY_QUANTITIES`]
+/// describes its rows.
+pub fn trajectory_attributes() -> Attributes {
+    attributes(json!({
+        "long_name": "Center-of-mass trajectory",
+        "description": "Row i is described by entry i of the 'quantities' attribute: its name \
+            and the attributes of the variable. Indexed by timestep, NaN where a step has no \
+            record",
+        TRAJECTORY_QUANTITIES: described(trajectory_quantities()),
+    }))
+}
+
+/// Entries `{"name": name, ...attributes}` of the attribute that describes
+/// the rows of a packed array.
+fn described(rows: impl IntoIterator<Item = (&'static str, Attributes)>) -> Vec<Value> {
+    rows.into_iter()
+        .map(|(name, attributes)| {
+            let mut entry = Map::new();
+            entry.insert("name".to_string(), json!(name));
+            entry.extend(attributes);
+            Value::Object(entry)
+        })
+        .collect()
+}
+
+/// Name and attributes of the fields of [`PEAK_FLOW`], in order.
+fn peak_flow_fields(dem: &Dem) -> [(&'static str, Attributes); 2] {
+    [
+        (
+            "peak_flow_velocity",
+            with_grid_mapping(
+                dem,
+                attributes(json!({"long_name": "Peak Flow Velocity", "units": "m/s"})),
+            ),
+        ),
+        (
+            "peak_flow_thickness",
+            with_grid_mapping(
+                dem,
+                attributes(json!({"long_name": "Peak Flow Thickness", "units": "m"})),
+            ),
+        ),
+    ]
+}
+
+/// Attributes of the [`PEAK_FLOW`] array; [`PEAK_FLOW_FIELDS`] describes its
+/// fields.
+pub fn peak_flow_attributes(dem: &Dem) -> Attributes {
+    with_grid_mapping(
+        dem,
+        attributes(json!({
+            "long_name": "Peak flow fields",
+            "description": "Field i is described by entry i of the 'fields' attribute: its \
+                name and the attributes of the variable",
+            PEAK_FLOW_FIELDS: described(peak_flow_fields(dem)),
+        })),
+    )
 }
 
 /// A grid or per-timestep series of one run.
@@ -308,45 +475,69 @@ pub struct RunRecord {
 impl RunRecord {
     /// The `(run, y, x)` grids.
     pub fn grids(&self, dem: &Dem) -> [RunField<'_>; 2] {
+        let [velocity, thickness] = peak_flow_fields(dem);
         [
             RunField {
-                name: "peak_flow_velocity",
+                name: velocity.0,
                 data: &self.peak_flow_velocity,
-                attributes: with_grid_mapping(
-                    dem,
-                    attributes(json!({"long_name": "Peak Flow Velocity", "units": "m/s"})),
-                ),
+                attributes: velocity.1,
             },
             RunField {
-                name: "peak_flow_thickness",
+                name: thickness.0,
                 data: &self.peak_flow_thickness,
-                attributes: with_grid_mapping(
-                    dem,
-                    attributes(json!({"long_name": "Peak Flow Thickness", "units": "m"})),
-                ),
+                attributes: thickness.1,
             },
         ]
     }
 
-    /// The `(run, timestep)` series.
+    /// This run's `(field, y, x)` slice of [`PEAK_FLOW`]: the
+    /// [`Self::grids`] one after the other, as float16.
+    pub fn peak_flow(&self) -> Vec<half::f16> {
+        self.peak_flow_velocity
+            .iter()
+            .chain(&self.peak_flow_thickness)
+            .map(|value| half::f16::from_f32(*value))
+            .collect()
+    }
+
+    /// The per-timestep series, in the order of the rows of [`TRAJECTORY`].
     pub fn tracks(&self) -> [RunField<'_>; 3] {
+        let [x, y, time] = trajectory_quantities();
         [
             RunField {
-                name: "center_of_mass_x",
+                name: x.0,
                 data: &self.center_of_mass_x,
-                attributes: attributes(json!({"long_name": "Center of Mass X", "units": "m"})),
+                attributes: x.1,
             },
             RunField {
-                name: "center_of_mass_y",
+                name: y.0,
                 data: &self.center_of_mass_y,
-                attributes: attributes(json!({"long_name": "Center of Mass Y", "units": "m"})),
+                attributes: y.1,
             },
             RunField {
-                name: "time",
+                name: time.0,
                 data: &self.time,
-                attributes: attributes(json!({"long_name": "Simulated time", "units": "s"})),
+                attributes: time.1,
             },
         ]
+    }
+
+    /// Number of timesteps of the trajectory; every series has as many.
+    pub fn steps(&self) -> usize {
+        self.time.len()
+    }
+
+    /// This run's `(quantity, timestep)` slice of [`TRAJECTORY`]: the
+    /// [`Self::tracks`] one after the other, each padded with NaN to `width`
+    /// steps, which must be at least as long as the longest of them.
+    pub fn trajectory(&self, width: usize) -> Vec<f32> {
+        let mut rows = vec![f32::NAN; 3 * width];
+        if width > 0 {
+            for (row, track) in rows.chunks_exact_mut(width).zip(self.tracks()) {
+                row[..track.data.len()].copy_from_slice(track.data);
+            }
+        }
+        rows
     }
 
     /// The `(run)` values: results, provenance and every field of the settings.

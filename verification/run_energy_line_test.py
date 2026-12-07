@@ -26,6 +26,7 @@ Usage:
 
 import argparse
 import pathlib
+
 import numpy as np
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -39,7 +40,9 @@ OUTPUT_DIR = REPO_ROOT / "verification" / "outputs" / "energy_line_test"
 SETTINGS = {
     "enable_entrainment": False,
     "dem_path": str(REPO_ROOT / "data" / "avaframe" / "avaParabola.png"),
-    "release_areas_path": str(REPO_ROOT / "data" / "avaframe" / "avaParabolareleaseTexture.png"),
+    "release_areas_path": str(
+        REPO_ROOT / "data" / "avaframe" / "avaParabolareleaseTexture.png"
+    ),
     "sim_model": "curvilinear",
     # Coulomb friction: the energy line then has slope mu = friction_coefficient
     "friction_model": "coulomb",
@@ -87,8 +90,9 @@ def sample_dem(dem, x, y):
     row0 = np.clip(np.floor(row).astype(int), 0, nrows - 2)
     tx = np.clip(col - col0, 0.0, 1.0)
     ty = np.clip(row - row0, 0.0, 1.0)
-    z = ((1 - ty) * ((1 - tx) * raster[row0, col0] + tx * raster[row0, col0 + 1])
-         + ty * ((1 - tx) * raster[row0 + 1, col0] + tx * raster[row0 + 1, col0 + 1]))
+    z = (1 - ty) * (
+        (1 - tx) * raster[row0, col0] + tx * raster[row0, col0 + 1]
+    ) + ty * ((1 - tx) * raster[row0 + 1, col0] + tx * raster[row0 + 1, col0 + 1])
     z = np.where(ok, z, np.nan)
     z = np.where(np.isfinite(z), z, np.nan)
     return z
@@ -112,8 +116,13 @@ def sample_center_of_mass(sim, dem):
     y_map = pos[:, 1] + y_min
     z = sample_dem(dem, x_map, y_map)
 
-    finite = (np.isfinite(pos).all(axis=1) & np.isfinite(vel).all(axis=1)
-              & np.isfinite(mass) & (mass > 0) & np.isfinite(z))
+    finite = (
+        np.isfinite(pos).all(axis=1)
+        & np.isfinite(vel).all(axis=1)
+        & np.isfinite(mass)
+        & (mass > 0)
+        & np.isfinite(z)
+    )
     total_mass = float(mass[finite].sum())
     if total_mass <= 0:
         return None
@@ -139,10 +148,12 @@ def run_simulation(settings, save_steps, t_end=None):
     sim.create(settings)
     dem = build_dem_dict(sim)
     mu = settings["friction_coefficient"]
-    sim_name = "%s_%s_%s_mu%s" % (pathlib.Path(settings["dem_path"]).stem,
-                                  settings["sim_model"],
-                                  settings["friction_model"],
-                                  mu)
+    sim_name = "{}_{}_{}_mu{}".format(
+        pathlib.Path(settings["dem_path"]).stem,
+        settings["sim_model"],
+        settings["friction_model"],
+        mu,
+    )
 
     print(f"=== Energy line test - {sim_name} ===")
     print(f"sampling every {save_steps} steps, max_steps={settings['max_steps']}")
@@ -171,8 +182,10 @@ def run_simulation(settings, save_steps, t_end=None):
         last_timestep = info.timestep
         info = sim.run_n_steps(save_steps)
 
-    print(f"stopped after {info.timestep} steps, t = {info.elapsed_time:.2f} s "
-          f"({len(samples)} path samples)")
+    print(
+        f"stopped after {info.timestep} steps, t = {info.elapsed_time:.2f} s "
+        f"({len(samples)} path samples)"
+    )
     return sim, dem, samples, sim_name
 
 
@@ -186,7 +199,10 @@ def build_dem_dict(sim):
             "cellsize": float(sim.cell_size),
             "ncols": dem_array.shape[1],
             "nrows": dem_array.shape[0],
-            "xmin": xmin, "xmax": xmax, "ymin": ymin, "ymax": ymax,
+            "xmin": xmin,
+            "xmax": xmax,
+            "ymin": ymin,
+            "ymax": ymax,
         },
     }
 
@@ -207,27 +223,46 @@ def main():
     parser = argparse.ArgumentParser(description="avalanchers energy line test")
     parser.add_argument("--dem", default=None, help="DEM path (PNG/GeoTIFF/.asc)")
     parser.add_argument("--release", default=None, help="release thickness raster path")
-    parser.add_argument("--mu", type=float, default=None,
-                        help="Coulomb friction coefficient")
-    parser.add_argument("--sim-model", default=None,
-                        help="terrain-following | dampm-global-cartesian | curvilinear | mpmdac")
-    parser.add_argument("--friction-model", default=None,
-                        help="coulomb | voellmy | voellmy-min-shear | samosat")
+    parser.add_argument(
+        "--mu", type=float, default=None, help="Coulomb friction coefficient"
+    )
+    parser.add_argument(
+        "--sim-model",
+        default=None,
+        help="terrain-following | dampm-global-cartesian | curvilinear | mpmdac",
+    )
+    parser.add_argument(
+        "--friction-model",
+        default=None,
+        help="coulomb | voellmy | voellmy-min-shear | samosat",
+    )
     parser.add_argument("--max-steps", type=int, default=None)
     from cli_args import add_particles_per_cell_argument
+
     add_particles_per_cell_argument(parser)
-    parser.add_argument("--save-steps", type=int, default=None,
-                        help="sample the center of mass path every N steps")
-    parser.add_argument("--t-end", type=float, default=None,
-                        help="stop sampling after this much simulated time (s)")
+    parser.add_argument(
+        "--save-steps",
+        type=int,
+        default=None,
+        help="sample the center of mass path every N steps",
+    )
+    parser.add_argument(
+        "--t-end",
+        type=float,
+        default=None,
+        help="stop sampling after this much simulated time (s)",
+    )
     parser.add_argument("--out-dir", default=str(OUTPUT_DIR))
     parser.add_argument("--gpu", default=None, help="GPU name substring to select")
-    parser.add_argument("--show", action="store_true", help="open an interactive plot window")
+    parser.add_argument(
+        "--show", action="store_true", help="open an interactive plot window"
+    )
     args = parser.parse_args()
 
     # headless backend unless an interactive window was requested
     if not args.show:
         import matplotlib
+
         matplotlib.use("Agg")
 
     settings = dict(SETTINGS)
@@ -251,28 +286,47 @@ def main():
 
     sim, dem, samples, sim_name = run_simulation(settings, save_steps, t_end=args.t_end)
     if len(samples) < 2:
-        raise RuntimeError("fewer than 2 center of mass samples - the avalanche "
-                           "stopped immediately, check the release raster/settings")
+        raise RuntimeError(
+            "fewer than 2 center of mass samples - the avalanche "
+            "stopped immediately, check the release raster/settings"
+        )
     ava_profile_mass = build_profile_mass(samples)
 
     pfv = np.asarray(sim.peak_velocity, dtype=float)
     result, save_path = energy_line_test.generate_energy_plot(
-        ava_profile_mass, dem, {"pfv": pfv}, ENERGY_LINE_TEST_CFG,
-        g=9.81, mu=settings["friction_coefficient"], sim_name=sim_name,
-        out_dir=pathlib.Path(args.out_dir) / "pics", show=args.show)
+        ava_profile_mass,
+        dem,
+        {"pfv": pfv},
+        ENERGY_LINE_TEST_CFG,
+        g=9.81,
+        mu=settings["friction_coefficient"],
+        sim_name=sim_name,
+        out_dir=pathlib.Path(args.out_dir) / "pics",
+        show=args.show,
+    )
     energy_line_test.plot_thesis_figures(
-        ava_profile_mass, dem, pfv, ENERGY_LINE_TEST_CFG, g=9.81,
-        mu=settings["friction_coefficient"], out_dir=pathlib.Path(args.out_dir) / "pics")
+        ava_profile_mass,
+        dem,
+        pfv,
+        ENERGY_LINE_TEST_CFG,
+        g=9.81,
+        mu=settings["friction_coefficient"],
+        out_dir=pathlib.Path(args.out_dir) / "pics",
+    )
 
     print()
-    print("Runout s      : %.2f m" % result["sEnd"])
-    print("Runout z      : %.2f m" % result["zEnd"])
-    print("Runout angle  : %.4f deg (alpha = %.4f deg, diff %.4e)"
-          % (result["runoutAngle"], np.rad2deg(np.arctan(settings["friction_coefficient"])),
-             result["runOutAngleError"]))
-    print("Runout s diff : %.4e m" % result["runOutSError"])
-    print("Runout z diff : %.4e m" % result["runOutZError"])
-    print("Velocity height rmse : %.4e m" % result["rmseVelocityElevation"])
+    print("Runout s      : {:.2f} m".format(result["sEnd"]))
+    print("Runout z      : {:.2f} m".format(result["zEnd"]))
+    print(
+        "Runout angle  : {:.4f} deg (alpha = {:.4f} deg, diff {:.4e})".format(
+            result["runoutAngle"],
+            np.rad2deg(np.arctan(settings["friction_coefficient"])),
+            result["runOutAngleError"],
+        )
+    )
+    print("Runout s diff : {:.4e} m".format(result["runOutSError"]))
+    print("Runout z diff : {:.4e} m".format(result["runOutZError"]))
+    print("Velocity height rmse : {:.4e} m".format(result["rmseVelocityElevation"]))
     return result, save_path
 
 

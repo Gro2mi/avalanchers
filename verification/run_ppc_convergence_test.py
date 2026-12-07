@@ -72,13 +72,13 @@ SETTINGS = {
 PPC_CFG = {
     "ppc": (1, 2, 4, 8, 16, 32, 64, 128, 256),
     "quick_ppc": (1, 4, 16, 64),
-    "affected_threshold": 0.1,   # m, peak flow thickness of the affected area
-    "default_ppc": 4,            # thesis default (Table tab:flow-parameters)
+    "affected_threshold": 0.1,  # m, peak flow thickness of the affected area
+    "default_ppc": 4,  # thesis default (Table tab:flow-parameters)
     "min_iou_default": 0.9,
     "footprint_ppc": (1, 4, 32),  # outlines drawn next to the reference
     "batch_steps": 500,
-    "reference_runs": 10,         # runs of the largest N_ppc, averaged
-    "timing_runs": 3,             # runs per N_ppc for the median run time
+    "reference_runs": 10,  # runs of the largest N_ppc, averaged
+    "timing_runs": 3,  # runs per N_ppc for the median run time
 }
 
 
@@ -151,8 +151,15 @@ def avalanche_length(r, threshold):
 
 
 TIMES = ("t_setup", "t_sim")
-SCALARS = ("particles", "steps", "t_end", "t_setup", "t_sim", "travel_angle",
-           "travel_length_3d")
+SCALARS = (
+    "particles",
+    "steps",
+    "t_end",
+    "t_setup",
+    "t_sim",
+    "travel_angle",
+    "travel_length_3d",
+)
 
 
 def mean_run(runs):
@@ -175,7 +182,9 @@ def compare(r, ref, cfg):
     return {
         "l2_pft": rel_l2(r["pft"], ref["pft"]),
         "l2_pfv": rel_l2(r["pfv"], ref["pfv"]),
-        "iou": iou((r["pft"] > thr) & ~r["release"], (ref["pft"] > thr) & ~ref["release"]),
+        "iou": iou(
+            (r["pft"] > thr) & ~r["release"], (ref["pft"] > thr) & ~ref["release"]
+        ),
     }
 
 
@@ -185,11 +194,21 @@ def analyse(results, ref, cfg):
     rows = []
     for r in results + [ref]:
         s, angle = avalanche_length(r, cfg["affected_threshold"])
-        errors = compare(r, ref, cfg) if r is not ref else \
-            {"l2_pft": float("nan"), "l2_pfv": float("nan"), "iou": float("nan")}
+        errors = (
+            compare(r, ref, cfg)
+            if r is not ref
+            else {"l2_pft": float("nan"), "l2_pfv": float("nan"), "iou": float("nan")}
+        )
         row = {key: r[key] for key in SCALARS}
-        row.update({"ppc": r["ppc"], **errors, "length": s, "length_angle": angle,
-                    "runs": r.get("runs", 1)})
+        row.update(
+            {
+                "ppc": r["ppc"],
+                **errors,
+                "length": s,
+                "length_angle": angle,
+                "runs": r.get("runs", 1),
+            }
+        )
         for key in SCALARS:
             row[key + "_std"] = r.get(key + "_std", 0.0)
         rows.append(row)
@@ -200,7 +219,9 @@ def noise_floor(runs, cfg):
     """Leave-one-out spread of the reference runs: every run against the mean
     of the others. The GPU reductions are not bit-reproducible, so this is the
     smallest difference the comparison can resolve."""
-    diffs = [compare(r, mean_run(runs[:i] + runs[i + 1:]), cfg) for i, r in enumerate(runs)]
+    diffs = [
+        compare(r, mean_run(runs[:i] + runs[i + 1 :]), cfg) for i, r in enumerate(runs)
+    ]
     return {key: float(np.mean([d[key] for d in diffs])) for key in diffs[0]}
 
 
@@ -215,17 +236,21 @@ def convergence_order(rows, key):
 
 
 def print_table(rows):
-    print("| N_ppc | runs | particles | steps | t_end (s) | setup (s) | simulation (s) "
-          "| L2 h_peak | L2 v_peak | IoU | travel angle (deg) | s_3D (m) | s (m) |")
+    print(
+        "| N_ppc | runs | particles | steps | t_end (s) | setup (s) | simulation (s) "
+        "| L2 h_peak | L2 v_peak | IoU | travel angle (deg) | s_3D (m) | s (m) |"
+    )
     print("|---" * 13 + "|")
     for r in rows:
-        print(f"| {r['ppc']} | {r['runs']} | {r['particles']:.0f} | {r['steps']:.0f} "
-              f"| {r['t_end']:.1f} | {r['t_setup']:.2f} "
-              f"| {r['t_sim']:.2f} +- {r['t_sim_std']:.2f} | {r['l2_pft']:.3f} "
-              f"| {r['l2_pfv']:.3f} | {r['iou']:.3f} "
-              f"| {r['travel_angle']:.3f} +- {r['travel_angle_std']:.3f} "
-              f"| {r['travel_length_3d']:.1f} +- {r['travel_length_3d_std']:.1f} "
-              f"| {r['length']:.1f} |")
+        print(
+            f"| {r['ppc']} | {r['runs']} | {r['particles']:.0f} | {r['steps']:.0f} "
+            f"| {r['t_end']:.1f} | {r['t_setup']:.2f} "
+            f"| {r['t_sim']:.2f} +- {r['t_sim_std']:.2f} | {r['l2_pft']:.3f} "
+            f"| {r['l2_pfv']:.3f} | {r['iou']:.3f} "
+            f"| {r['travel_angle']:.3f} +- {r['travel_angle_std']:.3f} "
+            f"| {r['travel_length_3d']:.1f} +- {r['travel_length_3d_std']:.1f} "
+            f"| {r['length']:.1f} |"
+        )
 
 
 def write_csv(rows, path):
@@ -238,30 +263,39 @@ def write_csv(rows, path):
 def write_tex(rows, path):
     """Booktabs table (siunitx S columns), reference row without errors."""
     lines = [
-        r"\begin{tabular}{S[table-format=3.0] S[table-format=7.0]"
-        r" S[table-format=1.3] S[table-format=1.3] S[table-format=1.3]"
-        r" S[table-format=2.2] S[table-format=4.1] S[table-format=2.2]}",
+        (
+            r"\begin{tabular}{S[table-format=3.0] S[table-format=7.0]"
+            r" S[table-format=1.3] S[table-format=1.3] S[table-format=1.3]"
+            r" S[table-format=2.2] S[table-format=4.1] S[table-format=2.2]}"
+        ),
         r"\toprule",
-        r"{$N_{\mathrm{ppc}}$} & {Particles} & {$L_2$, $h_{\max}$} & {$L_2$, $v_{\max}$}"
-        r" & {IoU} & {$\alpha$ (\si{\degree})} & {$s_{\mathrm{3D}}$ (m)}"
-        r" & {$t_{\mathrm{sim}}$ (s)} \\",
+        (
+            r"{$N_{\mathrm{ppc}}$} & {Particles} & {$L_2$, $h_{\max}$} & {$L_2$, $v_{\max}$}"
+            r" & {IoU} & {$\alpha$ (\si{\degree})} & {$s_{\mathrm{3D}}$ (m)}"
+            r" & {$t_{\mathrm{sim}}$ (s)} \\"
+        ),
         r"\midrule",
     ]
     for r in rows[:-1]:
-        lines.append(f"{r['ppc']} & {r['particles']:.0f} & {r['l2_pft']:.3f} & {r['l2_pfv']:.3f} "
-                     f"& {r['iou']:.3f} & {r['travel_angle']:.2f} "
-                     f"& {r['travel_length_3d']:.1f} & {r['t_sim']:.2f} \\\\")
+        lines.append(
+            f"{r['ppc']} & {r['particles']:.0f} & {r['l2_pft']:.3f} & {r['l2_pfv']:.3f} "
+            f"& {r['iou']:.3f} & {r['travel_angle']:.2f} "
+            f"& {r['travel_length_3d']:.1f} & {r['t_sim']:.2f} \\\\"
+        )
     r = rows[-1]
-    lines.append(f"{r['ppc']} & {r['particles']:.0f} & {{--}} & {{--}} & {{--}} "
-                 f"& {r['travel_angle']:.2f} & {r['travel_length_3d']:.1f} "
-                 f"& {r['t_sim']:.2f} \\\\")
+    lines.append(
+        f"{r['ppc']} & {r['particles']:.0f} & {{--}} & {{--}} & {{--}} "
+        f"& {r['travel_angle']:.2f} & {r['travel_length_3d']:.1f} "
+        f"& {r['t_sim']:.2f} \\\\"
+    )
     lines += [r"\bottomrule", r"\end{tabular}"]
     path.write_text("\n".join(lines) + "\n")
 
 
 def _ppc_axis(ax, n):
     """log2 N_ppc axis with every sweep value as an integer tick."""
-    from matplotlib.ticker import FixedLocator, FixedFormatter, NullLocator
+    from matplotlib.ticker import FixedFormatter, FixedLocator, NullLocator
+
     ax.set_xscale("log", base=2)
     ax.xaxis.set_major_locator(FixedLocator(n))
     ax.xaxis.set_major_formatter(FixedFormatter([f"{v:g}" for v in n]))
@@ -280,15 +314,35 @@ def plot_errors(rows, out_dir, noise=None):
     with ts.style():
         fig, axes = plt.subplots(1, 2, figsize=ts.size(1.0, 0.42), layout="constrained")
         ax = axes[0]
-        ax.plot(n, [r["l2_pft"] for r in rows[:-1]], "o-", color=ts.VARIABLE_COLORS["h"],
-                markersize=3, label=r"$L_2$, $h_{\max}$")
-        ax.plot(n, [r["l2_pfv"] for r in rows[:-1]], "s-", color=ts.VARIABLE_COLORS["speed"],
-                markersize=3, label=r"$L_2$, $v_{\max}$")
-        ax.plot(n, [1.0 - r["iou"] for r in rows[:-1]], "^-", color=ts.GREEN,
-                markersize=3, label=r"$1 - \mathrm{IoU}$")
+        ax.plot(
+            n,
+            [r["l2_pft"] for r in rows[:-1]],
+            "o-",
+            color=ts.VARIABLE_COLORS["h"],
+            markersize=3,
+            label=r"$L_2$, $h_{\max}$",
+        )
+        ax.plot(
+            n,
+            [r["l2_pfv"] for r in rows[:-1]],
+            "s-",
+            color=ts.VARIABLE_COLORS["speed"],
+            markersize=3,
+            label=r"$L_2$, $v_{\max}$",
+        )
+        ax.plot(
+            n,
+            [1.0 - r["iou"] for r in rows[:-1]],
+            "^-",
+            color=ts.GREEN,
+            markersize=3,
+            label=r"$1 - \mathrm{IoU}$",
+        )
         # N^-1/2 slope of a sampling error, anchored at the first h error
         guide = rows[0]["l2_pft"] * (n / n[0]) ** -0.5
-        ax.plot(n, guide, ":", color=ts.NEUTRAL, label=r"$\propto N_{\mathrm{ppc}}^{-1/2}$")
+        ax.plot(
+            n, guide, ":", color=ts.NEUTRAL, label=r"$\propto N_{\mathrm{ppc}}^{-1/2}$"
+        )
         ax.set_yscale("log")
         _ppc_axis(ax, n)
         ax.set_ylabel("difference to the reference")
@@ -297,25 +351,54 @@ def plot_errors(rows, out_dir, noise=None):
             floor = max(noise["l2_pft"], noise["l2_pfv"], 1.0 - noise["iou"])
             ax.axhline(floor, color=ts.NEUTRAL, linestyle="--", linewidth=0.8)
             ax.set_ylim(bottom=floor / 2.0)
-            ax.text(n[-1], floor * 0.93, "reference spread ", ha="right", va="top",
-                    fontsize=7, color=ts.NEUTRAL)
+            ax.text(
+                n[-1],
+                floor * 0.93,
+                "reference spread ",
+                ha="right",
+                va="top",
+                fontsize=7,
+                color=ts.NEUTRAL,
+            )
         # above the reference-spread line
         ax.legend(loc="lower left", bbox_to_anchor=(0.0, 0.17))
         ts.panel_label(ax, "a", loc=(0.88, 0.97))
 
         ax = axes[1]
-        ax.errorbar(n_all, [r["travel_angle"] for r in rows],
-                    yerr=[r["travel_angle_std"] for r in rows], fmt="o-",
-                    color=ts.VERMILION, markersize=3, capsize=2, label=r"$\alpha$")
+        ax.errorbar(
+            n_all,
+            [r["travel_angle"] for r in rows],
+            yerr=[r["travel_angle_std"] for r in rows],
+            fmt="o-",
+            color=ts.VERMILION,
+            markersize=3,
+            capsize=2,
+            label=r"$\alpha$",
+        )
         _ppc_axis(ax, n_all)
         ax.set_ylabel(r"travel angle $\alpha$ ($^\circ$)", color=ts.VERMILION)
-        ax.axvline(PPC_CFG["default_ppc"], color=ts.NEUTRAL, linestyle="--", linewidth=0.8)
-        ax.text(PPC_CFG["default_ppc"], 0.97, " default", transform=ax.get_xaxis_transform(),
-                ha="left", va="top")
+        ax.axvline(
+            PPC_CFG["default_ppc"], color=ts.NEUTRAL, linestyle="--", linewidth=0.8
+        )
+        ax.text(
+            PPC_CFG["default_ppc"],
+            0.97,
+            " default",
+            transform=ax.get_xaxis_transform(),
+            ha="left",
+            va="top",
+        )
         ax2 = ax.twinx()
-        ax2.errorbar(n_all, [r["travel_length_3d"] for r in rows],
-                     yerr=[r["travel_length_3d_std"] for r in rows], fmt="s-",
-                     color=ts.PURPLE, markersize=3, capsize=2, label=r"$s_{\mathrm{3D}}$")
+        ax2.errorbar(
+            n_all,
+            [r["travel_length_3d"] for r in rows],
+            yerr=[r["travel_length_3d_std"] for r in rows],
+            fmt="s-",
+            color=ts.PURPLE,
+            markersize=3,
+            capsize=2,
+            label=r"$s_{\mathrm{3D}}$",
+        )
         ax2.set_ylabel(r"travel length $s_{\mathrm{3D}}$ (m)", color=ts.PURPLE)
         ax2.grid(False)
         handles = ax.get_legend_handles_labels()[0] + ax2.get_legend_handles_labels()[0]
@@ -334,13 +417,32 @@ def plot_runtime(rows, out_dir):
     t_sim = np.array([r["t_sim"] for r in rows])
     with ts.style():
         fig, ax = plt.subplots(figsize=ts.size(0.7, 0.6), layout="constrained")
-        ax.errorbar(n, t_sim, yerr=[r["t_sim_std"] for r in rows], fmt="o-",
-                    color=ts.BLUE, markersize=3, capsize=2, label="simulation")
-        ax.plot(n, [r["t_setup"] for r in rows], "s--", color=ts.NEUTRAL, markersize=3,
-                label="setup")
+        ax.errorbar(
+            n,
+            t_sim,
+            yerr=[r["t_sim_std"] for r in rows],
+            fmt="o-",
+            color=ts.BLUE,
+            markersize=3,
+            capsize=2,
+            label="simulation",
+        )
+        ax.plot(
+            n,
+            [r["t_setup"] for r in rows],
+            "s--",
+            color=ts.NEUTRAL,
+            markersize=3,
+            label="setup",
+        )
         # linear scaling in the number of particles, anchored at the reference
-        ax.plot(n, t_sim[-1] * n / n[-1], ":", color=ts.NEUTRAL,
-                label=r"$\propto N_{\mathrm{ppc}}$")
+        ax.plot(
+            n,
+            t_sim[-1] * n / n[-1],
+            ":",
+            color=ts.NEUTRAL,
+            label=r"$\propto N_{\mathrm{ppc}}$",
+        )
         ax.set_yscale("log")
         _ppc_axis(ax, n)
         ax.set_ylabel("time (s)")
@@ -352,15 +454,15 @@ def plot_runtime(rows, out_dir):
 def plot_footprints(results, out_dir, threshold, which):
     """Hillshade with the affected-area outlines of a few runs and the reference."""
     import matplotlib.pyplot as plt
-    from matplotlib.lines import Line2D
     import thesis_style as ts
+    from matplotlib.lines import Line2D
 
     ref = results[-1]
     xmin, xmax, ymin, ymax = ref["bounds"]
     extent = (xmin, xmax, ymin, ymax)
     x, y = cell_centres(ref)
     chosen = [r for r in results[:-1] if r["ppc"] in which] + [ref]
-    colors = list(ts.SERIES_COLORS[:len(chosen) - 1]) + [ts.BLACK]
+    colors = list(ts.SERIES_COLORS[: len(chosen) - 1]) + [ts.BLACK]
     # window around the union of the footprints
     union = np.zeros_like(ref["release"])
     for r in chosen:
@@ -371,21 +473,51 @@ def plot_footprints(results, out_dir, threshold, which):
     c0, c1 = max(cols_.min() - pad, 0), min(cols_.max() + pad, union.shape[1] - 1)
     with ts.style():
         fig, ax = plt.subplots(figsize=ts.size(1.0, 0.75), layout="constrained")
-        ts.hillshade(ax, ref["dem"], extent, ref["cell_size"],
-                     contour_levels=np.arange(np.floor(np.nanmin(ref["dem"]) / 100) * 100,
-                                               np.nanmax(ref["dem"]), 100.0))
+        ts.hillshade(
+            ax,
+            ref["dem"],
+            extent,
+            ref["cell_size"],
+            contour_levels=np.arange(
+                np.floor(np.nanmin(ref["dem"]) / 100) * 100,
+                np.nanmax(ref["dem"]),
+                100.0,
+            ),
+        )
         handles = []
         for r, color in zip(chosen, colors):
             lw = 1.3 if r is ref else 0.9
-            ax.contour(x, y, (r["pft"] > threshold).astype(float), levels=[0.5],
-                       colors=[color], linewidths=lw)
-            label = (rf"$N_{{\mathrm{{ppc}}}} = {r['ppc']}$"
-                     + (" (reference)" if r is ref else ""))
+            ax.contour(
+                x,
+                y,
+                (r["pft"] > threshold).astype(float),
+                levels=[0.5],
+                colors=[color],
+                linewidths=lw,
+            )
+            label = rf"$N_{{\mathrm{{ppc}}}} = {r['ppc']}$" + (
+                " (reference)" if r is ref else ""
+            )
             handles.append(Line2D([], [], color=color, linewidth=lw, label=label))
-        ax.contour(x, y, ref["release"].astype(float), levels=[0.5], colors=["0.25"],
-                   linewidths=0.9, linestyles="--")
-        handles.append(Line2D([], [], color="0.25", linestyle="--", linewidth=0.9,
-                              label="release area"))
+        ax.contour(
+            x,
+            y,
+            ref["release"].astype(float),
+            levels=[0.5],
+            colors=["0.25"],
+            linewidths=0.9,
+            linestyles="--",
+        )
+        handles.append(
+            Line2D(
+                [],
+                [],
+                color="0.25",
+                linestyle="--",
+                linewidth=0.9,
+                label="release area",
+            )
+        )
         ax.set_xlim(x[0, c0], x[0, c1])
         ax.set_ylim(y[r0, 0], y[r1, 0])
         ax.set_aspect("equal")
@@ -399,34 +531,51 @@ def plot_footprints(results, out_dir, threshold, which):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--ppc", type=int, nargs="+", default=None,
-                        help="particles per release cell; the largest is the reference")
-    parser.add_argument("--quick", action="store_true",
-                        help=f"only N_ppc = {PPC_CFG['quick_ppc']}")
-    parser.add_argument("--reference-runs", type=int, default=PPC_CFG["reference_runs"],
-                        help="runs of the largest N_ppc averaged into the reference")
+    parser.add_argument(
+        "--ppc",
+        type=int,
+        nargs="+",
+        default=None,
+        help="particles per release cell; the largest is the reference",
+    )
+    parser.add_argument(
+        "--quick", action="store_true", help=f"only N_ppc = {PPC_CFG['quick_ppc']}"
+    )
+    parser.add_argument(
+        "--reference-runs",
+        type=int,
+        default=PPC_CFG["reference_runs"],
+        help="runs of the largest N_ppc averaged into the reference",
+    )
     parser.add_argument("--sim-model", default=SETTINGS["sim_model"])
     parser.add_argument("--out-dir", type=pathlib.Path, default=OUT_DIR)
     args = parser.parse_args(argv)
 
     import matplotlib
+
     matplotlib.use("Agg")
 
-    ppc = sorted(set(args.ppc or (PPC_CFG["quick_ppc"] if args.quick else PPC_CFG["ppc"])))
+    ppc = sorted(
+        set(args.ppc or (PPC_CFG["quick_ppc"] if args.quick else PPC_CFG["ppc"]))
+    )
     if len(ppc) < 2 or min(ppc) < 1:
         parser.error("need at least two positive N_ppc values")
     settings = dict(SETTINGS, sim_model=args.sim_model)
-    print(f"=== Particles-per-cell convergence: avaWog, {args.sim_model}, "
-          f"Voellmy mu = {settings['friction_coefficient']:g}, "
-          f"xi = {settings['drag_coefficient']:g}, N_ppc = {ppc} ===")
+    print(
+        f"=== Particles-per-cell convergence: avaWog, {args.sim_model}, "
+        f"Voellmy mu = {settings['friction_coefficient']:g}, "
+        f"xi = {settings['drag_coefficient']:g}, N_ppc = {ppc} ==="
+    )
     # warm-up run (GPU clocks, driver caches), not used: the first timed run
     # would otherwise be slower than the following ones
     run(dict(settings, released_particles_per_cell=ppc[0]))
 
     def report(r):
-        print(f"N_ppc = {r['ppc']:4d}: {r['particles']:8d} particles, {r['steps']} steps, "
-              f"t = {r['t_end']:.1f} s, setup {r['t_setup']:.2f} s, "
-              f"simulation {r['t_sim']:.2f} s")
+        print(
+            f"N_ppc = {r['ppc']:4d}: {r['particles']:8d} particles, {r['steps']} steps, "
+            f"t = {r['t_end']:.1f} s, setup {r['t_setup']:.2f} s, "
+            f"simulation {r['t_sim']:.2f} s"
+        )
 
     results = []
     for n in ppc[:-1]:
@@ -453,14 +602,18 @@ def main(argv=None):
     print()
     print_table(rows)
     if noise is not None:
-        print(f"\nspread of the {len(ref_runs)} reference runs (N_ppc = {ppc[-1]}, each "
-              f"against the mean of the others): L2 h_peak {noise['l2_pft']:.4f}, "
-              f"L2 v_peak {noise['l2_pfv']:.4f}, IoU {noise['iou']:.4f}; std travel angle "
-              f"{ref['travel_angle_std']:.4f} deg, std s_3D {ref['travel_length_3d_std']:.2f} m")
+        print(
+            f"\nspread of the {len(ref_runs)} reference runs (N_ppc = {ppc[-1]}, each "
+            f"against the mean of the others): L2 h_peak {noise['l2_pft']:.4f}, "
+            f"L2 v_peak {noise['l2_pfv']:.4f}, IoU {noise['iou']:.4f}; std travel angle "
+            f"{ref['travel_angle_std']:.4f} deg, std s_3D {ref['travel_length_3d_std']:.2f} m"
+        )
     order_h = convergence_order(rows, "l2_pft")
     order_v = convergence_order(rows, "l2_pfv")
-    print(f"\nobserved order (log-log slope over N_ppc): h_peak {order_h:.2f}, "
-          f"v_peak {order_v:.2f}")
+    print(
+        f"\nobserved order (log-log slope over N_ppc): h_peak {order_h:.2f}, "
+        f"v_peak {order_v:.2f}"
+    )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     write_csv(rows, args.out_dir / "ppc_convergence.csv")
@@ -468,17 +621,31 @@ def main(argv=None):
     thesis = args.out_dir / "pics" / "thesis"
     plot_errors(rows, thesis, noise)
     plot_runtime(rows, thesis)
-    plot_footprints(results + [ref], thesis, PPC_CFG["affected_threshold"],
-                    PPC_CFG["footprint_ppc"])
+    plot_footprints(
+        results + [ref], thesis, PPC_CFG["affected_threshold"], PPC_CFG["footprint_ppc"]
+    )
 
-    checks = [("L2 errors of the coarsest run exceed those of the second finest run",
-               len(rows) < 3 or (rows[0]["l2_pft"] > rows[-2]["l2_pft"]
-                                 and rows[0]["l2_pfv"] > rows[-2]["l2_pfv"]))]
+    checks = [
+        (
+            "L2 errors of the coarsest run exceed those of the second finest run",
+            len(rows) < 3
+            or (
+                rows[0]["l2_pft"] > rows[-2]["l2_pft"]
+                and rows[0]["l2_pfv"] > rows[-2]["l2_pfv"]
+            ),
+        )
+    ]
     default = [r for r in rows[:-1] if r["ppc"] == PPC_CFG["default_ppc"]]
     if default:
-        checks.append((f"N_ppc = {PPC_CFG['default_ppc']} reaches IoU >= "
-                       f"{PPC_CFG['min_iou_default']} with the reference",
-                       default[0]["iou"] >= PPC_CFG["min_iou_default"]))
+        checks.append(
+            (
+                (
+                    f"N_ppc = {PPC_CFG['default_ppc']} reaches IoU >= "
+                    f"{PPC_CFG['min_iou_default']} with the reference"
+                ),
+                default[0]["iou"] >= PPC_CFG["min_iou_default"],
+            )
+        )
     for name, ok in checks:
         print(f"{'PASS' if ok else 'FAIL'}: {name}")
     return all(ok for _, ok in checks)

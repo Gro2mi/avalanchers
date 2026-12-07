@@ -99,8 +99,7 @@ def read_asc(path):
 
 def write_asc(path, data, header):
     with open(path, "w", encoding="utf8") as f:
-        for key in ("ncols", "nrows"):
-            f.write(f"{key} {int(header[key])}\n")
+        f.writelines(f"{key} {int(header[key])}\n" for key in ("ncols", "nrows"))
         for key in ("xllcenter", "yllcenter", "xllcorner", "yllcorner"):
             if key in header:
                 f.write(f"{key} {header[key]}\n")
@@ -127,9 +126,20 @@ def com1dfa_dir(scenario):
 def run_com1dfa(avaframe, python, scenario):
     config = SCENARIOS[scenario]
     runner = REPO_ROOT / "verification" / "entrainment_com1dfa_runner.py"
-    command = [python, str(runner), "--avaframe", str(avaframe), "--case", CASE,
-               "--release", RELEASE, "--out", str(OUT_DIR / config["dir"]),
-               "--sim-types", config["sim_types"]]
+    command = [
+        python,
+        str(runner),
+        "--avaframe",
+        str(avaframe),
+        "--case",
+        CASE,
+        "--release",
+        RELEASE,
+        "--out",
+        str(OUT_DIR / config["dir"]),
+        "--sim-types",
+        config["sim_types"],
+    ]
     if config["thickness"] is not None:
         command += ["--entrainment-thickness", str(config["thickness"])]
     print("running com1DFA:", " ".join(command))
@@ -151,10 +161,12 @@ def load_com1dfa(avaframe, scenario):
     out = com1dfa_dir(scenario)
     if out.exists():
         for sim_type in ("null", "ent"):
-            masses = sorted((out / "com1DFA").glob(f"mass_{RELEASE}_*_{sim_type}_*.txt"))
+            masses = sorted(
+                (out / "com1DFA").glob(f"mass_{RELEASE}_*_{sim_type}_*.txt")
+            )
             if not masses:
                 continue
-            name = masses[-1].stem[len("mass_"):]
+            name = masses[-1].stem[len("mass_") :]
             peaks = out / "com1DFA" / "peakFiles"
             results[sim_type] = {
                 "name": name,
@@ -165,7 +177,9 @@ def load_com1dfa(avaframe, scenario):
             }
     if "ent" not in results and SCENARIOS[scenario]["thickness"] is None:
         bench = pathlib.Path(avaframe) / "benchmarks" / BENCHMARK
-        name = json.loads((bench / f"{BENCHMARK}_desDict.json").read_text())["simNameRef"]
+        name = json.loads((bench / f"{BENCHMARK}_desDict.json").read_text())[
+            "simNameRef"
+        ]
         print(f"no com1DFA run found, using the benchmark {BENCHMARK} ({name})")
         results["ent"] = {
             "name": name,
@@ -207,8 +221,13 @@ def rasterize_entrainment(avaframe, dem_path, thickness=None):
         values = frame["thickness"].fillna(0.3)
     else:
         values = [0.3] * len(frame)
-    depth = features.rasterize(zip(frame.geometry, values), out_shape=(nrows, ncols),
-                               transform=affine, fill=0.0, dtype="float32")
+    depth = features.rasterize(
+        zip(frame.geometry, values),
+        out_shape=(nrows, ncols),
+        transform=affine,
+        fill=0.0,
+        dtype="float32",
+    )
     suffix = "shp" if thickness is None else f"{thickness:g}m"
     path = OUT_DIR / f"entrainment1HS_{suffix}.asc"
     write_asc(path, depth, header)
@@ -258,8 +277,10 @@ def run_avalanchers(name, settings, dem, release, entrainment, out):
     if settings.get("enable_entrainment"):
         sim.write_asc("entrained_depth", str(out / "entrained_depth.asc"))
         result["entrained_depth"] = read_asc(out / "entrained_depth.asc")
-    print(f"avalanchers {name:<22} {info.timestep:6d} steps, t = {info.elapsed_time:6.1f} s, "
-          f"mass {masses[0]:.4e} -> {masses[-1]:.4e} kg")
+    print(
+        f"avalanchers {name:<22} {info.timestep:6d} steps, t = {info.elapsed_time:6.1f} s, "
+        f"mass {masses[0]:.4e} -> {masses[-1]:.4e} kg"
+    )
     return result
 
 
@@ -294,13 +315,21 @@ def plot(scenario, com, ava, entrainment_path, out):
 
     # mass over time
     fig, ax = plt.subplots(figsize=(7, 4))
-    ax.plot(com["ent"]["time"], (com["ent"]["mass"] - com["ent"]["mass"][0]) / 1e3,
-            label="com1DFA erosion energy", color="k")
+    ax.plot(
+        com["ent"]["time"],
+        (com["ent"]["mass"] - com["ent"]["mass"][0]) / 1e3,
+        label="com1DFA erosion energy",
+        color="k",
+    )
     for name, result in ava.items():
         if name == "null":
             continue
-        ax.plot(result["time"], (result["mass"] - result["mass"][0]) / 1e3,
-                label=f"avalanchers {name}", ls="-" if name == "erosion-energy" else "--")
+        ax.plot(
+            result["time"],
+            (result["mass"] - result["mass"][0]) / 1e3,
+            label=f"avalanchers {name}",
+            ls="-" if name == "erosion-energy" else "--",
+        )
     ax.set_xlabel("time (s)")
     ax.set_ylabel("entrained mass (t)")
     ax.set_title(f"{CASE}, {scenario}: entrained mass")
@@ -310,28 +339,46 @@ def plot(scenario, com, ava, entrainment_path, out):
     plt.close(fig)
 
     # peak flow thickness, ent and ent - null, both codes
-    panels = [("com1DFA ent", com["ent"]["pft"][0]),
-              ("avalanchers ent", ava["erosion-energy"]["pft"][0])]
+    panels = [
+        ("com1DFA ent", com["ent"]["pft"][0]),
+        ("avalanchers ent", ava["erosion-energy"]["pft"][0]),
+    ]
     if "null" in com:
-        panels += [("com1DFA ent - null", com["ent"]["pft"][0] - com["null"]["pft"][0]),
-                   ("avalanchers ent - null",
-                    ava["erosion-energy"]["pft"][0] - ava["null"]["pft"][0])]
+        panels += [
+            ("com1DFA ent - null", com["ent"]["pft"][0] - com["null"]["pft"][0]),
+            (
+                "avalanchers ent - null",
+                ava["erosion-energy"]["pft"][0] - ava["null"]["pft"][0],
+            ),
+        ]
     header = ava["erosion-energy"]["pft"][1]
     x = x_coordinates(header)
     nrows = int(header["nrows"])
     y0 = header.get("yllcenter", header.get("yllcorner", 0.0))
     extent = [x[0], x[-1], y0, y0 + header["cellsize"] * (nrows - 1)]
     erodible = read_asc(entrainment_path)[0]
-    fig, axes = plt.subplots(len(panels), 1, figsize=(10, 2.6 * len(panels)), sharex=True)
+    fig, axes = plt.subplots(
+        len(panels), 1, figsize=(10, 2.6 * len(panels)), sharex=True
+    )
     for ax, (title, data) in zip(np.atleast_1d(axes), panels):
         diff = "null" in title
         limit = np.nanmax(np.abs(data)) if diff else np.nanmax(data)
-        image = ax.imshow(np.where(np.abs(np.nan_to_num(data)) > 1e-3, data, np.nan),
-                          extent=extent, origin="upper", aspect="equal",
-                          cmap="RdBu_r" if diff else "viridis",
-                          vmin=-limit if diff else 0.0, vmax=limit)
-        ax.contour(np.flipud(erodible > 0), levels=[0.5], extent=extent, colors="w",
-                   linewidths=0.8)
+        image = ax.imshow(
+            np.where(np.abs(np.nan_to_num(data)) > 1e-3, data, np.nan),
+            extent=extent,
+            origin="upper",
+            aspect="equal",
+            cmap="RdBu_r" if diff else "viridis",
+            vmin=-limit if diff else 0.0,
+            vmax=limit,
+        )
+        ax.contour(
+            np.flipud(erodible > 0),
+            levels=[0.5],
+            extent=extent,
+            colors="w",
+            linewidths=0.8,
+        )
         ax.set_title(f"{title}: peak flow thickness (m)")
         fig.colorbar(image, ax=ax, shrink=0.8)
     fig.tight_layout()
@@ -341,13 +388,19 @@ def plot(scenario, com, ava, entrainment_path, out):
     # entrained depth of avalanchers on the erodible area
     depth = ava["erosion-energy"]["entrained_depth"][0]
     rows, cols = np.where(erodible > 0)
-    window = (slice(max(rows.min() - 5, 0), rows.max() + 6),
-              slice(max(cols.min() - 5, 0), cols.max() + 6))
+    window = (
+        slice(max(rows.min() - 5, 0), rows.max() + 6),
+        slice(max(cols.min() - 5, 0), cols.max() + 6),
+    )
     fig, ax = plt.subplots(figsize=(6, 6))
-    image = ax.imshow(depth[window], cmap="magma", vmin=0.0, vmax=float(np.nanmax(erodible)))
+    image = ax.imshow(
+        depth[window], cmap="magma", vmin=0.0, vmax=float(np.nanmax(erodible))
+    )
     ax.contour(erodible[window] > 0, levels=[0.5], colors="c", linewidths=0.8)
-    ax.set_title(f"avalanchers erosion energy, {scenario}:\nentrained depth (m), "
-                 "erodible area outlined")
+    ax.set_title(
+        f"avalanchers erosion energy, {scenario}:\nentrained depth (m), "
+        "erodible area outlined"
+    )
     fig.colorbar(image, ax=ax)
     fig.tight_layout()
     fig.savefig(out / "entrained_depth.png", dpi=150)
@@ -356,23 +409,37 @@ def plot(scenario, com, ava, entrainment_path, out):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--avaframe", default="C:/git/AvaFrame", help="AvaFrame repository root")
-    parser.add_argument("--avaframe-python", help="interpreter of an AvaFrame environment")
+    parser.add_argument(
+        "--avaframe", default="C:/git/AvaFrame", help="AvaFrame repository root"
+    )
+    parser.add_argument(
+        "--avaframe-python", help="interpreter of an AvaFrame environment"
+    )
     parser.add_argument("--rerun-com1dfa", action="store_true")
-    parser.add_argument("--no-other-laws", action="store_true",
-                        help="skip the excess-shear-stress and velocity-proportional runs")
+    parser.add_argument(
+        "--no-other-laws",
+        action="store_true",
+        help="skip the excess-shear-stress and velocity-proportional runs",
+    )
     args = parser.parse_args()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
     dem, release = input_files(args.avaframe)
-    laws = ["erosion-energy"] if args.no_other_laws else [
-        "erosion-energy", "excess-shear-stress", "velocity-proportional"]
-    null = run_avalanchers("null", SETTINGS, dem, release, None, OUT_DIR / "avalanchers")
+    laws = (
+        ["erosion-energy"]
+        if args.no_other_laws
+        else ["erosion-energy", "excess-shear-stress", "velocity-proportional"]
+    )
+    null = run_avalanchers(
+        "null", SETTINGS, dem, release, None, OUT_DIR / "avalanchers"
+    )
     summary = {"scenarios": {}, "checks": {}}
     com_null = None
     for scenario, config in SCENARIOS.items():
         print(f"\n--- {scenario}")
-        if args.avaframe_python and (args.rerun_com1dfa or not com1dfa_dir(scenario).exists()):
+        if args.avaframe_python and (
+            args.rerun_com1dfa or not com1dfa_dir(scenario).exists()
+        ):
             run_com1dfa(args.avaframe, args.avaframe_python, scenario)
         com = load_com1dfa(args.avaframe, scenario)
         com_null = com.get("null", com_null)
@@ -386,9 +453,14 @@ def main():
         out.mkdir(parents=True, exist_ok=True)
         ava = {"null": null}
         for law in laws:
-            ava[law] = run_avalanchers(law, dict(SETTINGS, enable_entrainment=True,
-                                                 entrainment_model=law),
-                                       dem, release, entrainment, out / "avalanchers")
+            ava[law] = run_avalanchers(
+                law,
+                dict(SETTINGS, enable_entrainment=True, entrainment_model=law),
+                dem,
+                release,
+                entrainment,
+                out / "avalanchers",
+            )
 
         result = {
             "com1DFA_source": com["ent"]["source"],
@@ -398,22 +470,29 @@ def main():
         }
         com_ent = result["com1DFA"]["ent"]["entrained_mass"]
         ava_ent = result["avalanchers"]["erosion-energy"]["entrained_mass"]
-        result["entrained_mass_ratio"] = ava_ent / com_ent if com_ent > 0 else float("nan")
+        result["entrained_mass_ratio"] = (
+            ava_ent / com_ent if com_ent > 0 else float("nan")
+        )
         summary["scenarios"][scenario] = result
         checks = summary["checks"]
         checks[f"{scenario}: avalanchers entrains snow"] = ava_ent > 0.0
         checks[f"{scenario}: entrained mass at most the available snow"] = (
-            ava_ent <= result["available_snow_mass"] * 1.01)
-        checks[f"{scenario}: entrained mass within {ENTRAINED_MASS_TOLERANCE:.0%} of com1DFA"] = (
-            abs(result["entrained_mass_ratio"] - 1.0) <= ENTRAINED_MASS_TOLERANCE)
+            ava_ent <= result["available_snow_mass"] * 1.01
+        )
+        checks[
+            f"{scenario}: entrained mass within {ENTRAINED_MASS_TOLERANCE:.0%} of com1DFA"
+        ] = abs(result["entrained_mass_ratio"] - 1.0) <= ENTRAINED_MASS_TOLERANCE
         plot(scenario, com, ava, entrainment, out)
-        print(f"entrained mass: com1DFA {com_ent / 1e3:.1f} t, avalanchers {ava_ent / 1e3:.1f} t "
-              f"(ratio {result['entrained_mass_ratio']:.2f}); "
-              f"available {result['available_snow_mass'] / 1e3:.1f} t")
+        print(
+            f"entrained mass: com1DFA {com_ent / 1e3:.1f} t, avalanchers {ava_ent / 1e3:.1f} t "
+            f"(ratio {result['entrained_mass_ratio']:.2f}); "
+            f"available {result['available_snow_mass'] / 1e3:.1f} t"
+        )
 
     null_summary = summarize(null)
     summary["checks"]["null run keeps its mass"] = (
-        abs(null_summary["entrained_mass"]) <= 1e-4 * null_summary["initial_mass"])
+        abs(null_summary["entrained_mass"]) <= 1e-4 * null_summary["initial_mass"]
+    )
     (OUT_DIR / "results.json").write_text(json.dumps(summary, indent=2))
     write_report(summary)
     print()
@@ -429,15 +508,17 @@ def write_report(summary):
         rows = []
         for code in ("com1DFA", "avalanchers"):
             for name, s in result[code].items():
-                rows.append(f"| {code} | {name} | {s['initial_mass'] / 1e3:.1f} | "
-                            f"{s['entrained_mass'] / 1e3:.1f} | "
-                            f"{s['half_entrainment_time']:.1f} | {s['runout_x']:.0f} | "
-                            f"{s['max_pft']:.2f} | {s['max_pfv']:.1f} | {s['end_time']:.0f} |")
+                rows.append(
+                    f"| {code} | {name} | {s['initial_mass'] / 1e3:.1f} | "
+                    f"{s['entrained_mass'] / 1e3:.1f} | "
+                    f"{s['half_entrainment_time']:.1f} | {s['runout_x']:.0f} | "
+                    f"{s['max_pft']:.2f} | {s['max_pfv']:.1f} | {s['end_time']:.0f} |"
+                )
         sections.append(f"""## {scenario}
 
-com1DFA results: {result['com1DFA_source']}. Available erodible snow:
-{result['available_snow_mass'] / 1e3:.1f} t. Entrained mass ratio avalanchers / com1DFA
-(erosion energy): {result['entrained_mass_ratio']:.2f}.
+com1DFA results: {result["com1DFA_source"]}. Available erodible snow:
+{result["available_snow_mass"] / 1e3:.1f} t. Entrained mass ratio avalanchers / com1DFA
+(erosion energy): {result["entrained_mass_ratio"]:.2f}.
 
 | code | run | initial mass (t) | entrained (t) | t half entrained (s) | runout x (m, pft > {RUNOUT_THRESHOLD} m) | max pft (m) | max pfv (m/s) | end time (s) |
 |---|---|---|---|---|---|---|---|---|
@@ -449,7 +530,9 @@ com1DFA results: {result['com1DFA_source']}. Available erodible snow:
 
 ![entrained depth]({scenario}/entrained_depth.png)
 """)
-    checks = "\n".join(f"- [{'x' if ok else ' '}] {name}" for name, ok in summary["checks"].items())
+    checks = "\n".join(
+        f"- [{'x' if ok else ' '}] {name}" for name, ok in summary["checks"].items()
+    )
     text = f"""# Entrainment comparison: {CASE}
 
 ## Checks

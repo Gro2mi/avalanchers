@@ -29,19 +29,18 @@ Usage:
 import argparse
 import pathlib
 
-import numpy as np
-
 import create_double_bump_testcase as case
 import double_bump_reference
+import numpy as np
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUTPUT_DIR = REPO_ROOT / "verification" / "outputs" / "double_bump_test"
 DATA_DIR = REPO_ROOT / "data" / "avaframe"
 
 _DEM_PATH, _RELEASE_PATH = case.raster_paths(DATA_DIR)
-SETTINGS = dict(case.MODEL_SETTINGS,
-                dem_path=str(_DEM_PATH),
-                release_areas_path=str(_RELEASE_PATH))
+SETTINGS = dict(
+    case.MODEL_SETTINGS, dem_path=str(_DEM_PATH), release_areas_path=str(_RELEASE_PATH)
+)
 
 THREE_D_MODELS = ("dampm-global-cartesian", "global", "3d-depth-averaged", "3d")
 DEFAULT_DENSITY = 200.0  # kg/m3, engine default (SimSettings::new)
@@ -82,8 +81,10 @@ def run_simulation(settings, save_steps=1):
     sim.create(settings)
     sim.prepare()
     n = int(np.asarray(sim.particles_mass).size)
-    print(f"=== Double-bump test: {n} particles, {settings['sim_model']}, "
-          f"{settings['friction_model']} mu={settings['friction_coefficient']} ===")
+    print(
+        f"=== Double-bump test: {n} particles, {settings['sim_model']}, "
+        f"{settings['friction_model']} mu={settings['friction_coefficient']} ==="
+    )
 
     times, xs, ys, heights, flying, speeds = [], [], [], [], [], []
     # particle positions start at the grid edge, half a cell before the first
@@ -113,8 +114,10 @@ def run_simulation(settings, save_steps=1):
             print("simulation made no progress - stopping")
             break
         last_timestep = info.timestep
-    print(f"stopped after {info.timestep} steps, t = {info.elapsed_time:.2f} s "
-          f"({len(times)} samples)")
+    print(
+        f"stopped after {info.timestep} steps, t = {info.elapsed_time:.2f} s "
+        f"({len(times)} samples)"
+    )
 
     run = {
         "t": np.asarray(times),
@@ -158,9 +161,14 @@ def reference_path(run, mu, terminal_velocity):
     """Coulomb point slider released at rest at the initial center of mass,
     with the flight drag of the run."""
     return double_bump_reference.point_slider(
-        case.profile, case.profile_slope, case.profile_curvature, mu,
-        float(run["x"][0].mean()), case.LENGTH,
-        terminal_velocity=terminal_velocity)
+        case.profile,
+        case.profile_slope,
+        case.profile_curvature,
+        mu,
+        float(run["x"][0].mean()),
+        case.LENGTH,
+        terminal_velocity=terminal_velocity,
+    )
 
 
 def analyse(run, mu, coulomb=True, terminal_velocity=0.0):
@@ -176,7 +184,7 @@ def analyse(run, mu, coulomb=True, terminal_velocity=0.0):
     flight_height = np.where(run["flying"], run["height"], -np.inf).max()
 
     # snapshot: most landings on the second bump (5-sample running sum)
-    sample, particle, x = run["landing"]
+    sample, _particle, x = run["landing"]
     on_face = inside(x, LANDING_WINDOW)
     landings = np.bincount(sample[on_face], minlength=len(run["t"])).astype(float)
     landings = np.convolve(landings, np.ones(5), mode="same")
@@ -188,43 +196,69 @@ def analyse(run, mu, coulomb=True, terminal_velocity=0.0):
         "max_flying": int(n_flying.max()),
         "t_max_flying": float(run["t"][i_peak]),
         "takeoff_fraction": float(took_off.mean()),
-        "takeoff_at_bump_1": float(inside(first_takeoff[took_off], TAKEOFF_WINDOW).mean())
-        if took_off.any() else 0.0,
+        "takeoff_at_bump_1": float(
+            inside(first_takeoff[took_off], TAKEOFF_WINDOW).mean()
+        )
+        if took_off.any()
+        else 0.0,
         "landing_on_bump_2": float(inside(first_landing[landed], LANDING_WINDOW).mean())
-        if landed.any() else 0.0,
-        "max_flight_height": float(flight_height) if np.isfinite(flight_height) else 0.0,
+        if landed.any()
+        else 0.0,
+        "max_flight_height": float(flight_height)
+        if np.isfinite(flight_height)
+        else 0.0,
         "flying_at_end": int(run["flying"][-1].sum()),
         "runout_x": float(np.percentile(run["x"][-1], 95)),
         "snapshot": i_land,
     }
-    result.update({
-        "reference": None,
-        "takeoff_x": float(np.median(first_takeoff[took_off])) if took_off.any() else float("nan"),
-        "landing_x": float(np.median(first_landing[landed])) if landed.any() else float("nan"),
-        "stop_x": float(run["x"][-1].mean()),
-    })
-    print(f"simulation: median first take-off x {result['takeoff_x']:.1f} m, median first "
-          f"landing x {result['landing_x']:.1f} m, final center of mass x {result['stop_x']:.1f} m")
+    result.update(
+        {
+            "reference": None,
+            "takeoff_x": float(np.median(first_takeoff[took_off]))
+            if took_off.any()
+            else float("nan"),
+            "landing_x": float(np.median(first_landing[landed]))
+            if landed.any()
+            else float("nan"),
+            "stop_x": float(run["x"][-1].mean()),
+        }
+    )
+    print(
+        f"simulation: median first take-off x {result['takeoff_x']:.1f} m, median first "
+        f"landing x {result['landing_x']:.1f} m, final center of mass x {result['stop_x']:.1f} m"
+    )
     if coulomb:
         reference = reference_path(run, mu, terminal_velocity)
-        result.update({
-            "reference": reference,
-            "reference_takeoff_x": reference.event_x("takeoff"),
-            "reference_landing_x": reference.event_x("landing"),
-            "reference_stop_x": reference.event_x("stop"),
-        })
-        print(f"point slider (mu = {mu}): take-off x {result['reference_takeoff_x']:.1f} m, "
-              f"landing x {result['reference_landing_x']:.1f} m, "
-              f"stop x {result['reference_stop_x']:.1f} m")
+        result.update(
+            {
+                "reference": reference,
+                "reference_takeoff_x": reference.event_x("takeoff"),
+                "reference_landing_x": reference.event_x("landing"),
+                "reference_stop_x": reference.event_x("stop"),
+            }
+        )
+        print(
+            f"point slider (mu = {mu}): take-off x {result['reference_takeoff_x']:.1f} m, "
+            f"landing x {result['reference_landing_x']:.1f} m, "
+            f"stop x {result['reference_stop_x']:.1f} m"
+        )
     else:
         print("no point-slider reference: it needs Coulomb friction")
-    print(f"particles that took off: {100 * result['takeoff_fraction']:.1f} %, "
-          f"first take-off at bump 1 {TAKEOFF_WINDOW}: {100 * result['takeoff_at_bump_1']:.1f} %")
-    print(f"first landing on bump 2 {LANDING_WINDOW}: {100 * result['landing_on_bump_2']:.1f} %")
-    print(f"most particles in flight: {result['max_flying']} at t = {result['t_max_flying']:.2f} s, "
-          f"highest flight {result['max_flight_height']:.2f} m above the bed")
-    print(f"still flying at the end: {result['flying_at_end']}, "
-          f"95 % runout x = {result['runout_x']:.1f} m")
+    print(
+        f"particles that took off: {100 * result['takeoff_fraction']:.1f} %, "
+        f"first take-off at bump 1 {TAKEOFF_WINDOW}: {100 * result['takeoff_at_bump_1']:.1f} %"
+    )
+    print(
+        f"first landing on bump 2 {LANDING_WINDOW}: {100 * result['landing_on_bump_2']:.1f} %"
+    )
+    print(
+        f"most particles in flight: {result['max_flying']} at t = {result['t_max_flying']:.2f} s, "
+        f"highest flight {result['max_flight_height']:.2f} m above the bed"
+    )
+    print(
+        f"still flying at the end: {result['flying_at_end']}, "
+        f"95 % runout x = {result['runout_x']:.1f} m"
+    )
     return result
 
 
@@ -260,8 +294,8 @@ def plot_snapshots(run, result, out_dir):
     random height within the flow depth of their cell, flying particles at
     their position. With the point slider path, its take-offs and landings."""
     import matplotlib.pyplot as plt
-    from matplotlib.lines import Line2D
     import thesis_style as ts
+    from matplotlib.lines import Line2D
 
     i = result["snapshot"]
     reference = result["reference"]
@@ -276,32 +310,73 @@ def plot_snapshots(run, result, out_dir):
         ax.set_yticks([0.0, 10.0, 20.0])
         x = run["x"][i]
         fly = run["flying"][i]
-        z = np.where(fly, run["height"][i] + case.bump(x),
-                     case.bump(x) + rng.uniform(0.0, 1.0, len(x)) * flow_depth(run, i))
-        ax.scatter(x[~fly], z[~fly], s=1.0, color=ts.BLUE, linewidths=0, rasterized=True)
-        ax.scatter(x[fly], z[fly], s=1.0, color=ts.VERMILION, linewidths=0, rasterized=True)
-        handles = [Line2D([], [], color=ts.BLUE, linestyle="none", marker="o", markersize=3,
-                          label="on the bed"),
-                   Line2D([], [], color=ts.VERMILION, linestyle="none", marker="o",
-                          markersize=3, label="flying")]
+        z = np.where(
+            fly,
+            run["height"][i] + case.bump(x),
+            case.bump(x) + rng.uniform(0.0, 1.0, len(x)) * flow_depth(run, i),
+        )
+        ax.scatter(
+            x[~fly], z[~fly], s=1.0, color=ts.BLUE, linewidths=0, rasterized=True
+        )
+        ax.scatter(
+            x[fly], z[fly], s=1.0, color=ts.VERMILION, linewidths=0, rasterized=True
+        )
+        handles = [
+            Line2D(
+                [],
+                [],
+                color=ts.BLUE,
+                linestyle="none",
+                marker="o",
+                markersize=3,
+                label="on the bed",
+            ),
+            Line2D(
+                [],
+                [],
+                color=ts.VERMILION,
+                linestyle="none",
+                marker="o",
+                markersize=3,
+                label="flying",
+            ),
+        ]
         if reference is not None:
-            ax.plot(reference.x, reference.z - case.plane(reference.x), color=ts.GREEN,
-                    linewidth=1.0)
-            events = {"takeoff": ("^", ts.YELLOW, "slider take-off"),
-                      "landing": ("v", ts.SKY, "slider landing")}
+            ax.plot(
+                reference.x,
+                reference.z - case.plane(reference.x),
+                color=ts.GREEN,
+                linewidth=1.0,
+            )
+            events = {
+                "takeoff": ("^", ts.YELLOW, "slider take-off"),
+                "landing": ("v", ts.SKY, "slider landing"),
+            }
             for kind, (marker, fill, label) in events.items():
                 xs = np.array([e["x"] for e in reference.events if e["kind"] == kind])
-                style = dict(linestyle="none", marker=marker, markersize=6,
-                             markerfacecolor=fill, markeredgecolor=ts.BLACK,
-                             markeredgewidth=0.8)
+                style = {
+                    "linestyle": "none",
+                    "marker": marker,
+                    "markersize": 6,
+                    "markerfacecolor": fill,
+                    "markeredgecolor": ts.BLACK,
+                    "markeredgewidth": 0.8,
+                }
                 ax.plot(xs, case.bump(xs), zorder=5, **style)
                 handles.append(Line2D([], [], label=label, **style))
-            handles.insert(2, Line2D([], [], color=ts.GREEN, linewidth=1.0,
-                                     label="point slider"))
+            handles.insert(
+                2, Line2D([], [], color=ts.GREEN, linewidth=1.0, label="point slider")
+            )
         ax.set_xlabel(r"$x$ (m)")
         ax.set_ylabel(r"$z - z_\mathrm{plane}$ (m)")
-        ax.text(0.99, 0.95, rf"$t = {run['t'][i]:.1f}$ s, {int(fly.sum())} flying",
-                transform=ax.transAxes, ha="right", va="top")
+        ax.text(
+            0.99,
+            0.95,
+            rf"$t = {run['t'][i]:.1f}$ s, {int(fly.sum())} flying",
+            transform=ax.transAxes,
+            ha="right",
+            va="top",
+        )
         handles.append(Line2D([], [], color=ts.BLACK, linewidth=0.8, label="bed"))
         fig.legend(handles=handles, loc="outside lower center", ncol=3)
         return ts.save(fig, pathlib.Path(out_dir) / "thesis", "doublebump_snapshots")
@@ -318,7 +393,9 @@ def plot_flight(run, result, out_dir):
         fig, axes = plt.subplots(2, 1, figsize=ts.size(1.0, 0.66), layout="constrained")
         ax = axes[0]
         bins = np.arange(VIEW_X[0], VIEW_X[1] + 5.0, 5.0)
-        ax.hist(run["takeoff"][2], bins=bins, color=ts.ORANGE, alpha=0.8, label="take-off")
+        ax.hist(
+            run["takeoff"][2], bins=bins, color=ts.ORANGE, alpha=0.8, label="take-off"
+        )
         ax.hist(run["landing"][2], bins=bins, color=ts.BLUE, alpha=0.6, label="landing")
         ax.set_xlim(*VIEW_X)
         ax.set_xlabel(r"$x$ (m)")
@@ -331,7 +408,9 @@ def plot_flight(run, result, out_dir):
         bed_ax.grid(False)
         for window, color in ((TAKEOFF_WINDOW, ts.ORANGE), (LANDING_WINDOW, ts.BLUE)):
             ax.axvspan(*window, color=color, alpha=0.08, linewidth=0)
-        handles = ax.get_legend_handles_labels()[0] + bed_ax.get_legend_handles_labels()[0]
+        handles = (
+            ax.get_legend_handles_labels()[0] + bed_ax.get_legend_handles_labels()[0]
+        )
         ax.legend(handles=handles, loc="upper right")
         ts.panel_label(ax, "a")
 
@@ -344,8 +423,14 @@ def plot_flight(run, result, out_dir):
             ax.set_xlim(0.0, min(run["t"][-1], run["t"][flights[-1]] + 10.0))
         t_snapshot = run["t"][result["snapshot"]]
         ax.axvline(t_snapshot, color=ts.NEUTRAL, linestyle=":", linewidth=0.9)
-        ax.text(t_snapshot, 1.0, " side view", transform=ax.get_xaxis_transform(),
-                va="top", ha="left")
+        ax.text(
+            t_snapshot,
+            1.0,
+            " side view",
+            transform=ax.get_xaxis_transform(),
+            va="top",
+            ha="left",
+        )
         ax.set_xlabel(r"$t$ (s)")
         ax.set_ylabel("flying particles (%)")
         ax.set_ylim(bottom=0.0)
@@ -354,16 +439,22 @@ def plot_flight(run, result, out_dir):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--out-dir", default=str(OUTPUT_DIR))
     parser.add_argument("--save-steps", type=int, default=1)
-    parser.add_argument("--detachment", choices=("free-fall", "curvature"),
-                        default=SETTINGS["detachment"])
+    parser.add_argument(
+        "--detachment",
+        choices=("free-fall", "curvature"),
+        default=SETTINGS["detachment"],
+    )
     from cli_args import add_particles_per_cell_argument
+
     add_particles_per_cell_argument(parser)
     args = parser.parse_args()
     import matplotlib
+
     matplotlib.use("Agg")
     if args.save_steps < 1:
         parser.error("--save-steps must be positive")
@@ -371,9 +462,12 @@ def main():
     if args.particles_per_cell is not None:
         settings["released_particles_per_cell"] = args.particles_per_cell
     run = run_simulation(settings, args.save_steps)
-    result = analyse(run, settings["friction_coefficient"],
-                     coulomb=settings["friction_model"] == "coulomb",
-                     terminal_velocity=settings["flight_terminal_velocity"])
+    result = analyse(
+        run,
+        settings["friction_coefficient"],
+        coulomb=settings["friction_model"] == "coulomb",
+        terminal_velocity=settings["flight_terminal_velocity"],
+    )
     pics = pathlib.Path(args.out_dir) / "pics"
     plot_snapshots(run, result, pics)
     plot_flight(run, result, pics)

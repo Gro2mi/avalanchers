@@ -70,6 +70,7 @@ CALIBRATION_PARAMETER_DEFAULTS = {
     "enable_weak_pressure": False,
     "detachment": "none",
     "enable_grid_occupied": False,
+    "enable_timestep_data": False,
     "flight_terminal_velocity": 40.0,
     "enable_forest": True,
     "forest_drag_coefficient": 1.0,
@@ -172,7 +173,15 @@ _ENUM_ALIASES = {
 
 # integer ids that do not follow the alias order (friction model 4 is a stub)
 _ENUM_INDICES = {
-    "friction_model": ["coulomb", "voellmy", "voellmy-min-shear", "samosat", None, "mu-i", "k-epsilon"],
+    "friction_model": [
+        "coulomb",
+        "voellmy",
+        "voellmy-min-shear",
+        "samosat",
+        None,
+        "mu-i",
+        "k-epsilon",
+    ],
 }
 
 
@@ -221,12 +230,16 @@ def evaluation_metrics(evaluation):
         metrics missing from a dict input are ``None``.
     """
     return {
-        name: (evaluation.get(name) if isinstance(evaluation, dict) else evaluation[name])
+        name: (
+            evaluation.get(name) if isinstance(evaluation, dict) else evaluation[name]
+        )
         for name in EVALUATION_METRICS
     }
 
 
-def export_calibration_parameters(settings, path, run_name=None, append=True, evaluation=None):
+def export_calibration_parameters(
+    settings, path, run_name=None, append=True, evaluation=None
+):
     """Export the parameters and results of a calibration run to a parquet file.
 
     Each settings dictionary (the same schema as :meth:`PySimulation.create`)
@@ -265,7 +278,11 @@ def export_calibration_parameters(settings, path, run_name=None, append=True, ev
 
     configs = [settings] if isinstance(settings, dict) else list(settings)
     if run_name is None:
-        start = len(pd.read_parquet(path, columns=["run_name"])) if append and os.path.exists(path) else 0
+        start = (
+            len(pd.read_parquet(path, columns=["run_name"]))
+            if append and os.path.exists(path)
+            else 0
+        )
         run_names = [f"run_{start + i + 1}" for i in range(len(configs))]
     elif isinstance(run_name, str):
         run_names = [run_name]
@@ -357,7 +374,6 @@ def plot3d(
     data[dem_mask] = np.nan
     data[data < threshold_value] = np.nan
 
-
     if blur_passes > 0:
         data = blur_nan_grid(data, passes=blur_passes)
 
@@ -387,7 +403,7 @@ def plot3d(
     )
     if particles:
         # add particles
-        
+
         positions = sim.particles_position.copy()
         positions[:, 2] *= 1.3
         poly = pv.PolyData(positions)
@@ -405,7 +421,7 @@ def plot3d(
 
 def plot_dem(sim, ax, dark=True):
     import_plt()
-    xx, yy, dem, dem_mask = create_mesh(sim)    
+    xx, yy, dem, dem_mask = create_mesh(sim)
     ls = LightSource(azdeg=315, altdeg=45)
 
     ax.imshow(
@@ -425,7 +441,8 @@ def plot_dem(sim, ax, dark=True):
 def _dem_contours(ax, xx, yy, dem, label_size=14):
     """Minor (100 m) and labelled major (500 m) elevation contours."""
     ax.contour(
-        xx, yy,
+        xx,
+        yy,
         dem,
         levels=np.arange(0, 5000, 100),
         colors="grey",
@@ -433,7 +450,8 @@ def _dem_contours(ax, xx, yy, dem, label_size=14):
         alpha=0.65,
     )
     cs = ax.contour(
-        xx, yy,
+        xx,
+        yy,
         dem,
         levels=np.arange(0, 5000, 500),
         colors="black",
@@ -492,7 +510,15 @@ def import_plt():
             "Install it using: pip install 'avalanchers[viz]'"
         )
 
-def plot2d(sim, parameter, title="Avalanche Simulation", threshold_value=1e-3, particles=False, roi=False): 
+
+def plot2d(
+    sim,
+    parameter,
+    title="Avalanche Simulation",
+    threshold_value=1e-3,
+    particles=False,
+    roi=False,
+):
     import_plt()
     fig, ax = plt.subplots(figsize=(10, 8))
     ax, surf, x, y = ax2d(ax, sim, parameter, title, threshold_value)
@@ -505,18 +531,26 @@ def plot2d(sim, parameter, title="Avalanche Simulation", threshold_value=1e-3, p
         velocities = sim.particles_velocity.copy()
         speed = np.linalg.norm(velocities, axis=1)
         mask = speed > 0
-        ax.scatter(positions[mask, 0], positions[mask, 1], c=speed[mask], s=2, alpha=0.7, cmap='Blues')
+        ax.scatter(
+            positions[mask, 0],
+            positions[mask, 1],
+            c=speed[mask],
+            s=2,
+            alpha=0.7,
+            cmap="Blues",
+        )
     if roi:
-        ax.contour(x, y, sim.roi, levels=[0.99], colors='red')
+        ax.contour(x, y, sim.roi, levels=[0.99], colors="red")
         ax.legend(
             handles=[
                 plt.Line2D([0], [0], color="cyan", lw=2, label="Release Areas"),
-                plt.Line2D([0], [0], color="red", lw=2, label="Mapped Outline")
+                plt.Line2D([0], [0], color="red", lw=2, label="Mapped Outline"),
             ]
         )
-    if not is_jupyter():    
+    if not is_jupyter():
         plt.show()
     return fig, ax, x, y
+
 
 def ax2d(ax, sim, parameter, title="Avalanche Simulation", threshold_value=1e-3):
     import_plt()
@@ -525,24 +559,34 @@ def ax2d(ax, sim, parameter, title="Avalanche Simulation", threshold_value=1e-3)
     x, y, _, dem_mask = plot_dem(sim, ax, dark=False)
     data[dem_mask] = np.nan
     data[data < threshold_value] = np.nan
-    surf = ax.contourf(x, y, data, cmap='magma')
-    ax.contour(x, y, sim.release_areas.astype(np.float32), colors='cyan', linewidths=1, alpha=0.3)
+    surf = ax.contourf(x, y, data, cmap="magma")
+    ax.contour(
+        x,
+        y,
+        sim.release_areas.astype(np.float32),
+        colors="cyan",
+        linewidths=1,
+        alpha=0.3,
+    )
     ax.legend(
-        handles=[plt.Line2D([0], [0], color="cyan", lw=1, alpha=0.8, label="Release Areas")],
+        handles=[
+            plt.Line2D([0], [0], color="cyan", lw=1, alpha=0.8, label="Release Areas")
+        ],
     )
     ax.set(title=title)
     return ax, surf, x, y
 
+
 def plot_overview(sim, threshold_value=1e-3):
     # Setup parameters, titles, and distinct colormaps
-    params = ['peak_velocity', 'peak_flow_thickness']
-    colormaps = ['magma', 'viridis']
-    
+    params = ["peak_velocity", "peak_flow_thickness"]
+    colormaps = ["magma", "viridis"]
+
     import_plt()
 
     # Create a figure with 3 subplots
     fig, axes = plt.subplots(1, 2, figsize=(15, 7))
-    
+
     for i, (param, cmap) in enumerate(zip(params, colormaps)):
         ax = axes[i]
         ax.set_aspect("equal")
@@ -556,10 +600,10 @@ def plot_overview(sim, threshold_value=1e-3):
 
         # Apply thresholds
         data[data < threshold_value] = np.nan
-            
+
         if param == "cell_count":
             data = np.log10(data)
-        
+
         # 3. Plot Simulation Results
         surf = ax.contourf(x, y, data, cmap=cmap)
 
@@ -660,7 +704,8 @@ def plot_scenario(
     if threshold_value is None:
         threshold_value = (
             float(ds["peak_flow_thickness_threshold"].isel(run=run))
-            if parameter == "peak_flow_thickness" and "peak_flow_thickness_threshold" in ds
+            if parameter == "peak_flow_thickness"
+            and "peak_flow_thickness_threshold" in ds
             else 1e-3
         )
     data[~np.isfinite(np.asarray(dem, dtype=np.float32))] = np.nan
@@ -670,19 +715,30 @@ def plot_scenario(
     xx, yy = plot_dem_geo(ax, x, y, dem, label_size=contour_label_size)
     surf = None
     if np.isfinite(data).any():
-        surf = ax.contourf(xx, yy, data, cmap=cmap, levels=levels, extend="max" if levels is not None else "neither")
+        surf = ax.contourf(
+            xx,
+            yy,
+            data,
+            cmap=cmap,
+            levels=levels,
+            extend="max" if levels is not None else "neither",
+        )
 
     handles = []
     if release_area and "release_area" in ds:
         mask = (np.nan_to_num(ds["release_area"].values) > 0).astype(np.float32)
         if mask.any():
             ax.contour(xx, yy, mask, levels=[0.5], colors="cyan", linewidths=1)
-            handles.append(plt.Line2D([0], [0], color="cyan", lw=1, label="Release area"))
+            handles.append(
+                plt.Line2D([0], [0], color="cyan", lw=1, label="Release area")
+            )
     if outline and "outline" in ds:
         mask = (ds["outline"].values > 0).astype(np.float32)
         if mask.any():
             ax.contour(xx, yy, mask, levels=[0.5], colors="red", linewidths=1.2)
-            handles.append(plt.Line2D([0], [0], color="red", lw=1.2, label="Mapped outline"))
+            handles.append(
+                plt.Line2D([0], [0], color="red", lw=1.2, label="Mapped outline")
+            )
     if handles:
         ax.legend(handles=handles, loc="lower right", fontsize="small")
 
@@ -692,7 +748,9 @@ def plot_scenario(
         cbar = ax.figure.colorbar(surf, ax=ax, shrink=0.8)
         cbar.set_label(f"{name} [{units}]" if units else name)
     ax.set(
-        title=title if title is not None else f"{scenario.site.split('_')[0]}, run {run}",
+        title=title
+        if title is not None
+        else f"{scenario.site.split('_')[0]}, run {run}",
         xlim=(x.min(), x.max()),
         ylim=(y.min(), y.max()),
     )
@@ -724,7 +782,13 @@ def calculate_dice(model_a, model_b):
     return (2.0 * intersection) / total_area
 
 
-def plot_comparison_binary(sim, parameter, reference_array, threshold_value=1, title="Avalanche Simulation Comparison"):
+def plot_comparison_binary(
+    sim,
+    parameter,
+    reference_array,
+    threshold_value=1,
+    title="Avalanche Simulation Comparison",
+):
     import_plt()
     data = getattr(sim, parameter).astype(np.float32)
     fig, ax = plt.subplots(figsize=(10, 8))
@@ -755,7 +819,10 @@ def plot_comparison_binary(sim, parameter, reference_array, threshold_value=1, t
     print(f"Dice coefficient: {dice:.4f}")
     return fig, ax
 
-def plot_comparison(sim, parameter, reference_array, title="Avalanche Simulation Comparison"):
+
+def plot_comparison(
+    sim, parameter, reference_array, title="Avalanche Simulation Comparison"
+):
     import_plt()
     data = getattr(sim, parameter).astype(np.float32)
     fig, ax = plt.subplots(figsize=(10, 8))

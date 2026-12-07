@@ -256,6 +256,18 @@ pub enum BufferName {
     ParticleBinRank,
     /// particle indices ordered by sort bin
     SortedParticleIndex,
+    /// scratch copy of the particles in sorted order (reorder_particles.wgsl)
+    ParticlesReorder,
+    /// per 16x16-cell tile: holds particles this step (first half), held
+    /// them in the last step (second half), see active_tiles.wgsl
+    TileFlags,
+    /// indices of the active tiles of the step
+    ActiveTiles,
+    /// indirect dispatch arguments of the active-tile passes: x = number of
+    /// active tiles, y = z = 1
+    ActiveTileArgs,
+    /// resolved timestamp queries of the pass profiler
+    GpuTimestamps,
 
     TestOutput,
 }
@@ -319,6 +331,11 @@ impl BufferName {
             BufferName::SortBins => "sort_bins",
             BufferName::ParticleBinRank => "particle_bin_rank",
             BufferName::SortedParticleIndex => "sorted_particle_index",
+            BufferName::ParticlesReorder => "particles_reorder",
+            BufferName::TileFlags => "tile_flags",
+            BufferName::ActiveTiles => "active_tiles",
+            BufferName::ActiveTileArgs => "active_tile_args",
+            BufferName::GpuTimestamps => "gpu_timestamps",
             BufferName::ParticlesPositionRelax => "particles_position_relax",
         }
     }
@@ -391,6 +408,11 @@ impl std::str::FromStr for BufferName {
             "sort_bins" => Ok(BufferName::SortBins),
             "particle_bin_rank" => Ok(BufferName::ParticleBinRank),
             "sorted_particle_index" => Ok(BufferName::SortedParticleIndex),
+            "particles_reorder" => Ok(BufferName::ParticlesReorder),
+            "tile_flags" => Ok(BufferName::TileFlags),
+            "active_tiles" => Ok(BufferName::ActiveTiles),
+            "active_tile_args" => Ok(BufferName::ActiveTileArgs),
+            "gpu_timestamps" => Ok(BufferName::GpuTimestamps),
             "particles_position_relax" => Ok(BufferName::ParticlesPositionRelax),
             _ => Err(format!("Unknown buffer name: {}", name)),
         }
@@ -409,6 +431,9 @@ pub enum TextureName {
     /// x = b / J_ref (basal topography normal to the reference surface),
     /// y = cos(beta) between bed and reference surface normals
     BasalTopography,
+    /// DAMPM global model: x = friction coefficient, y = drag coefficient per
+    /// cell, NaN where the settings apply ([`crate::settings::SimFlags::FRICTION_MAP`])
+    FrictionMap,
 }
 
 impl TextureName {
@@ -419,6 +444,7 @@ impl TextureName {
             TextureName::Curvature => "curvature",
             TextureName::DemReference => "dem_reference",
             TextureName::BasalTopography => "basal_topography",
+            TextureName::FrictionMap => "friction_map",
         }
     }
 }
@@ -438,6 +464,7 @@ impl std::str::FromStr for TextureName {
             "curvature" => Ok(TextureName::Curvature),
             "dem_reference" => Ok(TextureName::DemReference),
             "basal_topography" => Ok(TextureName::BasalTopography),
+            "friction_map" => Ok(TextureName::FrictionMap),
             _ => Err(format!("Unknown texture name: {}", name)),
         }
     }
@@ -927,6 +954,7 @@ pub fn create_buffers_and_texture_descriptions(
     has_float32_filterable: bool,
     grid_occupied: bool,
     forest: bool,
+    friction_map: bool,
 ) -> Result<GpuResources> {
     let mut gpu_resources = GpuResources::default();
     let filter_mode = if has_float32_filterable {
@@ -993,6 +1021,22 @@ pub fn create_buffers_and_texture_descriptions(
         texture_size,
         TextureFormat::Rgba32Float,
         texture_usage_default,
+    );
+    // optional (SimFlags::FRICTION_MAP): mu and xi per cell; one texel without
+    gpu_resources.add_texture(
+        device,
+        TextureName::FrictionMap,
+        if friction_map {
+            texture_size
+        } else {
+            Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            }
+        },
+        TextureFormat::Rg32Float,
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
     );
     gpu_resources.add_buffer(
         device,
@@ -1273,6 +1317,7 @@ mod tests {
             (TextureName::Curvature, "curvature"),
             (TextureName::DemReference, "dem_reference"),
             (TextureName::BasalTopography, "basal_topography"),
+            (TextureName::FrictionMap, "friction_map"),
         ];
 
         for (name, expected) in cases {

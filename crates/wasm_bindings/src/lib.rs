@@ -558,6 +558,8 @@ impl WasmSimulation {
         }
     }
 
+    /// Trajectory of the tracked particle; recorded only with the
+    /// `enable_timestep_data` setting (default false), fails otherwise.
     #[wasm_bindgen]
     pub async fn get_timestep_data(&mut self) -> Result<WasmTimestepData, JsValue> {
         let data = self.inner.fetch_timestep_data().await.map_err(to_js_err)?;

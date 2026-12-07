@@ -1,0 +1,492 @@
+{
+  "zarr_format": 3,
+  "node_type": "array",
+  "shape": [
+    1024,
+    128
+  ],
+  "data_type": "float64",
+  "chunk_grid": {
+    "name": "regular",
+    "configuration": {
+      "chunk_shape": [
+        256,
+        128
+      ]
+    }
+  },
+  "chunk_key_encoding": {
+    "name": "default",
+    "configuration": {
+      "separator": "/"
+    }
+  },
+  "fill_value": "NaN",
+  "codecs": [
+    {
+      "name": "bytes",
+      "configuration": {
+        "endian": "little"
+      }
+    },
+    {
+      "name": "blosc",
+      "configuration": {
+        "cname": "zstd",
+        "clevel": 3,
+        "shuffle": "shuffle",
+        "typesize": 8,
+        "blocksize": 0
+      }
+    }
+  ],
+  "attributes": {
+    "long_name": "Scalar values of every run",
+    "description": "Column i is described by entry i of the 'values' attribute: its name, the data_type to read it as (NaN in a uint32 column is 4294967295, no data) and the attributes of the variable",
+    "values": [
+      {
+        "name": "release_volume_m3",
+        "data_type": "float32",
+        "long_name": "Release volume",
+        "units": "m3"
+      },
+      {
+        "name": "travel_length_2d",
+        "data_type": "float32",
+        "long_name": "2D travel length",
+        "units": "m",
+        "description": "Horizontal length of the path of the center of mass"
+      },
+      {
+        "name": "travel_length_3d",
+        "data_type": "float32",
+        "long_name": "3D travel length",
+        "units": "m",
+        "description": "Three-dimensional length of the path of the center of mass"
+      },
+      {
+        "name": "travel_vertical_drop",
+        "data_type": "float32",
+        "long_name": "Center-of-mass vertical drop",
+        "units": "m",
+        "description": "First minus last valid center-of-mass elevation; negative for a net rise"
+      },
+      {
+        "name": "travel_angle",
+        "data_type": "float32",
+        "long_name": "Travel angle",
+        "units": "degrees",
+        "description": "Angle of the path of the center of mass"
+      },
+      {
+        "name": "final_timestep",
+        "data_type": "uint32",
+        "long_name": "Last simulated timestep",
+        "units": "1"
+      },
+      {
+        "name": "simulated_time",
+        "data_type": "float32",
+        "long_name": "Simulated duration",
+        "units": "s"
+      },
+      {
+        "name": "number_particles",
+        "data_type": "uint32",
+        "long_name": "Number of particles",
+        "units": "1"
+      },
+      {
+        "name": "stop_flags",
+        "data_type": "uint32",
+        "long_name": "Simulation status when the run stopped",
+        "flag_masks": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          32,
+          134217728,
+          268435456,
+          536870912,
+          1073741824,
+          2147483648
+        ],
+        "flag_meanings": "out_of_bounds cfl_exceeded is_nan particle_out_of_dem_data unphysical_speed quantization_overflow low_momentum at_rest no_new_cells all_particles_stopped sim_stopped"
+      },
+      {
+        "name": "created_at",
+        "data_type": "float64",
+        "long_name": "Time the run was saved",
+        "units": "seconds since 1970-01-01T00:00:00Z"
+      },
+      {
+        "name": "software_version",
+        "data_type": "uint32",
+        "long_name": "Index into the software_versions attribute of the scenario",
+        "units": "1"
+      },
+      {
+        "name": "run_label",
+        "data_type": "uint32",
+        "long_name": "Index into the run_labels attribute of the scenario",
+        "units": "1"
+      },
+      {
+        "name": "max_steps",
+        "data_type": "uint32",
+        "long_name": "max steps"
+      },
+      {
+        "name": "sim_model",
+        "data_type": "uint32",
+        "long_name": "sim model",
+        "flag_values": [
+          0,
+          1,
+          2,
+          3,
+          4
+        ],
+        "flag_meanings": "dampm_terrain_following dampm_curvilinear mpm_dac sliding_block dampm_global"
+      },
+      {
+        "name": "friction_model",
+        "data_type": "uint32",
+        "long_name": "friction model",
+        "flag_values": [
+          0,
+          1,
+          2,
+          3,
+          5,
+          6
+        ],
+        "flag_meanings": "coulomb voellmy voellmy_min_shear samos_at mu_i k_epsilon"
+      },
+      {
+        "name": "released_particles_per_cell",
+        "data_type": "uint32",
+        "long_name": "released particles per cell"
+      },
+      {
+        "name": "grid_shape_x",
+        "data_type": "uint32",
+        "long_name": "grid shape x"
+      },
+      {
+        "name": "grid_shape_y",
+        "data_type": "uint32",
+        "long_name": "grid shape y"
+      },
+      {
+        "name": "world_size_x",
+        "data_type": "float32",
+        "long_name": "world size x",
+        "units": "m"
+      },
+      {
+        "name": "world_size_y",
+        "data_type": "float32",
+        "long_name": "world size y",
+        "units": "m"
+      },
+      {
+        "name": "density",
+        "data_type": "float32",
+        "long_name": "density",
+        "units": "kg/m3"
+      },
+      {
+        "name": "release_thickness",
+        "data_type": "float32",
+        "long_name": "release thickness",
+        "units": "m"
+      },
+      {
+        "name": "friction_coefficient",
+        "data_type": "float32",
+        "long_name": "friction coefficient"
+      },
+      {
+        "name": "drag_coefficient",
+        "data_type": "float32",
+        "long_name": "drag coefficient",
+        "units": "m/s2"
+      },
+      {
+        "name": "n0",
+        "data_type": "float32",
+        "long_name": "n0"
+      },
+      {
+        "name": "i0",
+        "data_type": "float32",
+        "long_name": "i0"
+      },
+      {
+        "name": "mu0",
+        "data_type": "float32",
+        "long_name": "mu0"
+      },
+      {
+        "name": "mu2",
+        "data_type": "float32",
+        "long_name": "mu2"
+      },
+      {
+        "name": "grain_diameter",
+        "data_type": "float32",
+        "long_name": "grain diameter",
+        "units": "m"
+      },
+      {
+        "name": "internal_friction_angle",
+        "data_type": "float32",
+        "long_name": "internal friction angle",
+        "units": "degrees"
+      },
+      {
+        "name": "basal_friction_angle",
+        "data_type": "float32",
+        "long_name": "basal friction angle",
+        "units": "degrees"
+      },
+      {
+        "name": "cfl",
+        "data_type": "float32",
+        "long_name": "cfl"
+      },
+      {
+        "name": "cell_size",
+        "data_type": "float32",
+        "long_name": "cell size",
+        "units": "m"
+      },
+      {
+        "name": "min_slope_angle",
+        "data_type": "float32",
+        "long_name": "min slope angle",
+        "units": "degrees"
+      },
+      {
+        "name": "max_slope_angle",
+        "data_type": "float32",
+        "long_name": "max slope angle",
+        "units": "degrees"
+      },
+      {
+        "name": "release_min_elevation",
+        "data_type": "float32",
+        "long_name": "release min elevation",
+        "units": "m"
+      },
+      {
+        "name": "velocity_threshold",
+        "data_type": "float32",
+        "long_name": "velocity threshold",
+        "units": "m/s"
+      },
+      {
+        "name": "roughness_threshold",
+        "data_type": "float32",
+        "long_name": "roughness threshold"
+      },
+      {
+        "name": "flags",
+        "data_type": "uint32",
+        "long_name": "flags",
+        "flag_masks": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          32,
+          128
+        ],
+        "flag_meanings": "curvature particle_interaction earth_pressure_coefficient entrainment center_of_mass_biggest_blob weak_pressure detachment"
+      },
+      {
+        "name": "release_max_elevation",
+        "data_type": "float32",
+        "long_name": "release max elevation",
+        "units": "m"
+      },
+      {
+        "name": "peak_flow_thickness_threshold",
+        "data_type": "float32",
+        "long_name": "peak flow thickness threshold",
+        "units": "m"
+      },
+      {
+        "name": "constitutive_model",
+        "data_type": "uint32",
+        "long_name": "constitutive model",
+        "flag_values": [
+          0,
+          1
+        ],
+        "flag_meanings": "drucker_prager mu_i"
+      },
+      {
+        "name": "shear_modulus",
+        "data_type": "float32",
+        "long_name": "shear modulus",
+        "units": "Pa"
+      },
+      {
+        "name": "hardening_modulus",
+        "data_type": "float32",
+        "long_name": "hardening modulus",
+        "units": "Pa"
+      },
+      {
+        "name": "bulk_modulus",
+        "data_type": "float32",
+        "long_name": "bulk modulus",
+        "units": "Pa"
+      },
+      {
+        "name": "compaction_pressure",
+        "data_type": "float32",
+        "long_name": "compaction pressure",
+        "units": "Pa"
+      },
+      {
+        "name": "momentum_stop_fraction",
+        "data_type": "float32",
+        "long_name": "momentum stop fraction"
+      },
+      {
+        "name": "no_new_cells_travel",
+        "data_type": "float32",
+        "long_name": "no new cells travel"
+      },
+      {
+        "name": "reference_surface_length",
+        "data_type": "float32",
+        "long_name": "reference surface length",
+        "units": "m"
+      },
+      {
+        "name": "release_swe",
+        "data_type": "float32",
+        "long_name": "release swe",
+        "units": "kg/m2"
+      },
+      {
+        "name": "flight_terminal_velocity",
+        "data_type": "float32",
+        "long_name": "flight terminal velocity",
+        "units": "m/s"
+      },
+      {
+        "name": "forest_drag_coefficient",
+        "data_type": "float32",
+        "long_name": "forest drag coefficient"
+      },
+      {
+        "name": "forest_trunk_diameter",
+        "data_type": "float32",
+        "long_name": "forest trunk diameter",
+        "units": "m"
+      },
+      {
+        "name": "forest_crown_diameter",
+        "data_type": "float32",
+        "long_name": "forest crown diameter",
+        "units": "m"
+      },
+      {
+        "name": "forest_tree_height",
+        "data_type": "float32",
+        "long_name": "forest tree height",
+        "units": "m"
+      },
+      {
+        "name": "forest_modulus_of_rupture",
+        "data_type": "float32",
+        "long_name": "forest modulus of rupture",
+        "units": "Pa"
+      },
+      {
+        "name": "forest_decay_coefficient",
+        "data_type": "float32",
+        "long_name": "forest decay coefficient",
+        "units": "m/s"
+      },
+      {
+        "name": "forest_release_max_cover",
+        "data_type": "float32",
+        "long_name": "forest release max cover"
+      },
+      {
+        "name": "erosion_energy",
+        "data_type": "float32",
+        "long_name": "erosion energy",
+        "units": "J/kg"
+      },
+      {
+        "name": "entrainment_density",
+        "data_type": "float32",
+        "long_name": "entrainment density",
+        "units": "kg/m3"
+      },
+      {
+        "name": "entrainment_thickness",
+        "data_type": "float32",
+        "long_name": "entrainment thickness",
+        "units": "m"
+      },
+      {
+        "name": "entrainment_model",
+        "data_type": "uint32",
+        "long_name": "entrainment model",
+        "flag_values": [
+          0,
+          1,
+          2
+        ],
+        "flag_meanings": "erosion_energy excess_shear_stress velocity_proportional"
+      },
+      {
+        "name": "critical_shear_stress",
+        "data_type": "float32",
+        "long_name": "critical shear stress",
+        "units": "Pa"
+      },
+      {
+        "name": "shear_erosion_coefficient",
+        "data_type": "float32",
+        "long_name": "shear erosion coefficient",
+        "units": "s/m"
+      },
+      {
+        "name": "entrainment_velocity_coefficient",
+        "data_type": "float32",
+        "long_name": "entrainment velocity coefficient"
+      },
+      {
+        "name": "k_epsilon_c_mu",
+        "data_type": "float32",
+        "long_name": "k epsilon c mu"
+      },
+      {
+        "name": "k_epsilon_contact_production",
+        "data_type": "float32",
+        "long_name": "k epsilon contact production"
+      }
+    ],
+    "_zarrs": {
+      "description": "This array was created with zarrs",
+      "repository": "https://github.com/zarrs/zarrs",
+      "version": "0.23.14"
+    }
+  },
+  "dimension_names": [
+    "run",
+    "value"
+  ]
+}

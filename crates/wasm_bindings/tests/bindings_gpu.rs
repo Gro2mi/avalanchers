@@ -65,6 +65,8 @@ async fn simulation_getters_and_timestep_data_are_available_after_run() {
     sim.set_release_areas(&release_areas)
         .await
         .expect("release areas should be set");
+    sim.update_settings(settings(&[("enable_timestep_data", JsValue::TRUE)]))
+        .expect("the trajectory record should be enabled");
     sim.run().await.expect("simulation should run");
     sim.fetch_results()
         .await

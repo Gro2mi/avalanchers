@@ -5,6 +5,68 @@ All notable changes to this project might be documented in this file.
 ## [Unreleased]
 
 ### Added
+- Background saves: `PySimulation.save_in_background(path, label)` (Rust
+  `Simulation::save_labeled_in_background`) reads the results from the GPU and returns, so the next
+  run can start while the store is written. It returns a `PyPendingSave` with `store`, `site` and
+  `scenario`; `done()` checks and `result()` waits for the dict `save` returns (and raises if the
+  save failed). Four writer threads write runs of different sites side by side and the runs of one
+  site in the order they were queued; up to two runs per thread wait, then the call waits too.
+  `PySimulation.wait_for_saves()` waits for all of them, and dropping the simulation does as well.
+  The writer is `data_processor::background_writer::BackgroundWriter`.
+- Active tiles for the DAMPM global model (`enable_active_tiles`, default true; CLI
+  `--enable-active-tiles`): the grid reset, grid physics and center-of-mass partials run only on
+  the 16x16 tiles that hold particles. Each step rebuilds the tile list (`active_tiles.wgsl`:
+  particles mark their tiles, de-duplicated per workgroup, then a compaction pass), and the tiled
+  passes are dispatched indirectly over it. The results are bit for bit those of the whole grid.
+  On an Iris Xe a 25-run Brienz batch takes 2.6 instead of 4.5 ms per step: the grid reset dropped
+  from 1.16 to 0.20 ms and the grid physics from 1.29 to 0.38 ms. Benchmark 2 (1000 runs) went from
+  4.2 to 2.2 min and Benchmark 1 from 23 to 18 s. The device now requests up to 16 storage buffers
+  per stage; GPUs with fewer than 15 keep the whole-grid passes.
+- Less host overhead per run, mainly for ensembles of many runs:
+  - Preparing a run keeps the per-step record buffers (`CenterOfMass`, `TimestepData`) of the
+    previous run of the same `max_steps` and resets only the slots that run wrote, instead of
+    allocating and uploading them anew (320 MB at `max_steps = 1_000_000`, 260 to 380 ms per run on
+    an Iris Xe, now about 5 ms).
+  - The run loop submits the next chunk of `batch_compute_steps` before it reads back the
+    `SimInfo` of the previous one, so the GPU keeps working while the CPU waits and encodes. Steps
+    queued behind the stop do nothing, as before for the rest of the chunk in which a run stops.
+    With `profile_gpu_passes` every chunk is still read back before the next.
+  - The particle states are read back for the end-of-run warnings only when warnings are logged.
+  - The per-step trajectory record (`timestep_data`, a development aid) is off by default:
+    `enable_timestep_data` (CLI `--enable-timestep-data`, flag bit 12) turns it on. Without it the
+    `TimestepData` buffer holds a single slot instead of `3 * max_steps` records of 96 bytes,
+    the shaders skip the write, `timestep_data` raises and `fetch_results` leaves it out. The web
+    frontend plots the trajectory only when it was recorded.
+  - The Brienz benchmarks cap `max_steps` at 10,000 instead of 1,000,000; `max_time` ends their
+    runs after about 1300 (5 m) or 5000 (1 m) steps.
+
+  A one-run Brienz batch (5 m, 80 s) on an Iris Xe went from 1.0 to 0.39 s.
+- The tile-sorted P2G (GPUs without float atomics) flushes only the node box of each workgroup's
+  particles instead of all 31 x 31 shared tile slots: about 100 instead of 961 slots per workgroup,
+  1.25 to 1.03 ms per step for a 25-run Brienz batch on an Iris Xe. The grids are unchanged.
+  The 3D kernel deposits and flushes the z momentum in the same pass over the stencil and the box as
+  mass and xy momentum, so the weights are evaluated once (about 5 % less P2G time).
+- `profile_gpu_passes` setting (CLI `--profile-gpu-passes`): GPU time per pass from timestamp
+  queries, as `PySimulation.gpu_pass_times` and a table in the run log.
+- Friction maps for the DAMPM global model: `PySimulation.set_friction_map(friction_coefficient,
+  drag_coefficient)` (Rust `Simulation::set_friction_map`) sets mu and xi per cell, replacing the
+  `friction_coefficient` and `drag_coefficient` settings where a cell holds a value (NaN cells keep
+  them). Stored as an `Rg32Float` texture (`TextureName::FrictionMap`, flag `FRICTION_MAP`, 1 << 11)
+  read by the grid physics and the landing friction of detached particles; the other models reject a
+  map. Changing the values keeps a stored initial state, so parameter sets can run side by side.
+  `basal_friction_acceleration` in `friction.wgsl` takes the parameters as an argument.
+- `validation/brienz_benchmark2.py` runs the ensemble in batches by default: `--batch-size` runs
+  (25) as tiles of one grid, separated by gutters of missing DEM data and with their own mu and xi
+  from the friction map, which shares the fixed per-step GPU overhead between them. `--sequential`
+  keeps one run at a time.
+- `max_time` setting (CLI `--max-time`): the simulated time in s at which a run ends, with stop
+  flag `MAX_TIME` (1 << 26). The last time step is shortened to land on it (within two steps of the
+  end the rest is split in halves, so the final step is never a tiny remainder), so a run ends at
+  exactly `max_time` with every model. 0, the default, disables it; runs without it keep their
+  settings hash.
+- `validation/brienz_benchmark1.py` and `validation/brienz_benchmark2.py` recreate the performance
+  benchmarks of Kammholz et al. (Sec. 3.3.3) on the 2023 Brienz/Brinzauls rockslide: one run at 1 m
+  and 1000 Voellmy runs at 5 m, with the inputs of the Slab-Pro examples downloaded on first use.
 - `k-epsilon` friction model (id 6, aliases `k-eps`, `keps`, `kepsilon`): a one-equation k-ε closure
   of the basal stress, tau_b = mu sigma_b + rho c_mu^(1/2) k, with the depth-averaged turbulent
   kinetic energy k in local equilibrium of production by the basal shear work and dissipation
@@ -71,6 +133,74 @@ All notable changes to this project might be documented in this file.
   changed with `update_settings` affect run again.
 
 ### Changed
+- Fewer and cheaper passes per step of the DAMPM global model on the integer-atomic grid, with
+  bit-identical results. Benchmark 2 (1000 runs) on an RTX 2080 takes 18.0 instead of about 20 s
+  (about -13 % batch time in alternating A/B runs, from the four changes below):
+  - The grid physics loads the neighbourhood of a node up front (`load_neighbourhood` in
+    `grid_physics_terrain_following.wgsl`: the nine node masses, the bed normals of the four
+    neighbours, the curvature and the previous peaks) instead of one load after another, so the
+    memory waits overlap (-4.7 % batch time). The flow thickness of the node comes from its own
+    mass and bed normal instead of a second load.
+  - Every 4th particle sort (every 100 steps) also moves the particle data into the sorted order
+    (`reorder_particles.wgsl`: a gather into one packed scratch buffer, `ParticlesReorder`, and a
+    copy back), so neighbouring threads of P2G and G2P read neighbouring particles (-4 % P2G and
+    G2P time). Particle buffers therefore change order during a run; the reorder is off when
+    `enable_timestep_data` tracks a particle by its index.
+  - Without the center of mass, G2P marks the active tiles of the next step (`g2p_3d_mark`) and
+    the next step's `build_active_tiles_update` runs `update_sim_info` in its first invocation:
+    two dispatches fewer per step. The last step of a chunk still ends with `update_sim_info`, and
+    a restore, particle initialization or a write to `ParticlesPosition` marks the tiles in a
+    separate pass again. The shared code moved to the modules `tile_marking.wgsl` and
+    `advance_sim_info.wgsl`.
+  - The grid reset clears the grid forces only for MPMDAC and the weak pressure pass, which alone
+    deposit them (`SIM_FLAG_WEAK_PRESSURE` in `sim_settings.wgsl`); -30 % reset time.
+- The live viewer drapes orthophotos up to 8192 px per side instead of 4096 (or the GPU's texture
+  limit, if lower), so DEMs up to about 2 km across get native SWISSIMAGE / basemap.at resolution.
+  It keeps two orthophotos in memory instead of four, so the cache holds at most 512 MB of RGBA
+  (was 256 MB). `fetch_orthophoto` loads up to 2500 tiles instead of 1024 before it falls back to
+  a coarser zoom, so 8192 px images use zoom-19 tiles; building one holds up to about 640 MB of
+  decoded tiles.
+- The no-new-cells stop criterion keeps a running sum of the rolling window instead of summing every
+  slot in a single GPU thread each step, so its cost no longer grows with the window length (an
+  8000-step window took 2.7 instead of 0.9 ms per step on the 5 m Brienz case). `no_new_cells_travel`
+  of 0 or below now disables the criterion (CLI `--no-new-cells-travel 0`).
+- Store format **0.3.0**: the scalars of a run (results, provenance and every setting) are one
+  row of a `run_values` (run, value) float64 array instead of one array each. Its attribute
+  `values` names each column with the data type and attributes to read it as.
+  `AvalanchersScenario.dataset` unpacks it, so readers still see `ds["friction_coefficient"]`,
+  `ds["run_label"]` and the rest with their former data types; `AvalanchersScenario.run_value(name)`
+  reads one value. A saved run is now about 30 files instead of about 160, which took a save on
+  a network filesystem (BeeGFS) from about 70 s to a few seconds. New runs are saved only to 0.3.0
+  stores; 0.2.0 stores are still read (Python, as inputs in the settings and in the browser).
+- A save locks only its site (`<store>.zarr.locks/<site>.lock`) instead of the whole store, so
+  processes and threads that save different sites no longer wait for each other. Creating or
+  checking the root of a store still takes `<store>.zarr.lock`.
+- Store format 0.4.0 (work in progress), fewer files and directories per save:
+  - The center-of-mass series `center_of_mass_x`, `center_of_mass_y` and `time` are the rows of
+    one float32 array `trajectory` with dimensions `(run, quantity, timestep)`; its attribute
+    `quantities` names row `i` and gives its attributes. The trajectory of a run (up to 8192 steps)
+    is one chunk `[1, 3, 8192]`, written as one new file without reading a chunk shared with other
+    runs (0.3.0 stored three arrays chunked `[64, 512]`).
+  - The grids `peak_flow_velocity` and `peak_flow_thickness` are the fields of one float16 array
+    `peak_flow` with dimensions `(run, field, y, x)`, described by its attribute `fields`; the
+    grids of a run are one chunk.
+  - Chunk keys use `.` as separator (`c.0.0.0.0` instead of `c/0/0/0`), so a chunk is one file
+    and creates no directories.
+  - A new site with one run is 25 files in 14 directories instead of 45 to 47 files in about 45
+    directories, and each further run adds 2 files instead of 5. `AvalanchersScenario.dataset`
+    unpacks `peak_flow` and `trajectory` into the variables of the earlier formats, so it reads the
+    same in every format. New runs are saved only to 0.4.0 stores; 0.3.0 and 0.2.0 stores are
+    still read (Python, as inputs in the settings and in the browser).
+- `PySimulation.save_inputs(path)` (Rust `Simulation::save_inputs`, `Output::add_inputs`) writes
+  the site and scenario a save would write to (DEM, release area, outline) without a run, after
+  `store_initial_state`. The runs saved later only add their own chunks (2 to 3 files instead of
+  25 for a new site), so a calibration can write the inputs while it searches the run to keep.
+  `PySimulation.save_inputs_in_background(path)` (Rust `Simulation::save_inputs_in_background`)
+  writes them on the site's writer thread, ahead of the site's runs queued after them; its
+  `PyPendingSave.result()` returns what `save_inputs` returns.
+- Saves can skip the site lock: `sim.site_locks = False` (Rust `Simulation::set_site_locks`,
+  `Output::without_site_locks`), for a process that is the only one saving to its sites. It saves
+  opening and locking a file per save on network filesystems.
 - `enable_entrainment` now defaults to false (it had no effect before entrainment existed), and
   all verification scripts, settings files, examples and notebooks set it to false explicitly.
 - Grid models renamed: `3d-depth-averaged` is now **DAMPM global** (`dampm-global-cartesian`, short `global`),
@@ -95,6 +225,28 @@ All notable changes to this project might be documented in this file.
   release areas nor seeds particles again.
 
 ### Fixed
+- Repeated runs of every model on the integer-atomic grid give identical results again
+  (`tests/determinism.rs`), which changes results slightly (benchmark 2: mean peak thickness
+  difference 0.0016 m, reached cells -0.003 %):
+  - The relaxed particle placement summed the neighbour pushes in the order of the lock-free
+    neighbour lists, which changes from run to run; the pushes are now summed in fixed point.
+  - The shared-tile P2G of the curvilinear and terrain-following models and its direct fallback
+    deposit through one function (`quantized_deposit` in `transfer_p2g.wgsl`), so they give the
+    same integers whichever path a workgroup takes.
+  - All P2G kernels compute the node-unit particle position as a product with the reciprocal cell
+    size (`p2g_grid_position`): the division compiled to differently rounded code in the sorted
+    and the direct P2G, so a run with the particle sort differed from one without it.
+- The float-atomic determinism test leaves out MPMDAC, whose float-atomic runs part far beyond
+  rounding.
+- Repeated DAMPM global runs on the integer-atomic grid give identical results. The shared-tile
+  P2G rounded the momentum of a contribution in another order than the direct P2G that
+  workgroups spanning more than the tile fall back to, and which workgroups fall back depends on
+  the order the particle sort gives the particles of a tile, which changes from run to run. Runs
+  of the same scenario parted after the second sort (step 26) and their peak fields differed in
+  thousands of cells by up to 1e-4 of the maximum. The other models already repeated exactly.
+  `crates/simulation/tests/determinism.rs` and, for machines with only a wheel,
+  `python_module/tests/test_determinism.py` compare repeated runs bit for bit and report where
+  they part, with float atomics too (`AVALANCHERS_TEST_GPU` selects the adapter).
 - `prepare()` and a `run()` that seeds particles drop the state kept by `store_initial_state()`:
   it described the particles of the previous seeding, and `restore_initial_state()` failed on
   them with "No initial particles stored". Store again after preparing; `has_initial_state`

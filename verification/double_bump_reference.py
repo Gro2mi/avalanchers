@@ -57,6 +57,7 @@ G = 9.81
 class SliderPath:
     """Path of the point slider: samples of time, x and z, whether the
     slider flies, and the take-off / landing / stop events."""
+
     t: np.ndarray
     x: np.ndarray
     z: np.ndarray
@@ -78,11 +79,17 @@ def _slide(bed, slope, curvature, mu, x_start, w_start, t_start, x_max, dx):
     sample arrays and how the slide ended: ('takeoff' | 'stop' | 'end', x, w)."""
     x = np.arange(x_start, x_max, dx)
     if len(x) < 2:
-        return (np.array([x_start]), np.array([w_start]), np.array([t_start])), ("end", x_start, w_start)
+        return (np.array([x_start]), np.array([w_start]), np.array([t_start])), (
+            "end",
+            x_start,
+            w_start,
+        )
     p, q = slope(x), curvature(x)
     phi = np.arctan(p) - np.arctan(p[0])
     integrand = np.exp(2.0 * mu * phi) * (-p - mu)
-    integral = np.concatenate([[0.0], np.cumsum(0.5 * (integrand[1:] + integrand[:-1]) * dx)])
+    integral = np.concatenate(
+        [[0.0], np.cumsum(0.5 * (integrand[1:] + integrand[:-1]) * dx)]
+    )
     w = np.exp(-2.0 * mu * phi) * (w_start + integral)
     normal = 1.0 + 2.0 * w * q / (1.0 + p * p)
 
@@ -113,15 +120,20 @@ def _slide(bed, slope, curvature, mu, x_start, w_start, t_start, x_max, dx):
     J = np.sqrt(1.0 + slope(xs) ** 2)
     h = np.diff(xs)
     w_mid = 0.5 * (ws[1:] + ws[:-1])
-    dt = np.where(w_mid > 0.0, 0.5 * (J[1:] + J[:-1]) * h / np.sqrt(2.0 * G * np.maximum(w_mid, 1e-300)), 0.0)
+    dt = np.where(
+        w_mid > 0.0,
+        0.5 * (J[1:] + J[:-1]) * h / np.sqrt(2.0 * G * np.maximum(w_mid, 1e-300)),
+        0.0,
+    )
     if w_start == 0.0 and len(h) and ws[1] > 0.0:
         dt[0] = 2.0 * J[0] * h[0] / np.sqrt(2.0 * G * ws[1])
     t = t_start + np.concatenate([[0.0], np.cumsum(dt)])
     return (xs, ws, t), (kind, x_end, w_end)
 
 
-def _fly(bed, slope, x_d, w_d, t_d, x_max, terminal_velocity=0.0, dt_scan=0.005,
-         t_max=60.0):
+def _fly(
+    bed, slope, x_d, w_d, t_d, x_max, terminal_velocity=0.0, dt_scan=0.005, t_max=60.0
+):
     """Flight from the take-off point, a parabola without drag and numerically
     integrated with the quadratic drag of terminal velocity terminal_velocity.
     Returns the sample arrays, the landing point and the velocity (u_x, u_z)
@@ -139,14 +151,27 @@ def _fly(bed, slope, x_d, w_d, t_d, x_max, terminal_velocity=0.0, dt_scan=0.005,
             speed = np.hypot(y[2], y[3])
             return [y[2], y[3], -k * speed * y[2], -G - k * speed * y[3]]
 
-        solution = solve_ivp(rhs, (0.0, t_max), [x_d, z_d, vx, vz], dense_output=True,
-                             rtol=1e-10, atol=1e-10)
+        solution = solve_ivp(
+            rhs,
+            (0.0, t_max),
+            [x_d, z_d, vx, vz],
+            dense_output=True,
+            rtol=1e-10,
+            atol=1e-10,
+        )
         state = solution.sol
     else:
+
         def state(tau):
             tau = np.asarray(tau, dtype=float)
-            return np.array([x_d + vx * tau, z_d + vz * tau - 0.5 * G * tau * tau,
-                             vx + 0.0 * tau, vz - G * tau])
+            return np.array(
+                [
+                    x_d + vx * tau,
+                    z_d + vz * tau - 0.5 * G * tau * tau,
+                    vx + 0.0 * tau,
+                    vz - G * tau,
+                ]
+            )
 
     def gap(tau):
         x, z = state(tau)[:2]
@@ -168,7 +193,9 @@ def _fly(bed, slope, x_d, w_d, t_d, x_max, terminal_velocity=0.0, dt_scan=0.005,
     return (x, z, t_d + tau), (float(x[-1]), float(ux[-1]), float(uz[-1]))
 
 
-def point_slider(bed, slope, curvature, mu, x_start, x_max, dx=0.02, terminal_velocity=0.0):
+def point_slider(
+    bed, slope, curvature, mu, x_start, x_max, dx=0.02, terminal_velocity=0.0
+):
     """Path of a Coulomb point slider released at rest at x_start on the bed
     z = bed(x) with the derivatives slope and curvature (vectorized callables)
     and the terminal velocity of the air drag in flight (0 = none) of the
@@ -176,27 +203,63 @@ def point_slider(bed, slope, curvature, mu, x_start, x_max, dx=0.02, terminal_ve
     ts, xs, zs, flying, events = [], [], [], [], []
     x, w, t = float(x_start), 0.0, 0.0
     for _ in range(20):  # at most this many flights
-        (sx, sw, st), (kind, x_end, w_end) = _slide(bed, slope, curvature, mu, x, w, t,
-                                                    x_max, dx)
-        ts.append(st), xs.append(sx), zs.append(bed(sx)), flying.append(np.zeros(len(sx), bool))
+        (sx, _sw, st), (kind, x_end, w_end) = _slide(
+            bed, slope, curvature, mu, x, w, t, x_max, dx
+        )
+        (
+            ts.append(st),
+            xs.append(sx),
+            zs.append(bed(sx)),
+            flying.append(np.zeros(len(sx), bool)),
+        )
         t = st[-1]
         if kind != "takeoff":
-            events.append({"kind": kind, "x": float(x_end), "t": float(t),
-                           "speed": float(np.sqrt(2.0 * G * w_end))})
+            events.append(
+                {
+                    "kind": kind,
+                    "x": float(x_end),
+                    "t": float(t),
+                    "speed": float(np.sqrt(2.0 * G * w_end)),
+                }
+            )
             break
-        events.append({"kind": "takeoff", "x": float(x_end), "t": float(t),
-                       "speed": float(np.sqrt(2.0 * G * w_end))})
-        (fx, fz, ft), (x_land, ux, uz) = _fly(bed, slope, x_end, w_end, t, x_max,
-                                              terminal_velocity)
-        ts.append(ft), xs.append(fx), zs.append(fz), flying.append(np.ones(len(fx), bool))
+        events.append(
+            {
+                "kind": "takeoff",
+                "x": float(x_end),
+                "t": float(t),
+                "speed": float(np.sqrt(2.0 * G * w_end)),
+            }
+        )
+        (fx, fz, ft), (x_land, ux, uz) = _fly(
+            bed, slope, x_end, w_end, t, x_max, terminal_velocity
+        )
+        (
+            ts.append(ft),
+            xs.append(fx),
+            zs.append(fz),
+            flying.append(np.ones(len(fx), bool)),
+        )
         t = ft[-1]
         p = float(slope(x_land))
         J = np.sqrt(1.0 + p * p)
         u_n = max(-(-p * ux + uz) / J, 0.0)
         u_t = (ux + p * uz) / J
         v = max(u_t - mu * u_n, 0.0)
-        events.append({"kind": "landing", "x": float(x_land), "t": float(t),
-                       "speed": float(v), "impact_speed": float(u_n)})
+        events.append(
+            {
+                "kind": "landing",
+                "x": float(x_land),
+                "t": float(t),
+                "speed": float(v),
+                "impact_speed": float(u_n),
+            }
+        )
         x, w = x_land, v * v / (2.0 * G)
-    return SliderPath(np.concatenate(ts), np.concatenate(xs), np.concatenate(zs),
-                      np.concatenate(flying), events)
+    return SliderPath(
+        np.concatenate(ts),
+        np.concatenate(xs),
+        np.concatenate(zs),
+        np.concatenate(flying),
+        events,
+    )

@@ -58,7 +58,9 @@ OUTPUT_DIR = REPO_ROOT / "verification" / "outputs" / "dam_break_test"
 SETTINGS = {
     "enable_entrainment": False,
     "dem_path": str(REPO_ROOT / "data" / "avaframe" / "avaDamBreak.png"),
-    "release_areas_path": str(REPO_ROOT / "data" / "avaframe" / "avaDamBreakreleaseTexture.png"),
+    "release_areas_path": str(
+        REPO_ROOT / "data" / "avaframe" / "avaDamBreakreleaseTexture.png"
+    ),
     "sim_model": "curvilinear",
     # Coulomb friction: the analytic solution requires it
     "friction_model": "coulomb",
@@ -85,28 +87,28 @@ SETTINGS = {
 # ---------------------------------------------------------------------------
 DAM_BREAK_CFG = {
     "grav_acc": 9.81,
-    "t_end": 20.0,        # simulated end time [s] (ini: tEnd = 30)
-    "save_interval": 1.0, # field sampling interval [s] (ini: dt = 0.1)
-    "phi": None,          # slope angle [deg]; None = measure from the DEM
-    "delta": 21.0,        # bed friction angle [deg] (ini: 21, see docstring)
+    "t_end": 20.0,  # simulated end time [s] (ini: tEnd = 30)
+    "save_interval": 1.0,  # field sampling interval [s] (ini: dt = 0.1)
+    "phi": None,  # slope angle [deg]; None = measure from the DEM
+    "delta": 21.0,  # bed friction angle [deg] (ini: 21, see docstring)
     # comparison domain, horizontal meters relative to the dam front
     "x_start": -200.0,
     "x_end": 220.0,
     "y_start": -50.0,
     "y_end": 50.0,
-    "t_save": 15.0,       # time highlighted in the plots [s]
+    "t_save": 15.0,  # time highlighted in the plots [s]
     "relative_error": True,  # ini: relativError = True
-    "scale_coef": 1.05,      # ini: scaleCoef = 1.05
+    "scale_coef": 1.05,  # ini: scaleCoef = 1.05
     "x_lim": (-200.0, 400.0),  # fixed x window [m] for all dam break plots
     "plot_sequence": False,  # ini: plotSequence - cross-cut figures for all
-                             # saved time steps + animated GIF
-    "refine": 4,          # grid refinement factor: cell size = DEM cell size /
-                          # refine (the plane DEM is interpolated, the release
-                          # footprint kept); particles per cell stay fixed. The
-                          # 5 m DEM grid smears the initial step over 3-4 cells
-                          # and the front lags ~25 m at 15 s; refine 4 (1.25 m)
-                          # cuts the thickness error from 7.4 % to 2.5 % and
-                          # the lag to ~7 m (64 ppc) at ~2x the wall time
+    # saved time steps + animated GIF
+    "refine": 4,  # grid refinement factor: cell size = DEM cell size /
+    # refine (the plane DEM is interpolated, the release
+    # footprint kept); particles per cell stay fixed. The
+    # 5 m DEM grid smears the initial step over 3-4 cells
+    # and the front lags ~25 m at 15 s; refine 4 (1.25 m)
+    # cuts the thickness error from 7.4 % to 2.5 % and
+    # the lag to ~7 m (64 ppc) at ~2x the wall time
 }
 
 BATCH_STEPS = 20
@@ -125,7 +127,10 @@ def build_dem_dict(sim):
             "cellsize": float(sim.cell_size),
             "ncols": dem_array.shape[1],
             "nrows": dem_array.shape[0],
-            "xmin": xmin, "xmax": xmax, "ymin": ymin, "ymax": ymax,
+            "xmin": xmin,
+            "xmax": xmax,
+            "ymin": ymin,
+            "ymax": ymax,
         },
     }
 
@@ -150,10 +155,12 @@ def refine_rasters(dem, release, factor):
     cell is split into factor x factor cells of the same thickness, so the
     dam footprint (and the release volume) does not change.
     """
-    dem_fine = _interp_axis(_interp_axis(np.asarray(dem, dtype=float), factor, 0),
-                            factor, 1)
-    release_fine = np.repeat(np.repeat(np.asarray(release, dtype=float), factor,
-                                       axis=0), factor, axis=1)
+    dem_fine = _interp_axis(
+        _interp_axis(np.asarray(dem, dtype=float), factor, 0), factor, 1
+    )
+    release_fine = np.repeat(
+        np.repeat(np.asarray(release, dtype=float), factor, axis=0), factor, axis=1
+    )
     return dem_fine, release_fine
 
 
@@ -177,8 +184,12 @@ def create_simulation(settings, refine):
         dem_fine, release_fine = refine_rasters(dem, release, refine)
         sim = avalanchers.PySimulation.new()
         sim.create(settings)
-        sim.set_dem_with_bounds(np.ascontiguousarray(dem_fine.astype(np.float32)),
-                                cell_size / refine, *bounds, 1.0)
+        sim.set_dem_with_bounds(
+            np.ascontiguousarray(dem_fine.astype(np.float32)),
+            cell_size / refine,
+            *bounds,
+            1.0,
+        )
         sim.set_release_areas(np.ascontiguousarray(release_fine.astype(np.float32)))
     sim.prepare()
     return sim
@@ -225,8 +236,14 @@ def sample_fields(sim, dem, header, frame, density, sim_model):
 
     jac = dam_break_test.jacobian(dem["rasterData"], header["cellsize"])
     h, u, v, mass = dam_break_test.fields_from_grid(
-        sim, dem["rasterData"].shape, header["cellsize"], density, jac, frame=frame,
-        surface_velocity=sim_model.lower() in SURFACE_VELOCITY_MODELS)
+        sim,
+        dem["rasterData"].shape,
+        header["cellsize"],
+        density,
+        jac,
+        frame=frame,
+        surface_velocity=sim_model.lower() in SURFACE_VELOCITY_MODELS,
+    )
     return {"h": h, "u": u, "v": v}, mass
 
 
@@ -237,8 +254,11 @@ def error_domain(frame, dam, cfg, x_mid):
     s_rel = (frame["f"] - dam["f_front"]) / frame["cos_phi"]
     half_width = (cfg["y_end"] - cfg["y_start"]) / 2.0
     x_end_rel = cfg["x_end"] / frame["cos_phi"]
-    return ((np.abs(frame["p"] - dam["p_center"]) <= half_width)
-            & (s_rel >= x_mid) & (s_rel <= x_end_rel))
+    return (
+        (np.abs(frame["p"] - dam["p_center"]) <= half_width)
+        & (s_rel >= x_mid)
+        & (s_rel <= x_end_rel)
+    )
 
 
 def compute_limits(sample_list, scale_coef):
@@ -246,10 +266,14 @@ def compute_limits(sample_list, scale_coef):
     over all samples of flow thickness, velocity and momentum."""
     max_ft = max(float(np.nanmax(s["h"])) for s in sample_list)
     max_fv = max(float(np.nanmax(np.hypot(s["u"], s["v"]))) for s in sample_list)
-    max_fm = max(float(np.nanmax(s["h"] * np.hypot(s["u"], s["v"]))) for s in sample_list)
-    return {"max_ft": scale_coef * max_ft,
-            "max_fv": scale_coef * max_fv,
-            "max_fm": scale_coef * max_fm}
+    max_fm = max(
+        float(np.nanmax(s["h"] * np.hypot(s["u"], s["v"]))) for s in sample_list
+    )
+    return {
+        "max_ft": scale_coef * max_ft,
+        "max_fv": scale_coef * max_fv,
+        "max_fm": scale_coef * max_fm,
+    }
 
 
 def run_simulation(settings, cfg):
@@ -271,48 +295,67 @@ def run_simulation(settings, cfg):
     frame = dam_break_test.flow_frame(dem["rasterData"], header)
     if cfg["phi"] is not None:
         if abs(cfg["phi"] - frame["phi_deg"]) > 0.5:
-            print(f"WARNING: DEM slope is {frame['phi_deg']:.2f} deg, config says "
-                  f"{cfg['phi']:.2f} deg - using the config angle")
+            print(
+                f"WARNING: DEM slope is {frame['phi_deg']:.2f} deg, config says "
+                f"{cfg['phi']:.2f} deg - using the config angle"
+            )
         frame["phi_deg"] = cfg["phi"]
         frame["cos_phi"] = math.cos(math.radians(cfg["phi"]))
     dam = build_geometry(sim, header, frame)
 
     mu = settings["friction_coefficient"]
-    sim_name = "%s_%s_%s_delta%g" % (pathlib.Path(settings["dem_path"]).stem,
-                                     settings["sim_model"],
-                                     settings["friction_model"],
-                                     math.degrees(math.atan(mu)))
+    sim_name = "{}_{}_{}_delta{:g}".format(
+        pathlib.Path(settings["dem_path"]).stem,
+        settings["sim_model"],
+        settings["friction_model"],
+        math.degrees(math.atan(mu)),
+    )
     if settings.get("enable_weak_pressure"):
         sim_name += "_weak"
     if refine > 1:
-        sim_name += "_refine%d" % refine
+        sim_name += f"_refine{refine:d}"
     print(f"=== Dam break test (Faccanoni & Mangeney 2012, dry bed) - {sim_name} ===")
     print(f"DEM: {settings['dem_path']}")
-    print(f"plane {frame['phi_deg']:.2f} deg, bed friction "
-          f"{math.degrees(math.atan(mu)):.2f} deg (mu={mu:.6f}), "
-          f"h0={dam['h_l']:.2f} m, cell size {header['cellsize']:g} m "
-          f"(refine {refine}), dam f-range "
-          f"[{dam['f_back']:.1f}, {dam['f_front']:.1f}] m, "
-          f"sampling every {cfg['save_interval']} s until t = {cfg['t_end']} s")
+    print(
+        f"plane {frame['phi_deg']:.2f} deg, bed friction "
+        f"{math.degrees(math.atan(mu)):.2f} deg (mu={mu:.6f}), "
+        f"h0={dam['h_l']:.2f} m, cell size {header['cellsize']:g} m "
+        f"(refine {refine}), dam f-range "
+        f"[{dam['f_back']:.1f}, {dam['f_front']:.1f}] m, "
+        f"sampling every {cfg['save_interval']} s until t = {cfg['t_end']} s"
+    )
 
     density = settings["density"]
     cs = header["cellsize"]
     cos_phi = frame["cos_phi"]
     s_rel_grid = (frame["f"] - dam["f_front"]) / cos_phi
     samples = {"t": [], "h": [], "u": [], "v": [], "peak_h": []}
-    errors = {k: [] for k in ("h_l2", "h_l2rel", "h_lmax", "h_lmaxrel",
-                              "vh_l2", "vh_l2rel", "vh_lmax", "vh_lmaxrel")}
+    errors = {
+        k: []
+        for k in (
+            "h_l2",
+            "h_l2rel",
+            "h_lmax",
+            "h_lmaxrel",
+            "vh_l2",
+            "vh_l2rel",
+            "vh_lmax",
+            "vh_lmaxrel",
+        )
+    }
     running_peak = None
 
     def record(info, check_consistency=False):
         """Sample the fields, compare to the analytic solution, append."""
         nonlocal running_peak
         t = info.grid_elapsed_time
-        sample, mass = sample_fields(sim, dem, header, frame, density,
-                                     settings["sim_model"])
+        sample, mass = sample_fields(
+            sim, dem, header, frame, density, settings["sim_model"]
+        )
         if check_consistency:
             dam_break_test.check_grid_mass_consistency(
-                sim, mass, np.asarray(sim.particles_mass, dtype=np.float64))
+                sim, mass, np.asarray(sim.particles_mass, dtype=np.float64)
+            )
         # peak flow thickness accessible at every sampled time: running
         # per-cell maximum of the decoded fields (1 x save_interval resolution)
         if running_peak is None:
@@ -325,15 +368,23 @@ def run_simulation(settings, cfg):
         samples["v"].append(sample["v"])
         samples["peak_h"].append(running_peak.copy())
         h_ana, u_ana, x_mid = dam_break_test.dam_break_solution(
-            frame["phi_deg"], cfg["delta"], dam["h_l"], [t], s_rel_grid,
-            cfg["grav_acc"], x_back_rel=dam["x_back_rel"])
+            frame["phi_deg"],
+            cfg["delta"],
+            dam["h_l"],
+            [t],
+            s_rel_grid,
+            cfg["grav_acc"],
+            x_back_rel=dam["x_back_rel"],
+        )
         h_ana, u_ana = h_ana[0], u_ana[0]
         domain = error_domain(frame, dam, cfg, x_mid[0])
         speed = np.hypot(sample["u"], sample["v"])
         h_l2, h_l2rel, h_lmax, h_lmaxrel = dam_break_test.norm_l2_scal(
-            h_ana[domain], sample["h"][domain], cs, cos_phi)
+            h_ana[domain], sample["h"][domain], cs, cos_phi
+        )
         vh_l2, vh_l2rel, vh_lmax, vh_lmaxrel = dam_break_test.norm_l2_scal(
-            (h_ana * u_ana)[domain], (sample["h"] * speed)[domain], cs, cos_phi)
+            (h_ana * u_ana)[domain], (sample["h"] * speed)[domain], cs, cos_phi
+        )
         errors["h_l2"].append(h_l2)
         errors["h_l2rel"].append(h_l2rel)
         errors["h_lmax"].append(h_lmax)
@@ -350,13 +401,17 @@ def run_simulation(settings, cfg):
     last_timestep = -1
 
     print()
-    print(f"{'t [s]':>6} {'steps':>6} {'hL2rel':>10} {'hLMaxrel':>10} "
-          f"{'huL2rel':>10} {'huLMaxrel':>10}")
+    print(
+        f"{'t [s]':>6} {'steps':>6} {'hL2rel':>10} {'hLMaxrel':>10} "
+        f"{'huL2rel':>10} {'huLMaxrel':>10}"
+    )
 
     def record_and_print(info, check_consistency=False):
         h_l2r, h_lmaxr, vh_l2r, vh_lmaxr = record(info, check_consistency)
-        print(f"{info.grid_elapsed_time:6.2f} {info.timestep:6d} {h_l2r:10.4f} "
-              f"{h_lmaxr:10.4f} {vh_l2r:10.4f} {vh_lmaxr:10.4f}")
+        print(
+            f"{info.grid_elapsed_time:6.2f} {info.timestep:6d} {h_l2r:10.4f} "
+            f"{h_lmaxr:10.4f} {vh_l2r:10.4f} {vh_lmaxr:10.4f}"
+        )
 
     record_and_print(info, check_consistency=True)
     while True:
@@ -377,52 +432,80 @@ def run_simulation(settings, cfg):
     samples["t"] = np.asarray(samples["t"])
     for key in ("h", "u", "v", "peak_h"):
         samples[key] = np.asarray(samples[key])
-    for key in errors:
-        errors[key] = np.asarray(errors[key])
+    for key, value in errors.items():
+        errors[key] = np.asarray(value)
     if len(samples["t"]) < 2:
         raise RuntimeError(
             "the dam did not move - only the initial field was sampled. The bed "
-            "friction angle (delta = %.1f deg) is too close to the slope angle "
-            "(%.1f deg): near-critical slopes stall in avalanchers' friction "
-            "solver. Lower delta for a meaningful comparison (e.g. --delta 12)."
-            % (cfg["delta"], frame["phi_deg"]))
-    print(f"\nstopped after {info.timestep} steps, t = {info.elapsed_time:.2f} s "
-          f"({len(samples['t'])} field samples)")
+            "friction angle (delta = {:.1f} deg) is too close to the slope angle "
+            "({:.1f} deg): near-critical slopes stall in avalanchers' friction "
+            "solver. Lower delta for a meaningful comparison (e.g. --delta 12).".format(
+                cfg["delta"], frame["phi_deg"]
+            )
+        )
+    print(
+        f"\nstopped after {info.timestep} steps, t = {info.elapsed_time:.2f} s "
+        f"({len(samples['t'])} field samples)"
+    )
     return sim, dem, header, frame, dam, samples, errors, sim_name
 
 
 def main():
     parser = argparse.ArgumentParser(description="avalanchers dam break test")
-    parser.add_argument("--t-end", type=float, default=None,
-                        help="simulated end time in seconds (default: cfg t_end)")
-    parser.add_argument("--save-interval", type=float, default=None,
-                        help="field sampling interval in seconds")
-    parser.add_argument("--delta", type=float, default=None,
-                        help="bed friction angle in degrees")
-    parser.add_argument("--phi", type=float, default=None,
-                        help="slope angle in degrees (default: measure from DEM)")
+    parser.add_argument(
+        "--t-end",
+        type=float,
+        default=None,
+        help="simulated end time in seconds (default: cfg t_end)",
+    )
+    parser.add_argument(
+        "--save-interval",
+        type=float,
+        default=None,
+        help="field sampling interval in seconds",
+    )
+    parser.add_argument(
+        "--delta", type=float, default=None, help="bed friction angle in degrees"
+    )
+    parser.add_argument(
+        "--phi",
+        type=float,
+        default=None,
+        help="slope angle in degrees (default: measure from DEM)",
+    )
     parser.add_argument("--max-steps", type=int, default=None)
-    parser.add_argument("--refine", type=int, default=None,
-                        help="grid refinement factor: cell size = DEM cell size "
-                             "/ REFINE (default: cfg refine)")
+    parser.add_argument(
+        "--refine",
+        type=int,
+        default=None,
+        help="grid refinement factor: cell size = DEM cell size "
+        "/ REFINE (default: cfg refine)",
+    )
     from cli_args import add_particles_per_cell_argument
+
     add_particles_per_cell_argument(parser)
-    parser.add_argument("--weak-pressure", action=argparse.BooleanOptionalAction,
-                        default=None,
-                        help="weak-form pressure gradient of the curvilinear model "
-                             "(default: SETTINGS)")
+    parser.add_argument(
+        "--weak-pressure",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="weak-form pressure gradient of the curvilinear model (default: SETTINGS)",
+    )
     parser.add_argument("--out-dir", default=str(OUTPUT_DIR))
     parser.add_argument("--gpu", default=None, help="GPU name substring to select")
-    parser.add_argument("--plot-sequence", action="store_true",
-                        help="save the comparison cross-cut figures for all "
-                             "saved time steps and stitch them into an "
-                             "animated GIF")
+    parser.add_argument(
+        "--plot-sequence",
+        action="store_true",
+        help="save the comparison cross-cut figures for all "
+        "saved time steps and stitch them into an "
+        "animated GIF",
+    )
     parser.add_argument("--show", action="store_true", help="open the plot windows")
     args = parser.parse_args()
 
     # headless backend unless an interactive window was requested
     if not args.show:
         import matplotlib
+
         matplotlib.use("Agg")
 
     settings = dict(SETTINGS)
@@ -448,29 +531,44 @@ def main():
 
     import dam_break_test
 
-    sim, dem, header, frame, dam, samples, errors, sim_name = run_simulation(
-        settings, cfg)
+    _sim, dem, header, frame, dam, samples, errors, sim_name = run_simulation(
+        settings, cfg
+    )
 
     # plot limits from all samples (port of getPlotLimits)
     frame["limits"] = compute_limits(
         [{k: samples[k][i] for k in ("h", "u", "v")} for i in range(len(samples["t"]))],
-        cfg["scale_coef"])
+        cfg["scale_coef"],
+    )
 
     # analytic solution over the whole run (drives the animation limits)
     times = np.arange(0.0, samples["t"][-1] + 1e-6, 0.1)
-    s_axis = np.arange(cfg["x_start"] / frame["cos_phi"],
-                       cfg["x_end"] / frame["cos_phi"], 0.5)
+    s_axis = np.arange(
+        cfg["x_start"] / frame["cos_phi"], cfg["x_end"] / frame["cos_phi"], 0.5
+    )
     h_ana, u_ana, _ = dam_break_test.dam_break_solution(
-        frame["phi_deg"], cfg["delta"], dam["h_l"], times, s_axis,
-        cfg["grav_acc"], x_back_rel=dam["x_back_rel"])
+        frame["phi_deg"],
+        cfg["delta"],
+        dam["h_l"],
+        times,
+        s_axis,
+        cfg["grav_acc"],
+        x_back_rel=dam["x_back_rel"],
+    )
 
     # fixed axis limits for the animation: numeric and analytic maxima over
     # ALL times, so no panel rescales between frames
     frame["ylim"] = {
-        "ft": max(frame["limits"]["max_ft"], cfg["scale_coef"] * float(np.nanmax(h_ana))),
-        "fv": max(frame["limits"]["max_fv"], cfg["scale_coef"] * float(np.nanmax(u_ana))),
-        "fm": max(frame["limits"]["max_fm"],
-                  cfg["scale_coef"] * float(np.nanmax(h_ana * u_ana))),
+        "ft": max(
+            frame["limits"]["max_ft"], cfg["scale_coef"] * float(np.nanmax(h_ana))
+        ),
+        "fv": max(
+            frame["limits"]["max_fv"], cfg["scale_coef"] * float(np.nanmax(u_ana))
+        ),
+        "fm": max(
+            frame["limits"]["max_fm"],
+            cfg["scale_coef"] * float(np.nanmax(h_ana * u_ana)),
+        ),
     }
 
     out_dir = pathlib.Path(args.out_dir) / "pics"
@@ -482,34 +580,56 @@ def main():
         for i in range(len(samples["t"])):
             sample0 = {k: samples[k][0] for k in ("h", "u", "v")}
             sample_t = {k: samples[k][i] for k in ("h", "u", "v")}
-            pngs.append(dam_break_test.plot_comparison_dam(
-                sample0, sample_t, frame, dam, samples["t"][i], cfg, sim_name,
-                out_dir))
-        dam_break_test.assemble_gif(pngs, out_dir / (sim_name + "_compare.gif"),
-                                    cleanup=True)
+            pngs.append(
+                dam_break_test.plot_comparison_dam(
+                    sample0,
+                    sample_t,
+                    frame,
+                    dam,
+                    samples["t"][i],
+                    cfg,
+                    sim_name,
+                    out_dir,
+                )
+            )
+        dam_break_test.assemble_gif(
+            pngs, out_dir / (sim_name + "_compare.gif"), cleanup=True
+        )
     relative = cfg["relative_error"]
     err_h = errors["h_l2rel" if relative else "h_l2"]
     err_h_max = errors["h_lmaxrel" if relative else "h_lmax"]
     err_vh = errors["vh_l2rel" if relative else "vh_l2"]
     err_vh_max = errors["vh_lmaxrel" if relative else "vh_lmax"]
-    dam_break_test.plot_dam_break_summary(dem["rasterData"], header, frame, dam,
-                                          samples,
-                                          {"h_l2": err_h, "h_lmax": err_h_max,
-                                           "vh_l2": err_vh, "vh_lmax": err_vh_max},
-                                          cfg["t_save"], cfg, sim_name, settings,
-                                          out_dir)
-    dam_break_test.plot_thesis_figures(dem["rasterData"], header, frame, dam, samples,
-                                       errors, cfg, out_dir)
+    dam_break_test.plot_dam_break_summary(
+        dem["rasterData"],
+        header,
+        frame,
+        dam,
+        samples,
+        {"h_l2": err_h, "h_lmax": err_h_max, "vh_l2": err_vh, "vh_lmax": err_vh_max},
+        cfg["t_save"],
+        cfg,
+        sim_name,
+        settings,
+        out_dir,
+    )
+    dam_break_test.plot_thesis_figures(
+        dem["rasterData"], header, frame, dam, samples, errors, cfg, out_dir
+    )
 
-    i_save = int(min(np.searchsorted(samples["t"], cfg["t_save"]),
-                     len(samples["t"]) - 1))
+    i_save = int(
+        min(np.searchsorted(samples["t"], cfg["t_save"]), len(samples["t"]) - 1)
+    )
     print()
-    print(f"errors at t = {samples['t'][i_save]:.2f} s "
-          f"({'relative' if relative else 'absolute'}):")
+    print(
+        f"errors at t = {samples['t'][i_save]:.2f} s "
+        f"({'relative' if relative else 'absolute'}):"
+    )
     print(f"h  L2 : {err_h[i_save]:.4f}   h  LMax : {err_h_max[i_save]:.4f}")
     print(f"hv L2 : {err_vh[i_save]:.4f}   hv LMax : {err_vh_max[i_save]:.4f}")
-    lags = dam_break_test.front_lags(frame, dam, cfg, samples["h"][i_save],
-                                     samples["t"][i_save])
+    lags = dam_break_test.front_lags(
+        frame, dam, cfg, samples["h"][i_save], samples["t"][i_save]
+    )
     print("front lag along the slope (numerical - analytic, < 0 = behind):")
     print("   ".join(f"h = {thr:g} m: {lag:6.1f} m" for thr, lag in lags.items()))
     return samples, errors

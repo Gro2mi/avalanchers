@@ -5,10 +5,12 @@ import pytest
 
 def pytest_configure(config):
     config.addinivalue_line(
-        "markers", "slow: runs a simulation for more than a few steps; skipped on GitHub CI"
+        "markers",
+        "slow: runs a simulation for more than a few steps; skipped on GitHub CI",
     )
     config.addinivalue_line(
-        "markers", "needs_extras: needs packages CI does not install; skipped on GitHub CI"
+        "markers",
+        "needs_extras: needs packages CI does not install; skipped on GitHub CI",
     )
 
 

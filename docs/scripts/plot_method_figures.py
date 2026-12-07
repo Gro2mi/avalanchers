@@ -77,8 +77,18 @@ OUTPUT_DIR = REPO_ROOT / "docs" / "figures"
 EVALUATION_DIR = REPO_ROOT.parent / "avalanchers_evaluation"
 OUTLINES_SUBDIR = pathlib.Path("data") / "single_avalanche_outlines_switzerland_2018"
 
-FIGURES = ("gully", "bed", "arc", "release", "mpm", "loss", "com", "friction", "fraction",
-           "k_epsilon")
+FIGURES = (
+    "gully",
+    "bed",
+    "arc",
+    "release",
+    "mpm",
+    "loss",
+    "com",
+    "friction",
+    "fraction",
+    "k_epsilon",
+)
 
 G = 9.81
 # footprint threshold h_th of Eq. eq:footprint: the engine default
@@ -88,8 +98,16 @@ FOOTPRINT_THRESHOLD = 0.1
 # the outline and a strongly damped one
 LOSS_RUNS = ((0.35, 2500.0), (0.7, 500.0))
 # friction parameters of Table tab:flow-parameters
-FRICTION_PARAMETERS = {"mu": 0.2, "xi": 2000.0, "mu_s": 0.38, "mu_2": 0.65, "I_0": 0.29,
-                       "d_g": 0.002, "c_mu": 0.09, "alpha_c": 0.0}
+FRICTION_PARAMETERS = {
+    "mu": 0.2,
+    "xi": 2000.0,
+    "mu_s": 0.38,
+    "mu_2": 0.65,
+    "I_0": 0.29,
+    "d_g": 0.002,
+    "c_mu": 0.09,
+    "alpha_c": 0.0,
+}
 
 # release area estimation as in Table tab:release-parameters of the thesis
 RELEASE_SETTINGS = {
@@ -130,22 +148,43 @@ def unit(v):
 def vector(ax, start, end, color, lw=VECTOR_LW, style="-", zorder=5, shrink=0.0):
     """Arrow from start to end in data coordinates."""
     from matplotlib.patches import FancyArrowPatch
-    ax.add_patch(FancyArrowPatch(
-        tuple(start), tuple(end), arrowstyle=ARROW, mutation_scale=10,
-        color=color, linewidth=lw, linestyle=style, zorder=zorder,
-        shrinkA=shrink, shrinkB=shrink))
+
+    ax.add_patch(
+        FancyArrowPatch(
+            tuple(start),
+            tuple(end),
+            arrowstyle=ARROW,
+            mutation_scale=10,
+            color=color,
+            linewidth=lw,
+            linestyle=style,
+            zorder=zorder,
+            shrinkA=shrink,
+            shrinkB=shrink,
+        )
+    )
 
 
 def dimension(ax, start, end, color="0.25", lw=0.6, offset=None, zorder=4):
     """Two-headed dimension line from start to end."""
     from matplotlib.patches import FancyArrowPatch
+
     start, end = np.asarray(start, float), np.asarray(end, float)
     if offset is not None:
         start, end = start + offset, end + offset
-    ax.add_patch(FancyArrowPatch(
-        tuple(start), tuple(end), arrowstyle="<|-|>,head_length=0.35,head_width=0.15",
-        mutation_scale=10, color=color, linewidth=lw, zorder=zorder,
-        shrinkA=0.0, shrinkB=0.0))
+    ax.add_patch(
+        FancyArrowPatch(
+            tuple(start),
+            tuple(end),
+            arrowstyle="<|-|>,head_length=0.35,head_width=0.15",
+            mutation_scale=10,
+            color=color,
+            linewidth=lw,
+            zorder=zorder,
+            shrinkA=0.0,
+            shrinkB=0.0,
+        )
+    )
 
 
 def angle_arc(ax, center, v_from, v_to, radius, color="0.2", lw=0.7, zorder=4):
@@ -155,8 +194,14 @@ def angle_arc(ax, center, v_from, v_to, radius, color="0.2", lw=0.7, zorder=4):
     a1 = math.atan2(v_to[1], v_to[0])
     delta = (a1 - a0 + math.pi) % (2 * math.pi) - math.pi
     angles = np.linspace(a0, a0 + delta, 40)
-    ax.plot(center[0] + radius * np.cos(angles), center[1] + radius * np.sin(angles),
-            color=color, linewidth=lw, zorder=zorder, solid_capstyle="butt")
+    ax.plot(
+        center[0] + radius * np.cos(angles),
+        center[1] + radius * np.sin(angles),
+        color=color,
+        linewidth=lw,
+        zorder=zorder,
+        solid_capstyle="butt",
+    )
     mid = a0 + delta / 2
     return np.array([math.cos(mid), math.sin(mid)])
 
@@ -169,6 +214,7 @@ def label(ax, xy, text, color="black", **kwargs):
 
 def schematic_axes(fig_size):
     import matplotlib.pyplot as plt
+
     fig, ax = plt.subplots(figsize=fig_size)
     ax.set_aspect("equal")
     ax.axis("off")
@@ -187,20 +233,23 @@ def figure_gully(out_dir):
     # a exp(-x^2/w^2) to a w / W exp(-x^2/W^2) with W^2 = w^2 + 2 L^2 and
     # c x^2 to c (x^2 + L^2), so the reference surface is exact
     depth, width, bowl, smoothing = 1.25, 1.15, 0.07, 1.0
-    wide = math.sqrt(width ** 2 + 2 * smoothing ** 2)
+    wide = math.sqrt(width**2 + 2 * smoothing**2)
 
     def bed(x):
-        return bowl * x ** 2 - depth * np.exp(-(x / width) ** 2)
+        return bowl * x**2 - depth * np.exp(-((x / width) ** 2))
 
     def bed_slope(x):
-        return 2 * bowl * x + 2 * depth * x / width ** 2 * np.exp(-(x / width) ** 2)
+        return 2 * bowl * x + 2 * depth * x / width**2 * np.exp(-((x / width) ** 2))
 
     def reference(x):
-        return bowl * (x ** 2 + smoothing ** 2) - depth * width / wide * np.exp(-(x / wide) ** 2)
+        return bowl * (x**2 + smoothing**2) - depth * width / wide * np.exp(
+            -((x / wide) ** 2)
+        )
 
     def reference_slope(x):
-        return (2 * bowl * x
-                + 2 * depth * width / wide * x / wide ** 2 * np.exp(-(x / wide) ** 2))
+        return 2 * bowl * x + 2 * depth * width / wide * x / wide**2 * np.exp(
+            -((x / wide) ** 2)
+        )
 
     def normal(slope):
         return unit((-slope, 1.0))
@@ -208,18 +257,42 @@ def figure_gully(out_dir):
     x = np.linspace(-3.3, 3.3, 600)
     surface = 0.05  # flat free surface of the filled gully
     wet = bed(x) <= surface
-    colors = {"bed": ts.BLACK, "ref": ts.GREEN, "flow": ts.SKY, "n": ts.BLUE,
-              "stress": ts.VERMILION}
+    colors = {
+        "bed": ts.BLACK,
+        "ref": ts.GREEN,
+        "flow": ts.SKY,
+        "n": ts.BLUE,
+        "stress": ts.VERMILION,
+    }
 
     with ts.style():
         fig, ax = schematic_axes(ts.size(1.0, 0.5))
         ax.fill_between(x, bed(x) - 0.35, bed(x), color="0.88", linewidth=0, zorder=0)
-        ax.fill_between(x[wet], bed(x[wet]), surface, color=colors["flow"], alpha=0.35,
-                        linewidth=0, zorder=1)
-        ax.plot(x[wet], np.full(wet.sum(), surface), color=colors["flow"], linewidth=0.9,
-                zorder=2)
+        ax.fill_between(
+            x[wet],
+            bed(x[wet]),
+            surface,
+            color=colors["flow"],
+            alpha=0.35,
+            linewidth=0,
+            zorder=1,
+        )
+        ax.plot(
+            x[wet],
+            np.full(wet.sum(), surface),
+            color=colors["flow"],
+            linewidth=0.9,
+            zorder=2,
+        )
         ax.plot(x, bed(x), color=colors["bed"], linewidth=BED_LW, zorder=3)
-        ax.plot(x, reference(x), color=colors["ref"], linewidth=1.1, linestyle="--", zorder=3)
+        ax.plot(
+            x,
+            reference(x),
+            color=colors["ref"],
+            linewidth=1.1,
+            linestyle="--",
+            zorder=3,
+        )
 
         # wall inclination beta on the left wall
         xp = -width / math.sqrt(2)
@@ -229,7 +302,12 @@ def figure_gully(out_dir):
         vector(ax, p, p + length * n, colors["n"])
         vector(ax, p, p + length * n_ref, colors["ref"])
         label(ax, p + (length + 0.14) * n, r"$\mathbf{n}$", colors["n"])
-        label(ax, p + (length + 0.16) * n_ref, r"$\mathbf{n}_{\mathrm{ref}}$", colors["ref"])
+        label(
+            ax,
+            p + (length + 0.16) * n_ref,
+            r"$\mathbf{n}_{\mathrm{ref}}$",
+            colors["ref"],
+        )
         bisector = angle_arc(ax, p, n_ref, n, 0.5)
         label(ax, p + 0.66 * bisector, r"$\beta$")
         ax.plot(*p, "o", color=ts.BLACK, markersize=2.5, zorder=6)
@@ -239,24 +317,53 @@ def figure_gully(out_dir):
         xq = width / math.sqrt(2)
         q = np.array([xq, bed(xq)])
         dimension(ax, (xq + 0.42, q[1]), (xq + 0.42, surface))
-        ax.plot([xq, xq + 0.5], [q[1], q[1]], color="0.45", linewidth=0.5, linestyle=":",
-                zorder=4)
+        ax.plot(
+            [xq, xq + 0.5],
+            [q[1], q[1]],
+            color="0.45",
+            linewidth=0.5,
+            linestyle=":",
+            zorder=4,
+        )
         label(ax, (xq + 0.55, 0.5 * (q[1] + surface)), r"$\zeta$", ha="left")
         tangent = unit((1.0, bed_slope(xq)))
         half = 0.2
-        ax.plot(*np.transpose([q - half * tangent, q + half * tangent]),
-                color=colors["stress"], linewidth=3.0, solid_capstyle="butt", zorder=4)
+        ax.plot(
+            *np.transpose([q - half * tangent, q + half * tangent]),
+            color=colors["stress"],
+            linewidth=3.0,
+            solid_capstyle="butt",
+            zorder=4,
+        )
         arrow = 0.62
         vector(ax, q + (0, arrow), q + (0, 0.04), colors["stress"])
         vector(ax, q - (arrow, 0), q - (0.04, 0), colors["stress"])
-        label(ax, q + (0.04, arrow + 0.12), r"$\rho\, g_n \zeta$", colors["stress"], ha="left")
-        label(ax, q - (arrow + 0.02, -0.16), r"$K_y\, \rho\, g_n \zeta$", colors["stress"],
-              ha="left", va="bottom")
+        label(
+            ax,
+            q + (0.04, arrow + 0.12),
+            r"$\rho\, g_n \zeta$",
+            colors["stress"],
+            ha="left",
+        )
+        label(
+            ax,
+            q - (arrow + 0.02, -0.16),
+            r"$K_y\, \rho\, g_n \zeta$",
+            colors["stress"],
+            ha="left",
+            va="bottom",
+        )
 
         # labels of the lines
         label(ax, (2.95, bed(2.95) - 0.18), "bed $z$", ha="right", va="top")
-        label(ax, (-3.2, reference(-3.2) + 0.12), r"reference surface $z_{\mathrm{ref}}$",
-              colors["ref"], ha="left", va="bottom")
+        label(
+            ax,
+            (-3.2, reference(-3.2) + 0.12),
+            r"reference surface $z_{\mathrm{ref}}$",
+            colors["ref"],
+            ha="left",
+            va="bottom",
+        )
         label(ax, (1.35, surface + 0.08), "free surface", colors["flow"], va="bottom")
         ax.set_xlim(-3.3, 3.3)
         ax.set_ylim(-1.55, 1.0)
@@ -304,8 +411,14 @@ def figure_bed(out_dir):
         fig, ax = schematic_axes(ts.size(1.0, 0.62))
         ax.fill_between(x, bed(x) - 0.45, bed(x), color="0.88", linewidth=0, zorder=0)
         flow = np.concatenate([np.stack([x, bed(x)], axis=1), top[::-1]])
-        ax.fill(flow[:, 0], flow[:, 1], color=colors["flow"], alpha=0.35, linewidth=0,
-                zorder=1)
+        ax.fill(
+            flow[:, 0],
+            flow[:, 1],
+            color=colors["flow"],
+            alpha=0.35,
+            linewidth=0,
+            zorder=1,
+        )
         ax.plot(top[:, 0], top[:, 1], color=colors["flow"], linewidth=0.8, zorder=2)
         ax.plot(x, bed(x), color=ts.BLACK, linewidth=BED_LW, zorder=3)
 
@@ -341,20 +454,32 @@ def figure_bed(out_dir):
         column_bed = float(bed(column_x))
         column_top = float(np.interp(column_x, top[:, 0], top[:, 1]))
         dimension(ax, (column_x, column_bed), (column_x, column_top))
-        label(ax, (column_x + 0.1, 0.5 * (column_bed + column_top) + 0.02),
-              r"$h / \cos\theta$", ha="left")
+        label(
+            ax,
+            (column_x + 0.1, 0.5 * (column_bed + column_top) + 0.02),
+            r"$h / \cos\theta$",
+            ha="left",
+        )
 
         # osculating circles of a convex and a concave part
-        for xc, text, offset, ha in ((-2.3, r"convex, $\kappa < 0$", (0.0, -0.25), "center"),
-                                     (2.5, r"concave, $\kappa > 0$", (0.45, 0.62), "left")):
+        for xc, text, offset, ha in (
+            (-2.3, r"convex, $\kappa < 0$", (0.0, -0.25), "center"),
+            (2.5, r"concave, $\kappa > 0$", (0.45, 0.62), "left"),
+        ):
             k = curvature(xc)
             radius = 1.0 / abs(k)
             p = np.array([xc, bed(xc)])
             center = p + normal(xc) / k
             phi0 = math.atan2(*(p - center)[::-1])
             phi = np.linspace(phi0 - 0.5, phi0 + 0.5, 60)
-            ax.plot(center[0] + radius * np.cos(phi), center[1] + radius * np.sin(phi),
-                    color=colors["kappa"], linewidth=0.9, linestyle="--", zorder=2)
+            ax.plot(
+                center[0] + radius * np.cos(phi),
+                center[1] + radius * np.sin(phi),
+                color=colors["kappa"],
+                linewidth=0.9,
+                linestyle="--",
+                zorder=2,
+            )
             label(ax, p + offset, text, colors["kappa"], ha=ha)
         ax.set_xlim(-4.2, 4.2)
         ax.set_ylim(-2.25, 2.3)
@@ -375,13 +500,13 @@ def figure_arc(out_dir):
     radius, extra, x0, step = 4.0, 0.045, -2.3, 2.6
 
     def bed(x):
-        return radius - np.sqrt(radius ** 2 - x ** 2) + extra * (x - x0) ** 2
+        return radius - np.sqrt(radius**2 - x**2) + extra * (x - x0) ** 2
 
     def slope(x):
-        return x / np.sqrt(radius ** 2 - x ** 2) + 2 * extra * (x - x0)
+        return x / np.sqrt(radius**2 - x**2) + 2 * extra * (x - x0)
 
     def second(x):
-        return radius ** 2 / (radius ** 2 - x ** 2) ** 1.5 + 2 * extra
+        return radius**2 / (radius**2 - x**2) ** 1.5 + 2 * extra
 
     def normal(xv):
         return unit((-slope(xv), 1.0))
@@ -394,8 +519,8 @@ def figure_arc(out_dir):
 
     r0 = np.array([x0, bed(x0)])
     t, n, k = tangent(x0), normal(x0), curvature(x0)
-    along = step - k ** 2 * step ** 3 / 6
-    across = k * step ** 2 / 2
+    along = step - k**2 * step**3 / 6
+    across = k * step**2 / 2
     straight = r0 + step * t
     corner = r0 + along * t
     arc_end = corner + across * n
@@ -403,8 +528,10 @@ def figure_arc(out_dir):
     t1 = tangent(r1[0])
     speed = 1.15
     colors = {"step": ts.BLUE, "u": ts.ORANGE, "kappa": ts.GREEN}
-    print(f"arc step: kappa {k:.3f}, normal offset {across:.3f}, tangential correction "
-          f"{step - along:.3f}, snap {r1[1] - arc_end[1]:.3f}")
+    print(
+        f"arc step: kappa {k:.3f}, normal offset {across:.3f}, tangential correction "
+        f"{step - along:.3f}, snap {r1[1] - arc_end[1]:.3f}"
+    )
 
     x = np.linspace(-3.1, 1.7, 400)
     with ts.style():
@@ -416,42 +543,99 @@ def figure_arc(out_dir):
         center = r0 + n / k
         phi0 = math.atan2(*(r0 - center)[::-1])
         phi = np.linspace(phi0, phi0 + step * k, 60)
-        ax.plot(center[0] + np.cos(phi) / k, center[1] + np.sin(phi) / k,
-                color=colors["kappa"], linewidth=1.0, linestyle="--", zorder=4)
+        ax.plot(
+            center[0] + np.cos(phi) / k,
+            center[1] + np.sin(phi) / k,
+            color=colors["kappa"],
+            linewidth=1.0,
+            linestyle="--",
+            zorder=4,
+        )
         mid = center + (r0 - center) @ np.array(
-            [[math.cos(0.3 * step * k), math.sin(0.3 * step * k)],
-             [-math.sin(0.3 * step * k), math.cos(0.3 * step * k)]])
-        label(ax, mid + 0.1 * normal(mid[0]) + (0.05, 0.0),
-              r"arc of curvature $\kappa_p$", colors["kappa"], ha="left", va="bottom")
+            [
+                [math.cos(0.3 * step * k), math.sin(0.3 * step * k)],
+                [-math.sin(0.3 * step * k), math.cos(0.3 * step * k)],
+            ]
+        )
+        label(
+            ax,
+            mid + 0.1 * normal(mid[0]) + (0.05, 0.0),
+            r"arc of curvature $\kappa_p$",
+            colors["kappa"],
+            ha="left",
+            va="bottom",
+        )
 
         # straight step along the tangent, which leaves the bed
-        ax.plot(*np.transpose([r0, straight]), color="0.45", linewidth=0.8,
-                linestyle=(0, (3, 2)), zorder=3)
+        ax.plot(
+            *np.transpose([r0, straight]),
+            color="0.45",
+            linewidth=0.8,
+            linestyle=(0, (3, 2)),
+            zorder=3,
+        )
         ax.plot(*straight, "o", color="0.45", markersize=2.5, zorder=5)
-        label(ax, straight + 0.12 * t, r"$\mathbf{r}_p^{n} + \ell_p \mathbf{t}$", "0.35",
-              ha="left", va="top")
+        label(
+            ax,
+            straight + 0.12 * t,
+            r"$\mathbf{r}_p^{n} + \ell_p \mathbf{t}$",
+            "0.35",
+            ha="left",
+            va="top",
+        )
         # dimension lines of the two tangential lengths, below the tangent
         dimension(ax, r0, straight, offset=-0.3 * n)
         label(ax, 0.5 * (r0 + straight) - 0.42 * n, r"$\ell_p$", ha="right", va="top")
         dimension(ax, r0, corner, offset=-0.62 * n, color=colors["step"])
-        label(ax, 0.5 * (r0 + corner) - 0.74 * n,
-              r"$\ell_p - \kappa_p^2 \ell_p^3 / 6$", colors["step"], ha="right", va="top")
+        label(
+            ax,
+            0.5 * (r0 + corner) - 0.74 * n,
+            r"$\ell_p - \kappa_p^2 \ell_p^3 / 6$",
+            colors["step"],
+            ha="right",
+            va="top",
+        )
         # normal part of the arc step
         vector(ax, corner, arc_end, colors["step"], lw=1.2)
-        label(ax, corner + 0.55 * across * n + 0.12 * t,
-              r"$\frac{1}{2} \kappa_p \ell_p^2\, \mathbf{n}_p$", colors["step"], ha="left")
+        label(
+            ax,
+            corner + 0.55 * across * n + 0.12 * t,
+            r"$\frac{1}{2} \kappa_p \ell_p^2\, \mathbf{n}_p$",
+            colors["step"],
+            ha="left",
+        )
         # snap of the elevation to the DEM
         vector(ax, arc_end, r1, ts.BLACK, lw=0.7)
-        label(ax, 0.5 * (arc_end + r1) + (0.1, 0.0), "snap to DEM", "0.25", ha="left",
-              fontsize=8)
+        label(
+            ax,
+            0.5 * (arc_end + r1) + (0.1, 0.0),
+            "snap to DEM",
+            "0.25",
+            ha="left",
+            fontsize=8,
+        )
 
         # velocity before and after the rotation into the new tangent plane
         vector(ax, r1, r1 + speed * t, colors["u"], lw=1.0, style=(0, (3, 2)), zorder=6)
         vector(ax, r1, r1 + speed * t1, colors["u"], lw=1.3, zorder=6)
-        label(ax, r1 + speed * t + 0.1 * t, r"$\mathbf{u}_p^{n+1}$ gathered", colors["u"],
-              ha="left", va="top", fontsize=8)
-        label(ax, r1 + speed * t1 + 0.1 * t1, "rotated", colors["u"],
-              ha="left", va="bottom", fontsize=8)
+        label(
+            ax,
+            r1 + speed * t + 0.1 * t,
+            r"$\mathbf{u}_p^{n+1}$ gathered",
+            colors["u"],
+            ha="left",
+            va="top",
+            fontsize=8,
+        )
+        label(
+            ax,
+            r1 + speed * t1 + 0.1 * t1,
+            "rotated",
+            colors["u"],
+            ha="left",
+            va="bottom",
+            fontsize=8,
+        )
 
         # normal at r^n and the two positions
         vector(ax, r0, r0 + 0.6 * n, ts.BLACK, lw=0.8)
@@ -459,8 +643,13 @@ def figure_arc(out_dir):
         ax.plot(*r0, "o", color=ts.BLACK, markersize=3, zorder=7)
         label(ax, r0 + 0.32 * t + 0.2 * n, r"$\mathbf{r}_p^{n}$", ha="left")
         ax.plot(*r1, "o", color=ts.BLACK, markersize=3, zorder=7)
-        label(ax, r1 + 0.08 * normal(r1[0]) - 0.08 * t1, r"$\mathbf{r}_p^{n+1}$",
-              ha="right", va="bottom")
+        label(
+            ax,
+            r1 + 0.08 * normal(r1[0]) - 0.08 * t1,
+            r"$\mathbf{r}_p^{n+1}$",
+            ha="right",
+            va="bottom",
+        )
         ax.set_xlim(-3.1, 1.7)
         ax.set_ylim(-1.5, 1.75)
         fig.tight_layout(pad=0.1)
@@ -497,8 +686,9 @@ def run_release_estimation(evaluation_dir, avalanche_id):
         z_min = float(np.percentile(dem[roi], RELEASE_MIN_ELEVATION_PERCENTILE))
         fraction = float(release_area_fraction(roi.sum() * float(sim.cell_size) ** 2))
         sim = avalanchers.PySimulation.new()
-        sim.create(dict(settings, release_min_elevation=z_min,
-                        release_area_fraction=fraction))
+        sim.create(
+            dict(settings, release_min_elevation=z_min, release_area_fraction=fraction)
+        )
         sim.prepare()
         layers = {
             "dem": np.asarray(sim.dem, float),
@@ -537,7 +727,9 @@ def uphill_steps(dem, roi):
             for dc in (-1, 0, 1):
                 r, c = pr + dr, pc + dc
                 if 0 <= r < height and 0 <= c < width and roi[r, c]:
-                    nearest = min(nearest, math.hypot(c + 0.5 - point[0], r + 0.5 - point[1]))
+                    nearest = min(
+                        nearest, math.hypot(c + 0.5 - point[0], r + 0.5 - point[1])
+                    )
         exits.append((row, col, start, point, nearest))
     return exits
 
@@ -552,16 +744,24 @@ def geodesic_distance(seeds, traversable, cell_size):
         distance[r, c] = 0.0
         heap.append((0.0, r, c))
     heapq.heapify(heap)
-    steps = [(dr, dc, cell_size * (math.sqrt(2) if dr and dc else 1.0))
-             for dr in (-1, 0, 1) for dc in (-1, 0, 1) if dr or dc]
+    steps = [
+        (dr, dc, cell_size * (math.sqrt(2) if dr and dc else 1.0))
+        for dr in (-1, 0, 1)
+        for dc in (-1, 0, 1)
+        if dr or dc
+    ]
     while heap:
         d0, r, c = heapq.heappop(heap)
         if d0 > distance[r, c]:
             continue
         for dr, dc, w in steps:
             nr, nc = r + dr, c + dc
-            if (0 <= nr < height and 0 <= nc < width and traversable[nr, nc]
-                    and d0 + w < distance[nr, nc]):
+            if (
+                0 <= nr < height
+                and 0 <= nc < width
+                and traversable[nr, nc]
+                and d0 + w < distance[nr, nc]
+            ):
                 distance[nr, nc] = d0 + w
                 heapq.heappush(heap, (d0 + w, nr, nc))
     return distance
@@ -602,9 +802,10 @@ def figure_release(out_dir, evaluation_dir, avalanche_id):
     exits = uphill_steps(dem, roi)
     distance = geodesic_distance(crown, roi, cell)
     # check: the release area holds the potential cells nearest to the crown
-    print(f"release: outline {roi.sum() * cell**2:.0f} m^2, f = {layers['fraction']:.4f}")
-    target = min(round(layers["fraction"] * roi.sum()),
-                 int(potential.sum()))
+    print(
+        f"release: outline {roi.sum() * cell**2:.0f} m^2, f = {layers['fraction']:.4f}"
+    )
+    target = min(round(layers["fraction"] * roi.sum()), int(potential.sum()))
     order = np.argsort(np.where(potential, distance, np.inf), axis=None, kind="stable")
     ours = np.zeros(roi.size, bool)
     ours[order[:target]] = True
@@ -612,10 +813,12 @@ def figure_release(out_dir, evaluation_dir, avalanche_id):
     agree = (ours & release).sum() / max(release.sum(), 1)
     ours_candidates = {(r, c) for r, c, _, _, d in exits if d > threshold}
     engine_candidates = set(zip(*np.nonzero(candidates)))
-    print(f"avalanche {avalanche_id}: {roi.sum()} outline cells, {potential.sum()} potential, "
-          f"{candidates.sum()} crown candidates ({len(ours_candidates & engine_candidates)} "
-          f"reproduced), {crown.sum()} crown cells, {release.sum()} release cells "
-          f"({100 * agree:.1f} % reproduced by the geodesic fill), z_min {layers['z_min']:.0f} m")
+    print(
+        f"avalanche {avalanche_id}: {roi.sum()} outline cells, {potential.sum()} potential, "
+        f"{candidates.sum()} crown candidates ({len(ours_candidates & engine_candidates)} "
+        f"reproduced), {crown.sum()} crown cells, {release.sum()} release cells "
+        f"({100 * agree:.1f} % reproduced by the geodesic fill), z_min {layers['z_min']:.0f} m"
+    )
 
     # crop to the outline with a margin
     rows, cols = np.nonzero(roi)
@@ -625,32 +828,67 @@ def figure_release(out_dir, evaluation_dir, avalanche_id):
     aspect = (r_hi - r_lo) / (c_hi - c_lo)
     full = (0, dem.shape[1], 0, dem.shape[0])
 
-    colors = {"potential": ts.SKY, "release": ts.BLUE, "crown": ts.VERMILION,
-              "removed": ts.ORANGE, "flank": "0.3", "outline": ts.BLACK}
-    kinds = (("crown", "crown line $C$"),
-             ("removed", "candidate removed by\nthe component filter"),
-             ("flank", r"flank exit, $d_{\mathrm{out}} \leq \delta\,\Delta$"))
+    colors = {
+        "potential": ts.SKY,
+        "release": ts.BLUE,
+        "crown": ts.VERMILION,
+        "removed": ts.ORANGE,
+        "flank": "0.3",
+        "outline": ts.BLACK,
+    }
+    kinds = (
+        ("crown", "crown line $C$"),
+        ("removed", "candidate removed by\nthe component filter"),
+        ("flank", r"flank exit, $d_{\mathrm{out}} \leq \delta\,\Delta$"),
+    )
 
     def cells(ax, mask, color, alpha=1.0, zorder=3):
-        ax.imshow(np.ma.masked_where(~mask, mask.astype(float)), cmap=ListedColormap([color]),
-                  alpha=alpha, extent=full, origin="lower", interpolation="nearest",
-                  zorder=zorder)
+        ax.imshow(
+            np.ma.masked_where(~mask, mask.astype(float)),
+            cmap=ListedColormap([color]),
+            alpha=alpha,
+            extent=full,
+            origin="lower",
+            interpolation="nearest",
+            zorder=zorder,
+        )
 
     def outline(ax, mask, lw=0.9, color=ts.BLACK, zorder=6):
-        ax.add_collection(LineCollection(outline_edges(mask), colors=color, linewidths=lw,
-                                         zorder=zorder, capstyle="projecting"))
+        ax.add_collection(
+            LineCollection(
+                outline_edges(mask),
+                colors=color,
+                linewidths=lw,
+                zorder=zorder,
+                capstyle="projecting",
+            )
+        )
 
     def scale_bar(ax, length_m):
         length = length_m / cell
         x0, y0 = c_hi - length - 1.5, r_lo + 1.5
-        ax.plot([x0, x0 + length], [y0, y0], color=ts.BLACK, linewidth=1.5,
-                solid_capstyle="butt", zorder=9)
-        ax.text(x0 + length / 2, y0 + 0.6, f"{length_m:g} m", ha="center", va="bottom",
-                fontsize=8, zorder=9)
+        ax.plot(
+            [x0, x0 + length],
+            [y0, y0],
+            color=ts.BLACK,
+            linewidth=1.5,
+            solid_capstyle="butt",
+            zorder=9,
+        )
+        ax.text(
+            x0 + length / 2,
+            y0 + 0.6,
+            f"{length_m:g} m",
+            ha="center",
+            va="bottom",
+            fontsize=8,
+            zorder=9,
+        )
 
     with ts.style():
-        fig, axes = plt.subplots(2, 1, figsize=ts.size(1.0, 1.3 * aspect + 0.06),
-                                 layout="constrained")
+        fig, axes = plt.subplots(
+            2, 1, figsize=ts.size(1.0, 1.3 * aspect + 0.06), layout="constrained"
+        )
         for ax in axes:
             ax.set_aspect("equal")
             ax.set_xticks([])
@@ -666,38 +904,99 @@ def figure_release(out_dir, evaluation_dir, avalanche_id):
         cells(ax, potential, colors["potential"], 0.6)
         outline(ax, roi)
         for row, col, start, point, _ in exits:
-            kind = ("crown" if crown[row, col] else
-                    "removed" if candidates[row, col] else "flank")
-            ax.add_patch(plt.Rectangle((col, row), 1, 1, facecolor=colors[kind], alpha=0.45,
-                                       edgecolor="none", zorder=4))
-            ax.add_patch(FancyArrowPatch(
-                tuple(start), tuple(point), arrowstyle="-|>,head_length=2.6,head_width=1.3",
-                mutation_scale=1.0, color=colors[kind], linewidth=0.7, zorder=7,
-                shrinkA=0.0, shrinkB=0.0))
-        handles = [Line2D([], [], color=colors["outline"], linewidth=0.9,
-                          label=r"outline $\mathcal{M}$"),
-                   Patch(facecolor=colors["potential"], alpha=0.6,
-                         label="potential release\ncells $P$")]
-        handles += [Patch(facecolor=colors[k], alpha=0.6, label=text) for k, text in kinds]
-        ax.legend(handles=handles, loc="upper left", bbox_to_anchor=(1.01, 1.0),
-                  borderaxespad=0.0, fontsize=7, handlelength=1.4)
+            kind = (
+                "crown"
+                if crown[row, col]
+                else "removed"
+                if candidates[row, col]
+                else "flank"
+            )
+            ax.add_patch(
+                plt.Rectangle(
+                    (col, row),
+                    1,
+                    1,
+                    facecolor=colors[kind],
+                    alpha=0.45,
+                    edgecolor="none",
+                    zorder=4,
+                )
+            )
+            ax.add_patch(
+                FancyArrowPatch(
+                    tuple(start),
+                    tuple(point),
+                    arrowstyle="-|>,head_length=2.6,head_width=1.3",
+                    mutation_scale=1.0,
+                    color=colors[kind],
+                    linewidth=0.7,
+                    zorder=7,
+                    shrinkA=0.0,
+                    shrinkB=0.0,
+                )
+            )
+        handles = [
+            Line2D(
+                [],
+                [],
+                color=colors["outline"],
+                linewidth=0.9,
+                label=r"outline $\mathcal{M}$",
+            ),
+            Patch(
+                facecolor=colors["potential"],
+                alpha=0.6,
+                label="potential release\ncells $P$",
+            ),
+        ]
+        handles += [
+            Patch(facecolor=colors[k], alpha=0.6, label=text) for k, text in kinds
+        ]
+        ax.legend(
+            handles=handles,
+            loc="upper left",
+            bbox_to_anchor=(1.01, 1.0),
+            borderaxespad=0.0,
+            fontsize=7,
+            handlelength=1.4,
+        )
         ts.panel_label(ax, "a")
 
         # (b) geodesic distance to the crown line and the release area
         ax = axes[1]
-        shown = np.ma.masked_invalid(np.where(roi & np.isfinite(distance), distance, np.nan))
-        image = ax.imshow(shown, cmap="viridis", extent=full, origin="lower",
-                          interpolation="nearest", zorder=3)
+        shown = np.ma.masked_invalid(
+            np.where(roi & np.isfinite(distance), distance, np.nan)
+        )
+        image = ax.imshow(
+            shown,
+            cmap="viridis",
+            extent=full,
+            origin="lower",
+            interpolation="nearest",
+            zorder=3,
+        )
         outline(ax, roi, lw=0.6, color="0.3")
         outline(ax, release, lw=1.4, color=ts.BLACK, zorder=7)
         cells(ax, crown, colors["crown"], zorder=6)
-        bar = fig.colorbar(image, ax=ax, location="right", shrink=0.9, pad=0.01, aspect=15)
+        bar = fig.colorbar(
+            image, ax=ax, location="right", shrink=0.9, pad=0.01, aspect=15
+        )
         bar.set_label(r"geodesic distance $d$ (m)")
-        ax.legend(handles=[Patch(facecolor=colors["crown"], label="crown line $C$"),
-                           Line2D([], [], color=ts.BLACK, linewidth=1.4,
-                                  label=r"release area $R$")],
-                  loc="lower left", borderaxespad=0.4, fontsize=7, handlelength=1.4,
-                  frameon=True, framealpha=0.9, edgecolor="none")
+        ax.legend(
+            handles=[
+                Patch(facecolor=colors["crown"], label="crown line $C$"),
+                Line2D(
+                    [], [], color=ts.BLACK, linewidth=1.4, label=r"release area $R$"
+                ),
+            ],
+            loc="lower left",
+            borderaxespad=0.4,
+            fontsize=7,
+            handlelength=1.4,
+            frameon=True,
+            framealpha=0.9,
+            edgecolor="none",
+        )
         ts.panel_label(ax, "b")
 
         ts.save(fig, out_dir, f"method_release_area_{avalanche_id}")
@@ -710,7 +1009,7 @@ def figure_release(out_dir, evaluation_dir, avalanche_id):
 def bspline(eta):
     """Quadratic B-spline S(eta) of Eq. eq:bspline."""
     a = np.abs(eta)
-    return np.where(a < 0.5, 0.75 - a ** 2, np.where(a < 1.5, 0.5 * (1.5 - a) ** 2, 0.0))
+    return np.where(a < 0.5, 0.75 - a**2, np.where(a < 1.5, 0.5 * (1.5 - a) ** 2, 0.0))
 
 
 def figure_mpm(out_dir):
@@ -718,11 +1017,21 @@ def figure_mpm(out_dir):
     import thesis_style as ts
 
     nodes = np.array([(i, j) for i in range(-2, 3) for j in range(-2, 3)], dtype=float)
-    xp = np.array([0.3, -0.2])                # particle at step n
-    xp_new = np.array([1.05, 0.25])           # particle after advection
+    xp = np.array([0.3, -0.2])  # particle at step n
+    xp_new = np.array([1.05, 0.25])  # particle after advection
     up, up_new = np.array([0.75, 0.3]), np.array([0.8, 0.5])
-    others = np.array([[-1.3, 0.8], [-0.6, -1.2], [0.9, 1.1], [1.6, -0.9], [-1.5, -0.4],
-                       [0.2, 0.9], [-0.4, 0.3], [1.25, -0.3]])
+    others = np.array(
+        [
+            [-1.3, 0.8],
+            [-0.6, -1.2],
+            [0.9, 1.1],
+            [1.6, -0.9],
+            [-1.5, -0.4],
+            [0.2, 0.9],
+            [-0.4, 0.3],
+            [1.25, -0.3],
+        ]
+    )
 
     def weights(x):
         eta = nodes - x
@@ -731,8 +1040,9 @@ def figure_mpm(out_dir):
     w, w_new = weights(xp), weights(xp_new)
     # nodal velocities: before (projected) and after the grid update
     rng = np.random.default_rng(3)
-    node_mass = np.array([sum(weights(o)[k] for o in np.vstack([others, xp]))
-                          for k in range(len(nodes))])
+    node_mass = np.array(
+        [sum(weights(o)[k] for o in np.vstack([others, xp])) for k in range(len(nodes))]
+    )
     has_mass = node_mass > 0.02
     u_before = 0.45 * np.array([1.0, 0.3]) + 0.12 * rng.standard_normal((len(nodes), 2))
     u_after = u_before + np.array([0.3, 0.15])  # gravity and pressure, less friction
@@ -740,8 +1050,10 @@ def figure_mpm(out_dir):
 
     with ts.style():
         fig, axes = plt.subplots(2, 2, figsize=ts.size(1.0, 0.98), layout="constrained")
-        for ax, title in zip(axes.flat, ("particle to grid", "grid update",
-                                         "grid to particle", "advection")):
+        for ax, title in zip(
+            axes.flat,
+            ("particle to grid", "grid update", "grid to particle", "advection"),
+        ):
             ax.set_aspect("equal")
             ax.axis("off")
             ax.set_xlim(-2.5, 2.5)
@@ -757,10 +1069,24 @@ def figure_mpm(out_dir):
                 if wk <= 0:
                     continue
                 start, end = (node, center) if toward_particle else (center, node)
-                vector(ax, start, end, colors["transfer"], lw=0.4 + 2.2 * wk, zorder=3,
-                       shrink=3.0)
-                ax.scatter(*node, marker="s", s=10 + 160 * wk, color=colors["node"],
-                           alpha=0.85, zorder=4, linewidths=0)
+                vector(
+                    ax,
+                    start,
+                    end,
+                    colors["transfer"],
+                    lw=0.4 + 2.2 * wk,
+                    zorder=3,
+                    shrink=3.0,
+                )
+                ax.scatter(
+                    *node,
+                    marker="s",
+                    s=10 + 160 * wk,
+                    color=colors["node"],
+                    alpha=0.85,
+                    zorder=4,
+                    linewidths=0,
+                )
 
         # (a) particle to grid
         ax = axes[0, 0]
@@ -768,10 +1094,21 @@ def figure_mpm(out_dir):
         stencil(ax, w, xp, toward_particle=False)
         ax.scatter(*xp, s=26, color=colors["p"], zorder=6)
         vector(ax, xp, xp + up, colors["u"], lw=1.5, zorder=7)
-        label(ax, xp + up + (0.1, 0.12), r"$\mathbf{u}_p, \mathbf{C}_p$", colors["u"],
-              ha="left")
-        label(ax, (0.0, -2.42), r"$m_i = \sum_p w_{ip}\, m_p$", va="bottom", fontsize=8,
-              bbox={"facecolor": "white", "edgecolor": "none", "pad": 1.0})
+        label(
+            ax,
+            xp + up + (0.1, 0.12),
+            r"$\mathbf{u}_p, \mathbf{C}_p$",
+            colors["u"],
+            ha="left",
+        )
+        label(
+            ax,
+            (0.0, -2.42),
+            r"$m_i = \sum_p w_{ip}\, m_p$",
+            va="bottom",
+            fontsize=8,
+            bbox={"facecolor": "white", "edgecolor": "none", "pad": 1.0},
+        )
         ts.panel_label(ax, "a", loc=(0.0, 1.06))
 
         # (b) grid update on the nodes with mass
@@ -779,11 +1116,26 @@ def figure_mpm(out_dir):
         for node, a, b in zip(nodes[has_mass], u_before[has_mass], u_after[has_mass]):
             vector(ax, node, node + 0.6 * a, "0.55", lw=0.8, zorder=3)
             vector(ax, node, node + 0.6 * b, colors["node"], lw=1.1, zorder=4)
-        label(ax, (-0.1, -2.42), r"$\tilde{\mathbf{u}}_i$", "0.45", ha="right", va="bottom",
-              fontsize=8, bbox={"facecolor": "white", "edgecolor": "none", "pad": 1.0})
-        label(ax, (0.1, -2.42), r"$\rightarrow\ \mathbf{u}^{n+1}_i$", colors["node"],
-              ha="left", va="bottom", fontsize=8,
-              bbox={"facecolor": "white", "edgecolor": "none", "pad": 1.0})
+        label(
+            ax,
+            (-0.1, -2.42),
+            r"$\tilde{\mathbf{u}}_i$",
+            "0.45",
+            ha="right",
+            va="bottom",
+            fontsize=8,
+            bbox={"facecolor": "white", "edgecolor": "none", "pad": 1.0},
+        )
+        label(
+            ax,
+            (0.1, -2.42),
+            r"$\rightarrow\ \mathbf{u}^{n+1}_i$",
+            colors["node"],
+            ha="left",
+            va="bottom",
+            fontsize=8,
+            bbox={"facecolor": "white", "edgecolor": "none", "pad": 1.0},
+        )
         ts.panel_label(ax, "b", loc=(0.0, 1.06))
 
         # (c) grid to particle
@@ -791,32 +1143,75 @@ def figure_mpm(out_dir):
         stencil(ax, w, xp, toward_particle=True)
         ax.scatter(*xp, s=26, color=colors["p"], zorder=6)
         vector(ax, xp, xp + up_new, colors["u"], lw=1.5, zorder=7)
-        label(ax, xp + up_new + (0.1, 0.12), r"$\mathbf{u}^{n+1}_p, \mathbf{C}^{n+1}_p$",
-              colors["u"], ha="left")
-        label(ax, (0.0, -2.42), r"$\mathbf{u}^{n+1}_p = \sum_i w_{ip}\, \mathbf{u}^{n+1}_i$",
-              va="bottom", fontsize=8, bbox={"facecolor": "white", "edgecolor": "none", "pad": 1.0})
+        label(
+            ax,
+            xp + up_new + (0.1, 0.12),
+            r"$\mathbf{u}^{n+1}_p, \mathbf{C}^{n+1}_p$",
+            colors["u"],
+            ha="left",
+        )
+        label(
+            ax,
+            (0.0, -2.42),
+            r"$\mathbf{u}^{n+1}_p = \sum_i w_{ip}\, \mathbf{u}^{n+1}_i$",
+            va="bottom",
+            fontsize=8,
+            bbox={"facecolor": "white", "edgecolor": "none", "pad": 1.0},
+        )
         ts.panel_label(ax, "c", loc=(0.0, 1.06))
 
         # (d) advection along the bed with the new stencil
         ax = axes[1, 1]
         for node, wk in zip(nodes, w):
             if wk > 0:
-                ax.scatter(*node, marker="s", s=10 + 160 * wk, facecolor="none",
-                           edgecolor="0.55", linewidths=0.6, zorder=3)
+                ax.scatter(
+                    *node,
+                    marker="s",
+                    s=10 + 160 * wk,
+                    facecolor="none",
+                    edgecolor="0.55",
+                    linewidths=0.6,
+                    zorder=3,
+                )
         for node, wk in zip(nodes, w_new):
             if wk > 0:
-                ax.scatter(*node, marker="s", s=10 + 160 * wk, color=colors["node"],
-                           alpha=0.85, zorder=4, linewidths=0)
-        path = np.array([xp + s * (xp_new - xp) + (0, 0.12 * math.sin(math.pi * s))
-                         for s in np.linspace(0, 1, 30)])
+                ax.scatter(
+                    *node,
+                    marker="s",
+                    s=10 + 160 * wk,
+                    color=colors["node"],
+                    alpha=0.85,
+                    zorder=4,
+                    linewidths=0,
+                )
+        path = np.array(
+            [
+                xp + s * (xp_new - xp) + (0, 0.12 * math.sin(math.pi * s))
+                for s in np.linspace(0, 1, 30)
+            ]
+        )
         ax.plot(*path.T, color=colors["p"], linewidth=1.0, linestyle="--", zorder=5)
-        ax.scatter(*xp, s=26, facecolor="white", edgecolor=colors["p"], linewidths=1.0,
-                   zorder=6)
+        ax.scatter(
+            *xp,
+            s=26,
+            facecolor="white",
+            edgecolor=colors["p"],
+            linewidths=1.0,
+            zorder=6,
+        )
         ax.scatter(*xp_new, s=26, color=colors["p"], zorder=6)
         label(ax, xp + (-0.1, -0.3), r"$\mathbf{x}_p^{n}$", colors["p"], ha="right")
-        label(ax, xp_new + (0.12, -0.3), r"$\mathbf{x}_p^{n+1}$", colors["p"], ha="left")
-        label(ax, (0.0, -2.42), "arc step and rotation", va="bottom", fontsize=8,
-              bbox={"facecolor": "white", "edgecolor": "none", "pad": 1.0})
+        label(
+            ax, xp_new + (0.12, -0.3), r"$\mathbf{x}_p^{n+1}$", colors["p"], ha="left"
+        )
+        label(
+            ax,
+            (0.0, -2.42),
+            "arc step and rotation",
+            va="bottom",
+            fontsize=8,
+            bbox={"facecolor": "white", "edgecolor": "none", "pad": 1.0},
+        )
         ts.panel_label(ax, "d", loc=(0.0, 1.06))
         ts.save(fig, out_dir, "method_mpm_step")
 
@@ -841,7 +1236,9 @@ def run_simulation(evaluation_dir, avalanche_id, mu, xi):
         table = pd.read_csv("avalanche_outline_selection.csv").set_index("id")
         release_swe = float(table.loc[avalanche_id, "swe_diff"])
         outline = OUTLINES_SUBDIR / f"polygon_{avalanche_id}.shp"
-        settings = dict(BASE_SETTINGS, outlines_path=str(outline), release_swe=release_swe)
+        settings = dict(
+            BASE_SETTINGS, outlines_path=str(outline), release_swe=release_swe
+        )
         sim = avalanchers.PySimulation.new()
         sim.create(settings)
         dem, roi = np.asarray(sim.dem, float), np.asarray(sim.roi, bool)
@@ -850,10 +1247,17 @@ def run_simulation(evaluation_dir, avalanche_id, mu, xi):
         # area sets the fraction unless the base settings fix it
         if "release_area_fraction" not in settings:
             settings["release_area_fraction"] = float(
-                release_area_fraction(roi.sum() * float(sim.cell_size) ** 2))
+                release_area_fraction(roi.sum() * float(sim.cell_size) ** 2)
+            )
         sim = avalanchers.PySimulation.new()
-        sim.create(dict(settings, release_min_elevation=z_min, friction_coefficient=mu,
-                        drag_coefficient=xi))
+        sim.create(
+            dict(
+                settings,
+                release_min_elevation=z_min,
+                friction_coefficient=mu,
+                drag_coefficient=xi,
+            )
+        )
         sim.prepare()
         sim.run()
         evaluation = sim.evaluate()
@@ -862,14 +1266,28 @@ def run_simulation(evaluation_dir, avalanche_id, mu, xi):
             "roi": np.asarray(sim.roi, bool),
             "release": np.asarray(sim.release_areas, float) > 0,
             "peak": np.asarray(sim.peak_flow_thickness, float),
-            "com": np.stack([np.asarray(sim.center_of_mass_x, float),
-                             np.asarray(sim.center_of_mass_y, float),
-                             np.asarray(sim.center_of_mass_z, float)], axis=1),
+            "com": np.stack(
+                [
+                    np.asarray(sim.center_of_mass_x, float),
+                    np.asarray(sim.center_of_mass_y, float),
+                    np.asarray(sim.center_of_mass_z, float),
+                ],
+                axis=1,
+            ),
             "cell_size": float(sim.cell_size),
             "summary": dict(sim.run_summary()),
-            "engine": {key: float(evaluation[key]) for key in
-                       ("iou", "chamfer", "beeline_3d", "beeline_3d_ref", "peak_velocity")},
-            "mu": mu, "xi": xi,
+            "engine": {
+                key: float(evaluation[key])
+                for key in (
+                    "iou",
+                    "chamfer",
+                    "beeline_3d",
+                    "beeline_3d_ref",
+                    "peak_velocity",
+                )
+            },
+            "mu": mu,
+            "xi": xi,
         }
     return result
 
@@ -899,15 +1317,27 @@ def footprint_metrics(run):
     s_sim, hi_sim, lo_sim = beeline(sim)
     s_obs, hi_obs, lo_obs = beeline(obs)
     return {
-        "sim": sim, "obs": obs, "release": release,
-        "hit": sim_out & obs_out, "over": sim_out & ~obs, "miss": obs_out & ~sim,
-        "d_obs": d_obs, "near_obs": near_obs, "d_sim": d_sim, "near_sim": near_sim,
+        "sim": sim,
+        "obs": obs,
+        "release": release,
+        "hit": sim_out & obs_out,
+        "over": sim_out & ~obs,
+        "miss": obs_out & ~sim,
+        "d_obs": d_obs,
+        "near_obs": near_obs,
+        "d_sim": d_sim,
+        "near_sim": near_sim,
         # L_dist relative to the observed length (Eq. eq:chamfer, as in
         # calibration/objective.py); the engine returns the chamfer in metres
-        "L_area": 1.0 - iou, "L_dist": (term_sim + term_obs) / s_obs,
+        "L_area": 1.0 - iou,
+        "L_dist": (term_sim + term_obs) / s_obs,
         "chamfer_m": term_sim + term_obs,
-        "L_runout": abs(s_sim - s_obs) / s_obs, "iou": iou,
-        "s_sim": s_sim, "s_obs": s_obs, "ends_sim": (hi_sim, lo_sim), "ends_obs": (hi_obs, lo_obs),
+        "L_runout": abs(s_sim - s_obs) / s_obs,
+        "iou": iou,
+        "s_sim": s_sim,
+        "s_obs": s_obs,
+        "ends_sim": (hi_sim, lo_sim),
+        "ends_obs": (hi_obs, lo_obs),
     }
 
 
@@ -928,34 +1358,60 @@ def spread_cells(mask, distance, count, spacing):
 
 def crop_to(mask, margin):
     rows, cols = np.nonzero(mask)
-    return (max(cols.min() - margin, 0), min(cols.max() + margin + 1, mask.shape[1]),
-            max(rows.min() - margin, 0), min(rows.max() + margin + 1, mask.shape[0]))
+    return (
+        max(cols.min() - margin, 0),
+        min(cols.max() + margin + 1, mask.shape[1]),
+        max(rows.min() - margin, 0),
+        min(rows.max() + margin + 1, mask.shape[0]),
+    )
 
 
 def map_axes(ax, dem, view, cell, bar_m=50, contour_levels=12):
     import thesis_style as ts
+
     ax.set_aspect("equal")
     ax.set_xticks([])
     ax.set_yticks([])
     ax.grid(False)
-    ts.hillshade(ax, dem, (0, dem.shape[1], 0, dem.shape[0]), 1.0,
-                 contour_levels=contour_levels)
+    ts.hillshade(
+        ax, dem, (0, dem.shape[1], 0, dem.shape[0]), 1.0, contour_levels=contour_levels
+    )
     c_lo, c_hi, r_lo, r_hi = view
     ax.set_xlim(c_lo, c_hi)
     ax.set_ylim(r_lo, r_hi)
     length = bar_m / cell
     x0, y0 = c_hi - length - 1.5, r_lo + 1.5
-    ax.plot([x0, x0 + length], [y0, y0], color="black", linewidth=1.5,
-            solid_capstyle="butt", zorder=9)
-    ax.text(x0 + length / 2, y0 + 0.6, f"{bar_m:g} m", ha="center", va="bottom",
-            fontsize=8, zorder=9)
+    ax.plot(
+        [x0, x0 + length],
+        [y0, y0],
+        color="black",
+        linewidth=1.5,
+        solid_capstyle="butt",
+        zorder=9,
+    )
+    ax.text(
+        x0 + length / 2,
+        y0 + 0.6,
+        f"{bar_m:g} m",
+        ha="center",
+        va="bottom",
+        fontsize=8,
+        zorder=9,
+    )
 
 
 def mask_image(ax, mask, color, alpha=1.0, zorder=3):
     from matplotlib.colors import ListedColormap
-    ax.imshow(np.ma.masked_where(~mask, mask.astype(float)), cmap=ListedColormap([color]),
-              alpha=alpha, extent=(0, mask.shape[1], 0, mask.shape[0]), origin="lower",
-              interpolation="nearest", zorder=zorder)
+
+    ax.imshow(
+        np.ma.masked_where(~mask, mask.astype(float)),
+        cmap=ListedColormap([color]),
+        alpha=alpha,
+        extent=(0, mask.shape[1], 0, mask.shape[0]),
+        origin="lower",
+        interpolation="nearest",
+        zorder=zorder,
+    )
 
 
 def figure_loss(out_dir, evaluation_dir, avalanche_id):
@@ -965,73 +1421,166 @@ def figure_loss(out_dir, evaluation_dir, avalanche_id):
     from matplotlib.lines import Line2D
     from matplotlib.patches import FancyArrowPatch, Patch
 
-    runs = [run_simulation(evaluation_dir, avalanche_id, mu, xi) for mu, xi in LOSS_RUNS]
+    runs = [
+        run_simulation(evaluation_dir, avalanche_id, mu, xi) for mu, xi in LOSS_RUNS
+    ]
     metrics = [footprint_metrics(run) for run in runs]
     for run, m in zip(runs, metrics):
-        print(f"loss run mu {run['mu']}, xi {run['xi']}: IoU {m['iou']:.3f} "
-              f"(engine {run['engine']['iou']:.3f}), chamfer "
-              f"{m['chamfer_m']:.2f} m (engine {run['engine']['chamfer']:.2f} m), "
-              f"L_dist {m['L_dist']:.4f}, s_sim {m['s_sim']:.0f} m "
-              f"(engine {run['engine']['beeline_3d']:.0f}), s_obs {m['s_obs']:.0f} m "
-              f"(engine {run['engine']['beeline_3d_ref']:.0f})")
+        print(
+            f"loss run mu {run['mu']}, xi {run['xi']}: IoU {m['iou']:.3f} "
+            f"(engine {run['engine']['iou']:.3f}), chamfer "
+            f"{m['chamfer_m']:.2f} m (engine {run['engine']['chamfer']:.2f} m), "
+            f"L_dist {m['L_dist']:.4f}, s_sim {m['s_sim']:.0f} m "
+            f"(engine {run['engine']['beeline_3d']:.0f}), s_obs {m['s_obs']:.0f} m "
+            f"(engine {run['engine']['beeline_3d_ref']:.0f})"
+        )
 
     dem, cell = runs[0]["dem"], runs[0]["cell_size"]
     view = crop_to(metrics[0]["obs"] | metrics[0]["sim"] | metrics[1]["sim"], 3)
     aspect = (view[3] - view[2]) / (view[1] - view[0])
-    colors = {"hit": ts.GREEN, "over": ts.VERMILION, "miss": ts.BLUE, "release": "0.35",
-              "sim": ts.VERMILION, "obs": ts.BLUE}
+    colors = {
+        "hit": ts.GREEN,
+        "over": ts.VERMILION,
+        "miss": ts.BLUE,
+        "release": "0.35",
+        "sim": ts.VERMILION,
+        "obs": ts.BLUE,
+    }
 
     with ts.style():
-        fig, axes = plt.subplots(2, 1, figsize=ts.size(1.0, 1.3 * aspect + 0.06),
-                                 layout="constrained")
+        fig, axes = plt.subplots(
+            2, 1, figsize=ts.size(1.0, 1.3 * aspect + 0.06), layout="constrained"
+        )
         for ax, run, m, letter in zip(axes, runs, metrics, "ab"):
             map_axes(ax, dem, view, cell)
             mask_image(ax, m["hit"], colors["hit"], 0.55)
             mask_image(ax, m["over"], colors["over"], 0.55)
             mask_image(ax, m["miss"], colors["miss"], 0.45)
             mask_image(ax, m["release"], colors["release"], 0.55)
-            ax.add_collection(LineCollection(outline_edges(m["obs"]), colors=colors["obs"],
-                                             linewidths=0.8, zorder=6))
-            ax.add_collection(LineCollection(outline_edges(m["sim"]), colors=colors["sim"],
-                                             linewidths=0.8, zorder=6))
+            ax.add_collection(
+                LineCollection(
+                    outline_edges(m["obs"]),
+                    colors=colors["obs"],
+                    linewidths=0.8,
+                    zorder=6,
+                )
+            )
+            ax.add_collection(
+                LineCollection(
+                    outline_edges(m["sim"]),
+                    colors=colors["sim"],
+                    linewidths=0.8,
+                    zorder=6,
+                )
+            )
             # nearest-cell distances of the Chamfer distance
-            for key, distance, nearest, color in (("over", "d_obs", "near_obs", colors["sim"]),
-                                                  ("miss", "d_sim", "near_sim", colors["obs"])):
+            for key, distance, nearest, color in (
+                ("over", "d_obs", "near_obs", colors["sim"]),
+                ("miss", "d_sim", "near_sim", colors["obs"]),
+            ):
                 for r, c in spread_cells(m[key], m[distance], 5, 8):
                     target = (m[nearest][1][r, c] + 0.5, m[nearest][0][r, c] + 0.5)
-                    ax.add_patch(FancyArrowPatch(
-                        (c + 0.5, r + 0.5), target, arrowstyle="-|>,head_length=3,head_width=1.6",
-                        mutation_scale=1.0, color=color, linewidth=0.9, zorder=8))
+                    ax.add_patch(
+                        FancyArrowPatch(
+                            (c + 0.5, r + 0.5),
+                            target,
+                            arrowstyle="-|>,head_length=3,head_width=1.6",
+                            mutation_scale=1.0,
+                            color=color,
+                            linewidth=0.9,
+                            zorder=8,
+                        )
+                    )
             # avalanche length s between the highest and the lowest cell
-            for key, color in (("ends_obs", colors["obs"]), ("ends_sim", colors["sim"])):
+            for key, color in (
+                ("ends_obs", colors["obs"]),
+                ("ends_sim", colors["sim"]),
+            ):
                 (hr, hc), (lr, lc) = m[key]
-                ax.plot([hc + 0.5, lc + 0.5], [hr + 0.5, lr + 0.5], color=color,
-                        linewidth=1.0, linestyle=(0, (4, 2)), zorder=7)
-                ax.plot(hc + 0.5, hr + 0.5, marker="^", color=color, markersize=4, zorder=8)
-                ax.plot(lc + 0.5, lr + 0.5, marker="v", color=color, markersize=4, zorder=8)
-            ax.text(0.015, 0.03,
-                    rf"$\mu = {run['mu']:g}$, $\xi = {run['xi']:g}$ m s$^{{-2}}$" "\n"
-                    rf"$L_{{\mathrm{{area}}}} = {m['L_area']:.2f}$, "
-                    rf"$L_{{\mathrm{{dist}}}} = {m['L_dist']:.3f}$, "
-                    rf"$L_{{\mathrm{{runout}}}} = {m['L_runout']:.2f}$",
-                    transform=ax.transAxes, ha="left", va="bottom", fontsize=7, zorder=10,
-                    bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.85, "pad": 2.0})
+                ax.plot(
+                    [hc + 0.5, lc + 0.5],
+                    [hr + 0.5, lr + 0.5],
+                    color=color,
+                    linewidth=1.0,
+                    linestyle=(0, (4, 2)),
+                    zorder=7,
+                )
+                ax.plot(
+                    hc + 0.5, hr + 0.5, marker="^", color=color, markersize=4, zorder=8
+                )
+                ax.plot(
+                    lc + 0.5, lr + 0.5, marker="v", color=color, markersize=4, zorder=8
+                )
+            ax.text(
+                0.015,
+                0.03,
+                rf"$\mu = {run['mu']:g}$, $\xi = {run['xi']:g}$ m s$^{{-2}}$"
+                "\n"
+                rf"$L_{{\mathrm{{area}}}} = {m['L_area']:.2f}$, "
+                rf"$L_{{\mathrm{{dist}}}} = {m['L_dist']:.3f}$, "
+                rf"$L_{{\mathrm{{runout}}}} = {m['L_runout']:.2f}$",
+                transform=ax.transAxes,
+                ha="left",
+                va="bottom",
+                fontsize=7,
+                zorder=10,
+                bbox={
+                    "facecolor": "white",
+                    "edgecolor": "none",
+                    "alpha": 0.85,
+                    "pad": 2.0,
+                },
+            )
             ts.panel_label(ax, letter)
         handles = [
             Patch(facecolor=colors["release"], alpha=0.55, label="release area $R$"),
-            Patch(facecolor=colors["hit"], alpha=0.55,
-                  label=r"$A'_{\mathrm{sim}} \cap A'_{\mathrm{obs}}$"),
+            Patch(
+                facecolor=colors["hit"],
+                alpha=0.55,
+                label=r"$A'_{\mathrm{sim}} \cap A'_{\mathrm{obs}}$",
+            ),
             Patch(facecolor=colors["over"], alpha=0.55, label="simulated only"),
             Patch(facecolor=colors["miss"], alpha=0.45, label="observed only"),
-            Line2D([], [], color=colors["obs"], linewidth=0.8, label=r"outline $A_{\mathrm{obs}}$"),
-            Line2D([], [], color=colors["sim"], linewidth=0.8, label=r"footprint $A_{\mathrm{sim}}$"),
-            Line2D([], [], color="0.3", linewidth=0.9, marker=">", markersize=3,
-                   label="distance to the\nother footprint"),
-            Line2D([], [], color="0.3", linewidth=1.0, linestyle=(0, (4, 2)),
-                   label="length $s$, highest\nto lowest cell"),
+            Line2D(
+                [],
+                [],
+                color=colors["obs"],
+                linewidth=0.8,
+                label=r"outline $A_{\mathrm{obs}}$",
+            ),
+            Line2D(
+                [],
+                [],
+                color=colors["sim"],
+                linewidth=0.8,
+                label=r"footprint $A_{\mathrm{sim}}$",
+            ),
+            Line2D(
+                [],
+                [],
+                color="0.3",
+                linewidth=0.9,
+                marker=">",
+                markersize=3,
+                label="distance to the\nother footprint",
+            ),
+            Line2D(
+                [],
+                [],
+                color="0.3",
+                linewidth=1.0,
+                linestyle=(0, (4, 2)),
+                label="length $s$, highest\nto lowest cell",
+            ),
         ]
-        axes[0].legend(handles=handles, loc="upper left", bbox_to_anchor=(1.01, 1.0),
-                       borderaxespad=0.0, fontsize=7, handlelength=1.4)
+        axes[0].legend(
+            handles=handles,
+            loc="upper left",
+            bbox_to_anchor=(1.01, 1.0),
+            borderaxespad=0.0,
+            fontsize=7,
+            handlelength=1.4,
+        )
         ts.save(fig, out_dir, f"method_loss_{avalanche_id}")
 
 
@@ -1048,24 +1597,33 @@ def figure_com(out_dir, evaluation_dir, avalanche_id):
     cell = run["cell_size"]
     com = run["com"]
     com = com[np.all(np.isfinite(com), axis=1)]
-    xy = com[:, :2] / cell                      # metres from the DEM corner -> cells
+    xy = com[:, :2] / cell  # metres from the DEM corner -> cells
     steps = np.linalg.norm(np.diff(com[:, :2], axis=0), axis=1)
     s2d = np.concatenate([[0.0], np.cumsum(steps)])
-    s3d = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(com, axis=0), axis=1))])
+    s3d = np.concatenate(
+        [[0.0], np.cumsum(np.linalg.norm(np.diff(com, axis=0), axis=1))]
+    )
     drop = com[0, 2] - com[-1, 2]
     alpha = math.degrees(math.atan2(drop, s2d[-1]))
     summary = run["summary"]
-    print(f"COM: s_2D {s2d[-1]:.1f} m (engine {summary['travel_length_2d']:.1f}), s_3D "
-          f"{s3d[-1]:.1f} m (engine {summary['travel_length_3d']:.1f}), drop {drop:.1f} m "
-          f"(engine {summary['travel_vertical_drop']:.1f}), alpha {alpha:.1f} deg "
-          f"(engine {summary['travel_angle']:.1f}), s of the footprint {m['s_sim']:.0f} m")
+    print(
+        f"COM: s_2D {s2d[-1]:.1f} m (engine {summary['travel_length_2d']:.1f}), s_3D "
+        f"{s3d[-1]:.1f} m (engine {summary['travel_length_3d']:.1f}), drop {drop:.1f} m "
+        f"(engine {summary['travel_vertical_drop']:.1f}), alpha {alpha:.1f} deg "
+        f"(engine {summary['travel_angle']:.1f}), s of the footprint {m['s_sim']:.0f} m"
+    )
 
     from matplotlib.ticker import MaxNLocator
 
     view = crop_to(m["obs"] | m["sim"], 3)
     width_cells, height_cells = view[1] - view[0], view[3] - view[2]
-    colors = {"sim": ts.SKY, "com": ts.BLACK, "s": ts.VERMILION, "alpha": ts.BLUE,
-              "release": ts.PURPLE}
+    colors = {
+        "sim": ts.SKY,
+        "com": ts.BLACK,
+        "s": ts.VERMILION,
+        "alpha": ts.BLUE,
+        "release": ts.PURPLE,
+    }
     # (b) in equal axes: its limits set its height; its elevation ticks are
     # the contour levels of (a)
     x_lim = (-0.08 * s2d[-1], 1.22 * s2d[-1])
@@ -1077,8 +1635,10 @@ def figure_com(out_dir, evaluation_dir, avalanche_id):
 
     with ts.style():
         # the legend right of (a) leaves about 0.68 of the width to the axes
-        fig = plt.figure(figsize=ts.size(1.0, 0.68 * (map_ratio + profile_ratio) + 0.14),
-                         layout="constrained")
+        fig = plt.figure(
+            figsize=ts.size(1.0, 0.68 * (map_ratio + profile_ratio) + 0.14),
+            layout="constrained",
+        )
         grid = fig.add_gridspec(2, 1, height_ratios=[map_ratio, profile_ratio])
         ax = fig.add_subplot(grid[0])
         map_axes(ax, run["dem"], view, cell, contour_levels=None)
@@ -1089,37 +1649,93 @@ def figure_com(out_dir, evaluation_dir, avalanche_id):
         step = z_ticks[1] - z_ticks[0]
         levels = z_ticks[0] + step * np.arange(
             math.floor((np.nanmin(dem_view) - z_ticks[0]) / step),
-            math.ceil((np.nanmax(dem_view) - z_ticks[0]) / step) + 1)
-        contours = ax.contour(np.arange(c_lo, c_hi) + 0.5, np.arange(r_lo, r_hi) + 0.5,
-                              dem_view, levels=levels, colors="0.35", linewidths=0.45,
-                              zorder=4)
-        for text in ax.clabel(contours, fmt="%.0f", fontsize=6, inline=True,
-                              inline_spacing=2):
+            math.ceil((np.nanmax(dem_view) - z_ticks[0]) / step) + 1,
+        )
+        contours = ax.contour(
+            np.arange(c_lo, c_hi) + 0.5,
+            np.arange(r_lo, r_hi) + 0.5,
+            dem_view,
+            levels=levels,
+            colors="0.35",
+            linewidths=0.45,
+            zorder=4,
+        )
+        for text in ax.clabel(
+            contours, fmt="%.0f", fontsize=6, inline=True, inline_spacing=2
+        ):
             text.set_zorder(5)
         mask_image(ax, m["sim"], colors["sim"], 0.6)
-        ax.add_collection(LineCollection(outline_edges(m["obs"]), colors="0.2",
-                                         linewidths=0.7, zorder=6))
-        ax.add_collection(LineCollection(outline_edges(m["release"]), colors=colors["release"],
-                                         linewidths=1.0, zorder=6))
+        ax.add_collection(
+            LineCollection(
+                outline_edges(m["obs"]), colors="0.2", linewidths=0.7, zorder=6
+            )
+        )
+        ax.add_collection(
+            LineCollection(
+                outline_edges(m["release"]),
+                colors=colors["release"],
+                linewidths=1.0,
+                zorder=6,
+            )
+        )
         ax.plot(*xy.T, color=colors["com"], linewidth=1.2, zorder=8)
         ax.plot(*xy[0], "o", color=colors["com"], markersize=4, zorder=9)
         ax.plot(*xy[-1], "s", color=colors["com"], markersize=4, zorder=9)
         (hr, hc), (lr, lc) = m["ends_sim"]
-        ax.plot([hc + 0.5, lc + 0.5], [hr + 0.5, lr + 0.5], color=colors["s"], linewidth=1.0,
-                linestyle=(0, (4, 2)), zorder=7)
-        ax.plot(hc + 0.5, hr + 0.5, marker="^", color=colors["s"], markersize=4, zorder=8)
-        ax.plot(lc + 0.5, lr + 0.5, marker="v", color=colors["s"], markersize=4, zorder=8)
-        ax.legend(handles=[
-            Patch(facecolor=colors["sim"], alpha=0.6, label=r"footprint $A_{\mathrm{sim}}$"),
-            Line2D([], [], color="0.2", linewidth=0.7, label="outline"),
-            Line2D([], [], color=colors["release"], linewidth=1.0, label="release area $R$"),
-            Line2D([], [], color="0.35", linewidth=0.45, label="contour lines (m)"),
-            Line2D([], [], color=colors["com"], linewidth=1.2, marker="o", markersize=3,
-                   label=f"COM path, $s_{{\\mathrm{{3D}}}} = {s3d[-1]:.0f}$ m"),
-            Line2D([], [], color=colors["s"], linewidth=1.0, linestyle=(0, (4, 2)),
-                   label=f"length $s = {m['s_sim']:.0f}$ m"),
-        ], loc="upper left", bbox_to_anchor=(1.01, 1.0), borderaxespad=0.0, fontsize=7,
-            handlelength=1.6)
+        ax.plot(
+            [hc + 0.5, lc + 0.5],
+            [hr + 0.5, lr + 0.5],
+            color=colors["s"],
+            linewidth=1.0,
+            linestyle=(0, (4, 2)),
+            zorder=7,
+        )
+        ax.plot(
+            hc + 0.5, hr + 0.5, marker="^", color=colors["s"], markersize=4, zorder=8
+        )
+        ax.plot(
+            lc + 0.5, lr + 0.5, marker="v", color=colors["s"], markersize=4, zorder=8
+        )
+        ax.legend(
+            handles=[
+                Patch(
+                    facecolor=colors["sim"],
+                    alpha=0.6,
+                    label=r"footprint $A_{\mathrm{sim}}$",
+                ),
+                Line2D([], [], color="0.2", linewidth=0.7, label="outline"),
+                Line2D(
+                    [],
+                    [],
+                    color=colors["release"],
+                    linewidth=1.0,
+                    label="release area $R$",
+                ),
+                Line2D([], [], color="0.35", linewidth=0.45, label="contour lines (m)"),
+                Line2D(
+                    [],
+                    [],
+                    color=colors["com"],
+                    linewidth=1.2,
+                    marker="o",
+                    markersize=3,
+                    label=f"COM path, $s_{{\\mathrm{{3D}}}} = {s3d[-1]:.0f}$ m",
+                ),
+                Line2D(
+                    [],
+                    [],
+                    color=colors["s"],
+                    linewidth=1.0,
+                    linestyle=(0, (4, 2)),
+                    label=f"length $s = {m['s_sim']:.0f}$ m",
+                ),
+            ],
+            loc="upper left",
+            bbox_to_anchor=(1.01, 1.0),
+            borderaxespad=0.0,
+            fontsize=7,
+            handlelength=1.6,
+        )
         ts.panel_label(ax, "a")
 
         # (b) elevation of the COM along its horizontal path
@@ -1127,19 +1743,54 @@ def figure_com(out_dir, evaluation_dir, avalanche_id):
         ax.plot(s2d, com[:, 2], color=colors["com"], linewidth=1.2)
         ax.plot(s2d[0], com[0, 2], "o", color=colors["com"], markersize=4)
         ax.plot(s2d[-1], com[-1, 2], "s", color=colors["com"], markersize=4)
-        ax.plot([0, s2d[-1]], [com[0, 2], com[-1, 2]], color=colors["alpha"], linewidth=0.9,
-                linestyle=(0, (4, 2)))
-        ax.plot([0, s2d[-1]], [com[-1, 2]] * 2, color="0.5", linewidth=0.5, linestyle=":")
-        ax.annotate("", xy=(s2d[-1] * 1.02, com[-1, 2]), xytext=(s2d[-1] * 1.02, com[0, 2]),
-                    arrowprops={"arrowstyle": "<|-|>,head_length=0.35,head_width=0.15",
-                                    "color": "0.25", "linewidth": 0.6, "shrinkA": 0, "shrinkB": 0})
-        ax.text(s2d[-1] * 1.035, 0.5 * (com[0, 2] + com[-1, 2]),
-                rf"$\Delta Z = {drop:.0f}$ m", ha="left", va="center", fontsize=8)
-        ax.text(0.5 * s2d[-1], com[-1, 2] - 0.05 * drop,
-                rf"$s_{{\mathrm{{2D}}}} = {s2d[-1]:.0f}$ m", ha="center", va="top", fontsize=8)
+        ax.plot(
+            [0, s2d[-1]],
+            [com[0, 2], com[-1, 2]],
+            color=colors["alpha"],
+            linewidth=0.9,
+            linestyle=(0, (4, 2)),
+        )
+        ax.plot(
+            [0, s2d[-1]], [com[-1, 2]] * 2, color="0.5", linewidth=0.5, linestyle=":"
+        )
+        ax.annotate(
+            "",
+            xy=(s2d[-1] * 1.02, com[-1, 2]),
+            xytext=(s2d[-1] * 1.02, com[0, 2]),
+            arrowprops={
+                "arrowstyle": "<|-|>,head_length=0.35,head_width=0.15",
+                "color": "0.25",
+                "linewidth": 0.6,
+                "shrinkA": 0,
+                "shrinkB": 0,
+            },
+        )
+        ax.text(
+            s2d[-1] * 1.035,
+            0.5 * (com[0, 2] + com[-1, 2]),
+            rf"$\Delta Z = {drop:.0f}$ m",
+            ha="left",
+            va="center",
+            fontsize=8,
+        )
+        ax.text(
+            0.5 * s2d[-1],
+            com[-1, 2] - 0.05 * drop,
+            rf"$s_{{\mathrm{{2D}}}} = {s2d[-1]:.0f}$ m",
+            ha="center",
+            va="top",
+            fontsize=8,
+        )
         radius = 0.16 * s2d[-1]
-        ax.text(radius * 1.1, com[0, 2] - 0.06 * drop, rf"$\alpha = {alpha:.1f}^\circ$",
-                color=colors["alpha"], ha="left", va="top", fontsize=8)
+        ax.text(
+            radius * 1.1,
+            com[0, 2] - 0.06 * drop,
+            rf"$\alpha = {alpha:.1f}^\circ$",
+            color=colors["alpha"],
+            ha="left",
+            va="top",
+            fontsize=8,
+        )
         ax.set_xlabel(r"horizontal travel distance of the COM (m)")
         ax.set_ylabel(r"elevation $Z$ (m)")
         ax.set_xlim(*x_lim)
@@ -1163,14 +1814,16 @@ def friction_deceleration(law, speed, h, g_n, p=None):
     if law == "Coulomb":
         return np.full_like(u, p["mu"] * g_n)
     if law == "Voellmy":
-        return p["mu"] * g_n + G * u ** 2 / (p["xi"] * h)
+        return p["mu"] * g_n + G * u**2 / (p["xi"] * h)
     if law == "samosAT":
-        rs = u ** 2 / (g_n * h)
+        rs = u**2 / (g_n * h)
         drag = (math.log(max(h / 0.05, 1.0)) / 0.43 + 4.13) ** 2
-        return p["mu"] * g_n * (1.0 + 0.222 / (0.222 + rs)) + u ** 2 / (h * drag)
+        return p["mu"] * g_n * (1.0 + 0.222 / (0.222 + rs)) + u**2 / (h * drag)
     if law == r"$\mu(I)$":
         inertial = 2.5 * p["d_g"] * u / (h * math.sqrt(g_n * h))
-        mu_i = p["mu_s"] + (p["mu_2"] - p["mu_s"]) / (p["I_0"] / np.maximum(inertial, 1e-12) + 1)
+        mu_i = p["mu_s"] + (p["mu_2"] - p["mu_s"]) / (
+            p["I_0"] / np.maximum(inertial, 1e-12) + 1
+        )
         return mu_i * g_n
     if law == r"k-$\varepsilon$":
         k = k_epsilon_equilibrium(u, h, g_n, p)
@@ -1241,12 +1894,27 @@ def figure_friction(out_dir):
             for h, style in zip(depths, ("-", "--")):
                 if law == "Coulomb" and h != depths[0]:
                     continue
-                ax.plot(speed, friction_deceleration(law, speed, h, g_n), color=colors[law],
-                        linestyle=style, label=law if h == depths[0] else None)
-        ax.axhline(G * math.sin(math.radians(theta)), color="0.45", linewidth=0.8,
-                   linestyle=":")
-        ax.text(1.0, G * math.sin(math.radians(theta)) + 0.15, r"$g \sin\theta$",
-                color="0.35", fontsize=8, va="bottom")
+                ax.plot(
+                    speed,
+                    friction_deceleration(law, speed, h, g_n),
+                    color=colors[law],
+                    linestyle=style,
+                    label=law if h == depths[0] else None,
+                )
+        ax.axhline(
+            G * math.sin(math.radians(theta)),
+            color="0.45",
+            linewidth=0.8,
+            linestyle=":",
+        )
+        ax.text(
+            1.0,
+            G * math.sin(math.radians(theta)) + 0.15,
+            r"$g \sin\theta$",
+            color="0.35",
+            fontsize=8,
+            va="bottom",
+        )
         ax.set_xlabel(r"speed $\Vert\mathbf{u}\Vert$ (m s$^{-1}$)")
         ax.set_ylabel(r"friction deceleration $a_f$ (m s$^{-2}$)")
         ax.set_xlim(0, speed[-1])
@@ -1258,18 +1926,32 @@ def figure_friction(out_dir):
         for law in laws[1:]:
             for h, style in zip(depths, ("-", "--")):
                 u = np.array([steady_speed(law, a, h) for a in angles])
-                ax.plot(angles, np.where(np.isfinite(u), u, np.nan), color=colors[law],
-                        linestyle=style)
+                ax.plot(
+                    angles,
+                    np.where(np.isfinite(u), u, np.nan),
+                    color=colors[law],
+                    linestyle=style,
+                )
         mu = FRICTION_PARAMETERS["mu"]
         # onset of motion: tan(theta) = mu for Coulomb and Voellmy, 2 mu for
         # samosAT at rest, mu_s for mu(I)
-        for value, text, y, side in ((mu, r"$\arctan\mu$", 44, -1),
-                                     (FRICTION_PARAMETERS["mu_s"], r"$\arctan\mu_s$", 59, -1),
-                                     (2 * mu, r"$\arctan 2\mu$", 59, 1)):
+        for value, text, y, side in (
+            (mu, r"$\arctan\mu$", 44, -1),
+            (FRICTION_PARAMETERS["mu_s"], r"$\arctan\mu_s$", 59, -1),
+            (2 * mu, r"$\arctan 2\mu$", 59, 1),
+        ):
             angle = math.degrees(math.atan(value))
             ax.axvline(angle, color="0.45", linewidth=0.6, linestyle=":")
-            ax.text(angle + 0.45 * side, y, text, fontsize=7, color="0.35", va="top",
-                    ha="left" if side > 0 else "right", rotation=90)
+            ax.text(
+                angle + 0.45 * side,
+                y,
+                text,
+                fontsize=7,
+                color="0.35",
+                va="top",
+                ha="left" if side > 0 else "right",
+                rotation=90,
+            )
         ax.set_xlabel(r"slope angle $\theta$ ($^\circ$)")
         ax.set_ylabel(r"steady speed (m s$^{-1}$)")
         ax.set_xlim(angles[0], angles[-1])
@@ -1278,11 +1960,19 @@ def figure_friction(out_dir):
         ts.panel_label(ax, "b")
 
         from matplotlib.lines import Line2D
+
         handles = [Line2D([], [], color=colors[law], label=law) for law in laws]
-        handles += [Line2D([], [], color=ts.NEUTRAL, linestyle=style, label=f"$h = {h:g}$ m")
-                    for h, style in zip(depths, ("-", "--"))]
-        fig.legend(handles=handles, loc="outside lower center", ncol=len(handles),
-                   handlelength=1.8, columnspacing=1.2)
+        handles += [
+            Line2D([], [], color=ts.NEUTRAL, linestyle=style, label=f"$h = {h:g}$ m")
+            for h, style in zip(depths, ("-", "--"))
+        ]
+        fig.legend(
+            handles=handles,
+            loc="outside lower center",
+            ncol=len(handles),
+            handlelength=1.8,
+            columnspacing=1.2,
+        )
         ts.save(fig, out_dir, "method_friction_laws")
 
 
@@ -1304,18 +1994,37 @@ def figure_k_epsilon(out_dir):
         fig, axes = plt.subplots(1, 3, figsize=ts.size(1.0, 0.36), layout="constrained")
         for h, style in zip(depths, ("-", "--")):
             voellmy = friction_deceleration("Voellmy", speed, h, g_n) / g_n
-            axes[0].plot(speed, voellmy, color=ts.BLACK, linestyle=style, linewidth=2.2,
-                         alpha=0.35)
+            axes[0].plot(
+                speed,
+                voellmy,
+                color=ts.BLACK,
+                linestyle=style,
+                linewidth=2.2,
+                alpha=0.35,
+            )
             for alpha_c, color in variants:
                 p = {"alpha_c": alpha_c}
-                axes[0].plot(speed, friction_deceleration(law, speed, h, g_n, p) / g_n,
-                             color=color, linestyle=style)
-                axes[1].plot(speed, k_epsilon_equilibrium(speed, h, g_n, p), color=color,
-                             linestyle=style)
-                axes[2].plot(speed, k_epsilon_relaxation_time(speed, h, g_n, p), color=color,
-                             linestyle=style)
-        axes[0].axhline(math.tan(math.radians(theta)), color="0.45", linewidth=0.8,
-                        linestyle=":")
+                axes[0].plot(
+                    speed,
+                    friction_deceleration(law, speed, h, g_n, p) / g_n,
+                    color=color,
+                    linestyle=style,
+                )
+                axes[1].plot(
+                    speed,
+                    k_epsilon_equilibrium(speed, h, g_n, p),
+                    color=color,
+                    linestyle=style,
+                )
+                axes[2].plot(
+                    speed,
+                    k_epsilon_relaxation_time(speed, h, g_n, p),
+                    color=color,
+                    linestyle=style,
+                )
+        axes[0].axhline(
+            math.tan(math.radians(theta)), color="0.45", linewidth=0.8, linestyle=":"
+        )
         axes[0].set_ylabel(r"$\mu_{\mathrm{eff}} = a_f / g_n$")
         axes[0].set_ylim(0, 1.5)
         axes[1].set_ylabel(r"$k$ (m$^2$ s$^{-2}$)")
@@ -1327,13 +2036,25 @@ def figure_k_epsilon(out_dir):
             ts.panel_label(ax, label)
 
         from matplotlib.lines import Line2D
-        handles = [Line2D([], [], color=ts.BLACK, linewidth=2.2, alpha=0.35, label="Voellmy")]
-        handles += [Line2D([], [], color=color, label=rf"$\alpha_c = {alpha_c:g}$")
-                    for alpha_c, color in variants]
-        handles += [Line2D([], [], color=ts.NEUTRAL, linestyle=style, label=f"$h = {h:g}$ m")
-                    for h, style in zip(depths, ("-", "--"))]
-        fig.legend(handles=handles, loc="outside lower center", ncol=len(handles),
-                   handlelength=1.8, columnspacing=1.2)
+
+        handles = [
+            Line2D([], [], color=ts.BLACK, linewidth=2.2, alpha=0.35, label="Voellmy")
+        ]
+        handles += [
+            Line2D([], [], color=color, label=rf"$\alpha_c = {alpha_c:g}$")
+            for alpha_c, color in variants
+        ]
+        handles += [
+            Line2D([], [], color=ts.NEUTRAL, linestyle=style, label=f"$h = {h:g}$ m")
+            for h, style in zip(depths, ("-", "--"))
+        ]
+        fig.legend(
+            handles=handles,
+            loc="outside lower center",
+            ncol=len(handles),
+            handlelength=1.8,
+            columnspacing=1.2,
+        )
         ts.save(fig, out_dir, "method_friction_k_epsilon")
 
 
@@ -1365,7 +2086,9 @@ def figure_fraction(out_dir, evaluation_dir):
         fig, ax = plt.subplots(figsize=ts.size(1.0, 0.45), layout="constrained")
         counts = ax.twinx()
         bins = np.logspace(math.log10(a_min), math.log10(a_max), 37)
-        counts.hist(areas, bins=bins, color="0.85", edgecolor="0.7", linewidth=0.3, zorder=0)
+        counts.hist(
+            areas, bins=bins, color="0.85", edgecolor="0.7", linewidth=0.3, zorder=0
+        )
         counts.grid(False)
         counts.set_ylabel("number of outlines", color=ts.NEUTRAL)
         counts.tick_params(axis="y", colors=ts.NEUTRAL)
@@ -1373,15 +2096,31 @@ def figure_fraction(out_dir, evaluation_dir):
         ax.patch.set_visible(False)
 
         ax.plot(area, release_area_fraction(area), color=ts.BLUE)
-        ax.plot(size_areas, release_area_fraction(size_areas), "o", color=ts.BLUE,
-                markersize=3.5)
+        ax.plot(
+            size_areas,
+            release_area_fraction(size_areas),
+            "o",
+            color=ts.BLUE,
+            markersize=3.5,
+        )
         for size, a in zip(sizes, size_areas):
-            ax.annotate(f"size {size}", (a, release_area_fraction(a)), xytext=(3, 4),
-                        textcoords="offset points", fontsize=7)
+            ax.annotate(
+                f"size {size}",
+                (a, release_area_fraction(a)),
+                xytext=(3, 4),
+                textcoords="offset points",
+                fontsize=7,
+            )
         ax.axvline(a_max, color=ts.VERMILION, linewidth=0.8, linestyle="--")
-        ax.text(a_max / 1.25, 0.75,
-                f"largest outline\n({a_max / 1e6:.2f} km$^2$, id {int(largest['OBJECTID'])})",
-                ha="right", va="top", fontsize=7, color=ts.VERMILION)
+        ax.text(
+            a_max / 1.25,
+            0.75,
+            f"largest outline\n({a_max / 1e6:.2f} km$^2$, id {int(largest['OBJECTID'])})",
+            ha="right",
+            va="top",
+            fontsize=7,
+            color=ts.VERMILION,
+        )
 
         ax.set_xscale("log")
         ax.set_yscale("log")
@@ -1392,9 +2131,11 @@ def figure_fraction(out_dir, evaluation_dir):
         ax.set_xlabel(r"outline area $|\mathcal{M}|\,\Delta^2$ (m$^2$)")
         ax.set_ylabel("release area fraction $f$")
         ts.save(fig, out_dir, "method_release_fraction")
-    print(f"release fraction: {areas.size} outlines ({int((areas < a_min).sum())} below "
-          f"{a_min:g} m^2, not shown), largest {a_max:.0f} m^2 "
-          f"(id {int(largest['OBJECTID'])}), f = {float(release_area_fraction(a_max)):.4f}")
+    print(
+        f"release fraction: {areas.size} outlines ({int((areas < a_min).sum())} below "
+        f"{a_min:g} m^2, not shown), largest {a_max:.0f} m^2 "
+        f"(id {int(largest['OBJECTID'])}), f = {float(release_area_fraction(a_max)):.4f}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1403,18 +2144,30 @@ def figure_fraction(out_dir, evaluation_dir):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--figures", nargs="+", choices=FIGURES, default=list(FIGURES))
-    parser.add_argument("--avalanche-id", type=int, default=DEFAULT_AVALANCHE_ID,
-                        help="avalanche of the release and loss figures "
-                             f"(default {DEFAULT_AVALANCHE_ID})")
-    parser.add_argument("--com-avalanche-id", type=int, default=DEFAULT_COM_AVALANCHE_ID,
-                        help="avalanche of the center of mass figure "
-                             f"(default {DEFAULT_COM_AVALANCHE_ID})")
-    parser.add_argument("--evaluation-dir", type=pathlib.Path, default=EVALUATION_DIR,
-                        help="avalanchers_evaluation checkout with the outlines and "
-                             "dtm_cache.zarr")
+    parser.add_argument(
+        "--avalanche-id",
+        type=int,
+        default=DEFAULT_AVALANCHE_ID,
+        help="avalanche of the release and loss figures "
+        f"(default {DEFAULT_AVALANCHE_ID})",
+    )
+    parser.add_argument(
+        "--com-avalanche-id",
+        type=int,
+        default=DEFAULT_COM_AVALANCHE_ID,
+        help="avalanche of the center of mass figure "
+        f"(default {DEFAULT_COM_AVALANCHE_ID})",
+    )
+    parser.add_argument(
+        "--evaluation-dir",
+        type=pathlib.Path,
+        default=EVALUATION_DIR,
+        help="avalanchers_evaluation checkout with the outlines and dtm_cache.zarr",
+    )
     parser.add_argument("--out-dir", type=pathlib.Path, default=OUTPUT_DIR)
     args = parser.parse_args()
     import matplotlib
+
     matplotlib.use("Agg")
     out_dir = args.out_dir.resolve()
 

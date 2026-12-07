@@ -1,0 +1,15 @@
+{
+  "zarr_format": 3,
+  "node_type": "group",
+  "attributes": {
+    "title": "Avalanchers Simulation Output",
+    "Conventions": "CF-1.8",
+    "source": "avalanchers",
+    "avalanchers_version": "0.3.5",
+    "avalanchers_software_version": "0.3.5+050b5e8425ba.dirty",
+    "avalanchers_git_commit": "050b5e8425bad9929ba5cdba0c800efa66560d87",
+    "avalanchers_git_dirty": true,
+    "avalanchers_repo": "https://github.com/Gro2mi/avalanchers",
+    "avalanchers_format": "0.2.0"
+  }
+}

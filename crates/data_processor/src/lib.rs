@@ -25,6 +25,8 @@ use rasterizer::RasterGrid;
 #[cfg(not(target_arch = "wasm32"))]
 use tile_manager::TileManager;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod background_writer;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod orthophoto;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod output;
@@ -1393,7 +1395,7 @@ mod tests {
             released_particles_per_cell: Some(3),
             density: Some(4.0),
             release_thickness: Some(5.0),
-            release_swe: None,
+            release_swe: Some(150.0),
             friction_coefficient: Some(6.0),
             drag_coefficient: Some(7.0),
             n0: Some(1.0),
@@ -1406,20 +1408,21 @@ mod tests {
             internal_friction_angle: Some(30.0),
             basal_friction_angle: Some(45.0),
             batch_compute_steps: Some(100),
-            particle_sort_interval: None,
-            momentum_stop_fraction: None,
-            no_new_cells_travel: None,
-            reference_surface_length: None,
-            flight_terminal_velocity: None,
-            forest_cover_path: None,
-            enable_forest: None,
-            forest_drag_coefficient: None,
-            forest_trunk_diameter: None,
-            forest_crown_diameter: None,
-            forest_tree_height: None,
-            forest_modulus_of_rupture: None,
-            forest_decay_coefficient: None,
-            forest_release_max_cover: None,
+            particle_sort_interval: Some(17),
+            momentum_stop_fraction: Some(0.01),
+            max_time: Some(120.0),
+            no_new_cells_travel: Some(65.0),
+            reference_surface_length: Some(50.0),
+            flight_terminal_velocity: Some(40.0),
+            forest_cover_path: Some(String::from("forest.tif")),
+            enable_forest: Some(false),
+            forest_drag_coefficient: Some(1.5),
+            forest_trunk_diameter: Some(0.35),
+            forest_crown_diameter: Some(6.5),
+            forest_tree_height: Some(22.0),
+            forest_modulus_of_rupture: Some(4.5e7),
+            forest_decay_coefficient: Some(0.2),
+            forest_release_max_cover: Some(0.6),
             cfl: Some(8.0),
             min_slope_angle: Some(9.0),
             max_slope_angle: Some(10.0),
@@ -1430,33 +1433,36 @@ mod tests {
             peak_flow_thickness_threshold: Some(14.0),
             enable_curvature: Some(true),
             enable_entrainment: Some(true),
-            entrainment_area_path: None,
-            erosion_energy: None,
-            entrainment_density: None,
-            entrainment_thickness: None,
-            entrainment_model: None,
-            critical_shear_stress: None,
-            shear_erosion_coefficient: None,
-            entrainment_velocity_coefficient: None,
+            entrainment_area_path: Some(String::from("entrainment.asc")),
+            erosion_energy: Some(4000.0),
+            entrainment_density: Some(120.0),
+            entrainment_thickness: Some(0.4),
+            entrainment_model: Some(compute_core::settings::EntrainmentModel::ExcessShearStress),
+            critical_shear_stress: Some(250.0),
+            shear_erosion_coefficient: Some(0.02),
+            entrainment_velocity_coefficient: Some(0.6),
             enable_weak_pressure: Some(true),
             detachment: Some(compute_core::settings::Detachment::FreeFall),
             enable_grid_occupied: Some(true),
+            enable_timestep_data: Some(true),
             enable_particle_interaction: Some(true),
             particle_placement: Some(ParticlePlacement::UniformRelaxed),
             integer_atomics: Some(true),
             enable_earth_pressure_coefficient: Some(true),
             enable_center_of_mass: Some(true),
+            enable_active_tiles: Some(false),
+            profile_gpu_passes: Some(true),
             center_of_mass_biggest_blob: Some(true),
-            release_area_fraction: None,
-            crown_line_method: None,
-            crown_line_exit_distance: None,
-            crown_elevation_band: None,
-            min_particles_per_crown_cell: None,
-            release_fill_method: None,
-            release_slope_weight: None,
-            release_slope_peak: None,
-            release_slope_width: None,
-            release_slope_smoothing_length: None,
+            release_area_fraction: Some(0.25),
+            crown_line_method: Some(compute_core::settings::CrownLineMethod::GradientStep),
+            crown_line_exit_distance: Some(0.6),
+            crown_elevation_band: Some(0.3),
+            min_particles_per_crown_cell: Some(4),
+            release_fill_method: Some(compute_core::settings::ReleaseFillMethod::SlopeWeighted),
+            release_slope_weight: Some(2.5),
+            release_slope_peak: Some(40.0),
+            release_slope_width: Some(12.0),
+            release_slope_smoothing_length: Some(8.0),
             shear_modulus: Some(1e6),
             hardening_modulus: Some(2e5),
             bulk_modulus: Some(2e8),
@@ -1468,53 +1474,8 @@ mod tests {
         settings_to_json_file(&settings, path).unwrap();
 
         let loaded = settings_from_json_file(path).unwrap();
-        assert_eq!(loaded.dem_path, Some(String::from("dem.png")));
-        assert_eq!(
-            loaded.release_areas_path,
-            Some(String::from("release_areas.png"))
-        );
-        assert_eq!(loaded.max_steps, Some(100));
-        assert_eq!(loaded.sim_model, Some(SimModel::Curvilinear));
-        assert_eq!(loaded.friction_model, Some(FrictionModel::Voellmy));
-        assert_eq!(loaded.released_particles_per_cell, Some(3));
-        assert_eq!(loaded.density, Some(4.0));
-        assert_eq!(loaded.release_thickness, Some(5.0));
-        assert_eq!(loaded.friction_coefficient, Some(6.0));
-        assert_eq!(loaded.drag_coefficient, Some(7.0));
-        assert_eq!(loaded.cfl, Some(8.0));
-        assert_eq!(loaded.min_slope_angle, Some(9.0));
-        assert_eq!(loaded.max_slope_angle, Some(10.0));
-        assert_eq!(loaded.release_min_elevation, Some(11.0));
-        assert_eq!(loaded.release_max_elevation, Some(13.0));
-        assert_eq!(loaded.velocity_threshold, Some(12.0));
-        assert_eq!(loaded.roughness_threshold, Some(13.0));
-        assert_eq!(loaded.peak_flow_thickness_threshold, Some(14.0));
-        assert_eq!(loaded.enable_curvature, Some(true));
-        assert_eq!(loaded.enable_entrainment, Some(true));
-        assert_eq!(loaded.enable_weak_pressure, Some(true));
-        assert_eq!(
-            loaded.detachment,
-            Some(compute_core::settings::Detachment::FreeFall)
-        );
-        assert_eq!(loaded.enable_particle_interaction, Some(true));
-        assert_eq!(loaded.enable_earth_pressure_coefficient, Some(true));
-        assert_eq!(loaded.n0, Some(1.0));
-        assert_eq!(loaded.i0, Some(2.0));
-        assert_eq!(loaded.mu0, Some(0.1));
-        assert_eq!(loaded.mu2, Some(0.3));
-        assert_eq!(loaded.grain_diameter, Some(0.5));
-        assert_eq!(loaded.k_epsilon_c_mu, Some(0.07));
-        assert_eq!(loaded.k_epsilon_contact_production, Some(0.25));
-        assert_eq!(loaded.internal_friction_angle, Some(30.0));
-        assert_eq!(loaded.basal_friction_angle, Some(45.0));
-        assert_eq!(loaded.bulk_modulus, Some(2e8));
-        assert_eq!(loaded.compaction_pressure, Some(1e3));
-        assert_eq!(loaded.shear_modulus, Some(1e6));
-        assert_eq!(loaded.hardening_modulus, Some(2e5));
-        assert_eq!(
-            loaded.constitutive_model,
-            Some(compute_core::settings::ConstitutiveModel::DruckerPrager)
-        );
+        // Every field is set, so this checks that each one round-trips.
+        assert_eq!(loaded, settings);
     }
 
     // Helper to create a valid minimal PNG for testing

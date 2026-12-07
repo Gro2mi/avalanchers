@@ -1,0 +1,16 @@
+{
+  "zarr_format": 3,
+  "node_type": "group",
+  "attributes": {
+    "aspect_release_degrees": null,
+    "number_of_runs": 2,
+    "software_versions": [
+      "0.3.5+050b5e8425ba.dirty"
+    ],
+    "run_labels": [
+      "cma_best",
+      "predicted"
+    ],
+    "outline_hash": "f5daa96c4b8f644b"
+  }
+}

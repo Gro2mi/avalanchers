@@ -151,6 +151,11 @@ pub struct SimulationLoadResult {
     pub settings: SimSettings,
     /// Whether to track the center of mass during the run.
     pub enable_center_of_mass: bool,
+    /// Whether the DAMPM global model runs its grid passes on the active
+    /// tiles only.
+    pub enable_active_tiles: bool,
+    /// Whether every pass is timed on the GPU.
+    pub profile_gpu_passes: bool,
     /// How the particles are placed in the release cells.
     pub particle_placement: ParticlePlacement,
     /// Accumulate the grid with integer atomics even on GPUs with float
@@ -288,6 +293,9 @@ pub struct Simulation {
     forest_cover: Option<Vec<f32>>,
     /// Whether a forest cover is used ([`Settings::enable_forest`]).
     enable_forest: bool,
+    /// Friction and drag coefficient per cell, interleaved (mu, xi), NaN
+    /// where the settings apply; see [`Self::set_friction_map`].
+    friction_map: Option<Vec<f32>>,
     /// Erodible snow depth raster of the entrainment model; loaded on
     /// terrain analysis.
     entrainment_area_path: Option<String>,
@@ -296,7 +304,14 @@ pub struct Simulation {
     /// every cell holds `SimSettings::entrainment_thickness`.
     entrainment_area: Option<Vec<f32>>,
     #[cfg(not(target_arch = "wasm32"))]
-    output: Option<data_processor::output::Output>,
+    output: Option<std::sync::Arc<data_processor::output::Output>>,
+    /// Writes the runs of [`Self::save_labeled_in_background`]; started on
+    /// first use. Dropping the simulation waits for its queued runs.
+    #[cfg(not(target_arch = "wasm32"))]
+    writer: Option<data_processor::background_writer::BackgroundWriter>,
+    /// Whether saves lock their site, see [`Self::set_site_locks`].
+    #[cfg(not(target_arch = "wasm32"))]
+    site_locks: bool,
 }
 
 /// Where [`Simulation::save`] stored a run.
@@ -308,6 +323,95 @@ pub struct SavedRun {
     pub scenario: String,
     /// Index of the run along the scenario's `run` dimension.
     pub run_id: u64,
+}
+
+/// Where [`Simulation::save_inputs`] stored the inputs of a simulation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedInputs {
+    /// Path of the Zarr store.
+    pub store: String,
+    pub site: String,
+    pub scenario: String,
+}
+
+/// Writer threads of [`Simulation::save_labeled_in_background`].
+#[cfg(not(target_arch = "wasm32"))]
+pub const SAVE_THREADS: usize = 4;
+/// Runs per writer thread that may wait to be written before
+/// [`Simulation::save_labeled_in_background`] waits too.
+#[cfg(not(target_arch = "wasm32"))]
+pub const SAVE_QUEUE: usize = 2;
+
+/// A run queued by [`Simulation::save_labeled_in_background`]. Its site and
+/// scenario are known at once, its run id once it is written.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct PendingSave {
+    /// Path of the Zarr store.
+    pub store: String,
+    pub site: String,
+    pub scenario: String,
+    write: data_processor::background_writer::PendingWrite,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PendingSave {
+    /// Whether the run is written or its save failed, without waiting.
+    pub fn is_done(&mut self) -> bool {
+        self.write.is_done()
+    }
+
+    /// Waits for the write and returns where the run was stored.
+    pub fn wait(&mut self) -> Result<SavedRun> {
+        let run_id = self
+            .write
+            .wait()
+            .map_err(anyhow::Error::msg)?
+            .ok_or_else(|| anyhow::anyhow!("The save wrote no run"))?;
+        Ok(SavedRun {
+            store: self.store.clone(),
+            site: self.site.clone(),
+            scenario: self.scenario.clone(),
+            run_id,
+        })
+    }
+}
+
+/// Inputs queued by [`Simulation::save_inputs_in_background`].
+#[cfg(not(target_arch = "wasm32"))]
+pub struct PendingInputs {
+    /// Path of the Zarr store.
+    pub store: String,
+    pub site: String,
+    pub scenario: String,
+    write: data_processor::background_writer::PendingWrite,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PendingInputs {
+    /// Whether the inputs are written or their save failed, without waiting.
+    pub fn is_done(&mut self) -> bool {
+        self.write.is_done()
+    }
+
+    /// Waits for the write and returns where the inputs were stored.
+    pub fn wait(&mut self) -> Result<SavedInputs> {
+        self.write.wait().map_err(anyhow::Error::msg)?;
+        Ok(SavedInputs {
+            store: self.store.clone(),
+            site: self.site.clone(),
+            scenario: self.scenario.clone(),
+        })
+    }
+}
+
+/// What [`Simulation::save_labeled`] reads before it writes.
+#[cfg(not(target_arch = "wasm32"))]
+struct GatheredSave {
+    output: std::sync::Arc<data_processor::output::Output>,
+    site: String,
+    scenario: String,
+    release_area: Vec<f32>,
+    run: RunRecord,
 }
 
 /// Values of a finished run that need no grid readback, see
@@ -461,10 +565,15 @@ impl Simulation {
             forest_cover_path: None,
             forest_cover: None,
             enable_forest: true,
+            friction_map: None,
             entrainment_area_path: None,
             entrainment_area: None,
             #[cfg(not(target_arch = "wasm32"))]
             output: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            writer: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            site_locks: true,
         })
     }
 
@@ -570,6 +679,8 @@ impl Simulation {
         Ok(SimulationLoadResult {
             settings: settings_result,
             enable_center_of_mass: settings.enable_center_of_mass.unwrap_or(true),
+            enable_active_tiles: settings.enable_active_tiles.unwrap_or(true),
+            profile_gpu_passes: settings.profile_gpu_passes.unwrap_or(false),
             particle_placement: settings.particle_placement.unwrap_or_default(),
             integer_atomics: settings.integer_atomics.unwrap_or(false),
             dem: dem_result,
@@ -609,6 +720,9 @@ impl Simulation {
         self.particle_placement = data.particle_placement;
         self.orchestrator
             .set_enable_center_of_mass(self.enable_center_of_mass);
+        self.orchestrator.enable_active_tiles = data.enable_active_tiles;
+        self.orchestrator
+            .set_profile_passes(data.profile_gpu_passes)?;
         if let Some(batch_steps) = data.batch_compute_steps {
             self.orchestrator.batch_compute_steps = batch_steps;
         }
@@ -654,6 +768,8 @@ impl Simulation {
         self.forest_cover = None;
         self.enable_forest = data.enable_forest;
         self.sync_forest_flag();
+        self.friction_map = None;
+        self.sync_friction_map_flag();
         self.entrainment_area_path = data.entrainment_area_path;
         self.entrainment_area = None;
 
@@ -887,6 +1003,15 @@ impl Simulation {
             self.forest_cover = None;
             self.sync_forest_flag();
         }
+        // nor does a friction map of another grid
+        if self
+            .friction_map
+            .as_ref()
+            .is_some_and(|map| map.len() != 2 * expected_len)
+        {
+            self.friction_map = None;
+            self.sync_friction_map_flag();
+        }
         // nor does an erodible depth of another grid
         if self
             .entrainment_area
@@ -951,6 +1076,24 @@ impl Simulation {
         self.forest_cover.as_deref()
     }
 
+    /// Whether the prepared run of the DAMPM global model runs its grid
+    /// passes on the active tiles only (`enable_active_tiles`).
+    pub fn active_tiles_enabled(&self) -> bool {
+        self.orchestrator.active_tiles_enabled()
+    }
+
+    /// GPU time per pass of the simulation steps with `profile_gpu_passes`:
+    /// label, total milliseconds and number of timed dispatches, slowest
+    /// first; empty without profiling.
+    pub fn pass_times(&self) -> Vec<(String, f64, u64)> {
+        self.orchestrator.pass_times()
+    }
+
+    /// Clears the per-pass GPU times.
+    pub fn reset_pass_times(&mut self) {
+        self.orchestrator.reset_pass_times();
+    }
+
     /// Whether the run uses a forest cover ([`SimFlags::FOREST`]).
     pub fn forest_enabled(&self) -> bool {
         SimFlags::from_u32(self.settings.flags).is_forest_enabled()
@@ -1007,6 +1150,101 @@ impl Simulation {
         self.orchestrator
             .write_buffer(BufferName::ForestStanding, cover)
             .await?;
+        Ok(())
+    }
+
+    /// Sets the friction coefficient mu and the Voellmy drag coefficient xi
+    /// (m/s²) per cell of the DAMPM global model, replacing the uniform
+    /// `friction_coefficient` and `drag_coefficient` settings where a cell
+    /// holds a value; NaN cells and a map that is not given keep the
+    /// settings. Both `None` removes the map. The lengths must match the DEM,
+    /// so the DEM has to be set first.
+    ///
+    /// Changing the values of a map keeps a stored initial state and takes
+    /// effect with the next run; adding or removing a map prepares the
+    /// simulation again.
+    pub fn set_friction_map(
+        &mut self,
+        friction_coefficient: Option<&[f32]>,
+        drag_coefficient: Option<&[f32]>,
+    ) -> Result<()> {
+        let cells = self.dem.width * self.dem.height;
+        let map = if friction_coefficient.is_none() && drag_coefficient.is_none() {
+            None
+        } else {
+            for (name, values) in [
+                ("friction coefficient", friction_coefficient),
+                ("drag coefficient", drag_coefficient),
+            ] {
+                if let Some(values) = values
+                    && values.len() != cells
+                {
+                    bail!(
+                        "The {name} map has {} cells, the DEM {}x{}={}. You have to set the DEM first.",
+                        values.len(),
+                        self.dem.width,
+                        self.dem.height,
+                        cells
+                    );
+                }
+            }
+            if let Some(bad) = friction_coefficient
+                .into_iter()
+                .flatten()
+                .find(|mu| !mu.is_nan() && !(mu.is_finite() && **mu >= 0.0))
+            {
+                bail!("Friction coefficients must not be negative or infinite, got {bad}");
+            }
+            if let Some(bad) = drag_coefficient
+                .into_iter()
+                .flatten()
+                .find(|xi| !xi.is_nan() && !(xi.is_finite() && **xi > 0.0))
+            {
+                bail!("Drag coefficients must be positive and finite, got {bad}");
+            }
+            let value = |values: Option<&[f32]>, i: usize| values.map_or(f32::NAN, |v| v[i]);
+            Some(
+                (0..cells)
+                    .flat_map(|i| [value(friction_coefficient, i), value(drag_coefficient, i)])
+                    .collect::<Vec<f32>>(),
+            )
+        };
+        let presence_changed = map.is_some() != self.friction_map.is_some();
+        self.friction_map = map;
+        self.sync_friction_map_flag();
+        if presence_changed {
+            // the friction map texture is sized on terrain analysis
+            self.initial_state = None;
+            if self.state > SimulationState::DemLoaded {
+                self.state = SimulationState::DemLoaded;
+            }
+        } else if self.state >= SimulationState::TerrainAnalyzed {
+            self.upload_friction_map()?;
+        }
+        Ok(())
+    }
+
+    /// The friction map, interleaved (mu, xi) per cell with NaN where the
+    /// settings apply; `None` without one.
+    pub fn friction_map(&self) -> Option<&[f32]> {
+        self.friction_map.as_deref()
+    }
+
+    /// Sets [`SimFlags::FRICTION_MAP`] when a friction map is set.
+    fn sync_friction_map_flag(&mut self) {
+        if self.friction_map.is_some() {
+            self.settings.flags |= SimFlags::FRICTION_MAP;
+        } else {
+            self.settings.flags &= !SimFlags::FRICTION_MAP;
+        }
+    }
+
+    /// Writes the friction map to its texture.
+    fn upload_friction_map(&mut self) -> Result<()> {
+        if let Some(map) = &self.friction_map {
+            self.orchestrator
+                .write_texture(TextureName::FrictionMap, map)?;
+        }
         Ok(())
     }
 
@@ -1221,6 +1459,7 @@ impl Simulation {
             self.enable_forest = enable;
         }
         self.sync_forest_flag();
+        self.sync_friction_map_flag();
         if let Some(steps) = patch.batch_compute_steps {
             self.orchestrator.batch_compute_steps = steps;
         }
@@ -1230,6 +1469,13 @@ impl Simulation {
         if let Some(enable) = patch.enable_center_of_mass {
             self.enable_center_of_mass = enable;
             self.orchestrator.set_enable_center_of_mass(enable);
+        }
+        if let Some(enable) = patch.enable_active_tiles {
+            // takes effect when the next run prepares its passes
+            self.orchestrator.enable_active_tiles = enable;
+        }
+        if let Some(enable) = patch.profile_gpu_passes {
+            self.orchestrator.set_profile_passes(enable)?;
         }
         if let Some(placement) = patch.particle_placement {
             self.particle_placement = placement;
@@ -1332,6 +1578,8 @@ impl Simulation {
             || old.reference_surface_length != new.reference_surface_length
             // the forest buffers are sized and filled on terrain analysis
             || (old.flags & SimFlags::FOREST) != (new.flags & SimFlags::FOREST)
+            // and the friction map texture
+            || (old.flags & SimFlags::FRICTION_MAP) != (new.flags & SimFlags::FRICTION_MAP)
         {
             return PreparationStage::Terrain;
         }
@@ -1461,6 +1709,7 @@ impl Simulation {
             .await?;
         // the destruction and erosion of the previous run are undone
         self.upload_forest_cover().await?;
+        self.upload_friction_map()?;
         self.upload_entrainment_state().await?;
 
         self.gpu_cache.reset_simulation_result();
@@ -1616,6 +1865,19 @@ impl Simulation {
 
         timer_checkpoint("Simulation finished");
         info!("{}", timer_get_summary().trim_end());
+        let pass_times = self.pass_times();
+        if !pass_times.is_empty() {
+            let total: f64 = pass_times.iter().map(|(_, ms, _)| ms).sum();
+            let mut table = String::from("GPU time per pass:");
+            for (label, ms, count) in &pass_times {
+                table.push_str(&format!(
+                    "\n  {label:<26} {ms:>9.1} ms {:>5.1} % {:>8.4} ms per dispatch",
+                    100.0 * ms / total,
+                    ms / *count as f64
+                ));
+            }
+            info!("{table}");
+        }
         Ok(())
     }
 
@@ -1673,11 +1935,35 @@ impl Simulation {
     /// [`Self::save_labeled`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn save_with_path_labeled(&mut self, path: &str, label: &str) -> Result<SavedRun> {
+        self.use_output_path(path);
+        self.save_labeled(label).await
+    }
+
+    /// Native only: whether saves lock their site (default true). Turn it off
+    /// only when this process is the only one saving to its sites, e.g. a
+    /// calibration shard that owns its avalanches; it saves opening and
+    /// locking a file per save, see
+    /// [`data_processor::output::Output::without_site_locks`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_site_locks(&mut self, enabled: bool) {
+        if self.site_locks != enabled {
+            self.site_locks = enabled;
+            self.output = None;
+        }
+    }
+
+    /// Native only: whether saves lock their site, see [`Self::set_site_locks`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn site_locks(&self) -> bool {
+        self.site_locks
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn use_output_path(&mut self, path: &str) {
         if self.output_path != path {
             self.output = None;
             self.output_path = path.to_string();
         }
-        self.save_labeled(label).await
     }
 
     /// Name of the site this simulation writes to, derived from the DEM.
@@ -1796,30 +2082,220 @@ impl Simulation {
     /// `run_label` column of each run indexes into it.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn save_labeled(&mut self, label: &str) -> Result<SavedRun> {
-        let run = self.collect_run(label).await?;
-        let release_areas = self.fetch_release_areas().await?.to_vec();
-        timer_checkpoint("Peak data fetched");
-
-        let site = self.site_name();
-        let scenario = self.scenario_name(&release_areas);
-        if self.output.is_none() {
-            self.output = Some(data_processor::output::Output::new(&self.output_path)?);
-        }
-        let output = self.output.as_ref().unwrap();
-        let run_id = output.add_run(
-            &site,
-            &scenario,
+        let gathered = self.gather_save(label).await?;
+        let run_id = gathered.output.add_run(
+            &gathered.site,
+            &gathered.scenario,
             &self.dem,
-            &release_areas,
+            &gathered.release_area,
             self.outline(),
-            &run,
+            &gathered.run,
         )?;
         Ok(SavedRun {
             store: self.output_path.clone(),
-            site,
-            scenario,
+            site: gathered.site,
+            scenario: gathered.scenario,
             run_id,
         })
+    }
+
+    /// Native only: [`Self::save_labeled`] in the background. The results are
+    /// read from the GPU before it returns, so the simulation can run again at
+    /// once; the store is written on a background thread, and
+    /// [`PendingSave::wait`] tells where the run was stored.
+    ///
+    /// Runs of one site are written in the order they were queued, runs of
+    /// other sites side by side ([`SAVE_THREADS`] threads), which pays off on
+    /// network filesystems where every file operation waits for the server.
+    /// While [`SAVE_QUEUE`] runs per thread wait to be written, the next call
+    /// waits too. [`Self::wait_for_saves`] waits for all queued runs, and so
+    /// does dropping the simulation.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn save_labeled_in_background(&mut self, label: &str) -> Result<PendingSave> {
+        let gathered = self.gather_save(label).await?;
+        let run = data_processor::background_writer::RunToSave {
+            output: gathered.output,
+            site: gathered.site.clone(),
+            scenario: gathered.scenario.clone(),
+            dem: self.dem_for_store(),
+            release_area: gathered.release_area,
+            outline: self.outline_for_store(),
+            run: Some(gathered.run),
+        };
+        let write = self.submit_write(run)?;
+        Ok(PendingSave {
+            store: self.output_path.clone(),
+            site: gathered.site,
+            scenario: gathered.scenario,
+            write,
+        })
+    }
+
+    /// Native only: [`Self::save_inputs`] in the background. The release
+    /// areas are read from the GPU before it returns; the site and scenario
+    /// are written on the writer thread of the site, ahead of the runs of the
+    /// site queued after them (see [`Self::save_labeled_in_background`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn save_inputs_in_background(&mut self) -> Result<PendingInputs> {
+        let release_area = self.fetch_release_areas().await?.to_vec();
+        let site = self.site_name();
+        let scenario = self.scenario_name(&release_area);
+        let inputs = data_processor::background_writer::RunToSave {
+            output: self.open_output()?,
+            site: site.clone(),
+            scenario: scenario.clone(),
+            dem: self.dem_for_store(),
+            release_area,
+            outline: self.outline_for_store(),
+            run: None,
+        };
+        let write = self.submit_write(inputs)?;
+        Ok(PendingInputs {
+            store: self.output_path.clone(),
+            site,
+            scenario,
+            write,
+        })
+    }
+
+    /// Native only: [`Self::save_inputs_in_background`] to the store at
+    /// `path`, see [`Self::save_with_path`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn save_inputs_with_path_in_background(
+        &mut self,
+        path: &str,
+    ) -> Result<PendingInputs> {
+        self.use_output_path(path);
+        self.save_inputs_in_background().await
+    }
+
+    /// Queues `write` on the background writer, started on first use.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn submit_write(
+        &mut self,
+        write: data_processor::background_writer::RunToSave,
+    ) -> Result<data_processor::background_writer::PendingWrite> {
+        if self.writer.is_none() {
+            self.writer = Some(data_processor::background_writer::BackgroundWriter::new(
+                SAVE_THREADS,
+                SAVE_QUEUE,
+            )?);
+        }
+        Ok(self.writer.as_ref().expect("set above").submit(write))
+    }
+
+    /// The outline as a background save owns it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn outline_for_store(&self) -> Option<(Vec<bool>, String)> {
+        self.outline()
+            .map(|outline| (outline.cells.to_vec(), outline.source.to_string()))
+    }
+
+    /// Native only: [`Self::save_labeled_in_background`] to the store at
+    /// `path`, see [`Self::save_with_path`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn save_with_path_labeled_in_background(
+        &mut self,
+        path: &str,
+        label: &str,
+    ) -> Result<PendingSave> {
+        self.use_output_path(path);
+        self.save_labeled_in_background(label).await
+    }
+
+    /// Native only: waits until every run queued by
+    /// [`Self::save_labeled_in_background`] is written or its save failed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait_for_saves(&self) {
+        if let Some(writer) = &self.writer {
+            writer.wait();
+        }
+    }
+
+    /// Reads what a save writes from the GPU and opens the store.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn gather_save(&mut self, label: &str) -> Result<GatheredSave> {
+        let run = self.collect_run(label).await?;
+        let release_area = self.fetch_release_areas().await?.to_vec();
+        timer_checkpoint("Peak data fetched");
+
+        let site = self.site_name();
+        let scenario = self.scenario_name(&release_area);
+        Ok(GatheredSave {
+            output: self.open_output()?,
+            site,
+            scenario,
+            release_area,
+            run,
+        })
+    }
+
+    /// The store at [`Self::output_path`], opened on first use.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_output(&mut self) -> Result<std::sync::Arc<data_processor::output::Output>> {
+        if self.output.is_none() {
+            let mut output = data_processor::output::Output::new(&self.output_path)?;
+            if !self.site_locks {
+                output = output.without_site_locks();
+            }
+            self.output = Some(std::sync::Arc::new(output));
+        }
+        Ok(self.output.clone().expect("set above"))
+    }
+
+    /// Native only: writes the site and scenario that [`Self::save`] would
+    /// write to (DEM, release area and outline) without a run, unless the
+    /// store has them already. The runs saved later only add their own
+    /// chunks, so saving the inputs ahead, e.g. before a calibration searches
+    /// the run to keep, takes most files off those saves. Needs no run, only
+    /// the release areas: after [`Self::prepare`] or
+    /// [`Self::store_initial_state`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn save_inputs(&mut self) -> Result<SavedInputs> {
+        let release_area = self.fetch_release_areas().await?.to_vec();
+        let site = self.site_name();
+        let scenario = self.scenario_name(&release_area);
+        self.open_output()?.add_inputs(
+            &site,
+            &scenario,
+            &self.dem,
+            &release_area,
+            self.outline(),
+        )?;
+        Ok(SavedInputs {
+            store: self.output_path.clone(),
+            site,
+            scenario,
+        })
+    }
+
+    /// Native only: [`Self::save_inputs`] to the store at `path`, see
+    /// [`Self::save_with_path`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn save_inputs_with_path(&mut self, path: &str) -> Result<SavedInputs> {
+        self.use_output_path(path);
+        self.save_inputs().await
+    }
+
+    /// The DEM as the store reads it, for a save that outlives this borrow:
+    /// without the row-oriented copy `data`, which the store does not use.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dem_for_store(&self) -> Dem {
+        let dem = &self.dem;
+        Dem {
+            width: dem.width,
+            height: dem.height,
+            bounds: dem.bounds.clone(),
+            data1d: dem.data1d.clone(),
+            data: Vec::new(),
+            x: dem.x.clone(),
+            y: dem.y.clone(),
+            cell_size: dem.cell_size,
+            map_factor: dem.map_factor,
+            minimum_elevation: dem.minimum_elevation,
+            source: dem.source.clone(),
+            projection: dem.projection.clone(),
+        }
     }
 
     /// The outline stored with the results, if `roi` is one and still fits
@@ -1917,10 +2393,22 @@ impl Simulation {
         self.gpu_cache.reset_all();
         self.ensure_forest_cover().await?;
         self.sync_forest_flag();
+        self.sync_friction_map_flag();
+        if self.friction_map.is_some()
+            && self.settings.sim_model != SimModel::GlobalCartesian.as_int()
+        {
+            bail!(
+                "A friction map needs the {} model, not {}",
+                SimModel::GlobalCartesian,
+                SimModel::from_int(self.settings.sim_model)
+                    .map_or_else(|| self.settings.sim_model.to_string(), |m| m.to_string())
+            );
+        }
         self.orchestrator
             .run_analyze_terrain(&self.settings, &self.dem)
             .await?;
         self.upload_forest_cover().await?;
+        self.upload_friction_map()?;
         self.ensure_entrainment_area().await?;
         self.upload_entrainment_state().await?;
         self.state = SimulationState::TerrainAnalyzed;
@@ -2624,10 +3112,14 @@ impl Simulation {
 
     /// Per-step trajectory record of a randomly tracked particle.
     /// velocity, position, dt, uv, travel distances and CFL numbers, one
-    /// entry per completed step. Requires [`SimulationState::Finished`].
+    /// entry per completed step. Requires [`SimulationState::Finished`] and
+    /// the `enable_timestep_data` setting.
     pub async fn fetch_timestep_data(&mut self) -> Result<&TimestepData> {
         if self.state < SimulationState::Finished {
             bail!("Simulation must run and be finished before reading timestep data");
+        }
+        if !SimFlags::from_u32(self.settings.flags).is_timestep_data_enabled() {
+            bail!("The run recorded no timestep data; set enable_timestep_data to record it");
         }
         if self.gpu_cache.timestep_data.is_none() {
             self.gpu_cache.read_count += 1;
@@ -2930,7 +3422,9 @@ impl Simulation {
         self.fetch_peak_flow_thickness().await?;
         self.fetch_peak_velocity().await?;
         self.fetch_particles_all().await?;
-        self.fetch_timestep_data().await?;
+        if SimFlags::from_u32(self.settings.flags).is_timestep_data_enabled() {
+            self.fetch_timestep_data().await?;
+        }
         self.fetch_roughness().await?;
         self.fetch_slope_angle().await?;
         self.fetch_slope_aspect().await?;
@@ -3746,6 +4240,7 @@ fn test_trajectory() {
         let number_cache_elements = 14;
         let number_sim_results_elements = 8;
         let mut sim: Simulation = setup_simple_sim(0.0, 1.0);
+        sim.settings.flags |= SimFlags::TIMESTEP_DATA;
         block_on(sim.run()).expect("Failed to run simulation");
         let count_before = sim.get_gpu_cache_read_count();
 
@@ -3817,6 +4312,7 @@ fn test_trajectory() {
     #[test_log::test]
     pub fn test_automatic_gpu_cache_reset() {
         let mut sim: Simulation = setup_simple_sim(0.0, 1.0);
+        sim.settings.flags |= SimFlags::TIMESTEP_DATA;
         assert!(
             sim.gpu_cache.particles_mass.is_none()
                 && sim.gpu_cache.particles_position.is_none()
@@ -4589,6 +5085,7 @@ fn test_trajectory() {
         }
         let mut sim: Simulation = block_on(Simulation::new()).expect("Failed to create Simulation");
         let settings = Settings {
+            enable_timestep_data: Some(true),
             dem_path: Some(INCLINED_PLANE_PATH.to_string()),
             release_areas_path: Some(
                 INCLINED_PLANE_PATH
@@ -5897,6 +6394,284 @@ fn test_trajectory() {
         assert!(on.timestep < off.timestep);
     }
 
+    #[test_log::test]
+    fn test_max_time_ends_the_run_on_time() {
+        for model in [
+            SimModel::Curvilinear,
+            SimModel::TerrainFollowing,
+            SimModel::GlobalCartesian,
+            SimModel::SlidingBlock,
+        ] {
+            // a block spreading on flat ground with every other stop criterion off
+            let mut sim = setup_simple_sim(0.0, 5.0);
+            sim.settings.sim_model = model.as_int();
+            sim.settings.friction_coefficient = 0.05;
+            sim.settings.velocity_threshold = 0.0;
+            sim.settings.no_new_cells_travel = 0.0;
+            sim.settings.max_time = 3.3;
+            sim.settings.max_steps = 100_000;
+            sim.particle_placement = ParticlePlacement::Random;
+            sim.set_dem(&create_slope(40, 40, 5.0, 0.0), 40, 40, 5.0)
+                .expect("Failed to set DEM");
+            let mut release = vec![0.0; 40 * 40];
+            for y in 16..24 {
+                for x in 16..24 {
+                    release[y * 40 + x] = 1.0;
+                }
+            }
+            sim.set_release_areas(&release)
+                .expect("Failed to set release");
+            block_on(sim.run()).expect("Failed to run");
+            let info = sim.sim_info;
+            let flags = info.parsed_flags();
+            assert!(
+                flags.contains(SimInfoFlags::MAX_TIME | SimInfoFlags::SIM_STOPPED),
+                "{model}: {info:?}"
+            );
+            assert!((info.elapsed_time - 3.3).abs() < 1e-4, "{model}: {info:?}");
+            assert_eq!(
+                info.stop_reason(),
+                Some("the simulated time reached max_time")
+            );
+        }
+    }
+
+    /// Peak flow thickness and velocity of two runs (the second restored onto
+    /// the grid the first left) of a DAMPM global run on a `size` x `size` DEM
+    /// of `slope_angle`, with the active tiles on or off, on the integer grid
+    /// or with float atomics. The integer grid's sums do not depend on the
+    /// order the dispatches add them in, so its variants match exactly; float
+    /// atomics round in whatever order the threads run. `None` when float
+    /// atomics are asked for and the GPU has none. Without the center of
+    /// mass, the active tiles take the fused path (g2p marks the next step's
+    /// tiles, build_active_tiles ends the previous step on the SimInfo).
+    fn run_active_tiles_case(
+        slope_angle: f32,
+        size: usize,
+        active_tiles: bool,
+        integer_atomics: bool,
+        center_of_mass: bool,
+    ) -> Option<Vec<(Vec<f32>, Vec<f32>)>> {
+        let mut sim = setup_simple_sim(slope_angle, 5.0);
+        if !integer_atomics && !sim.orchestrator.float32_atomic_supported() {
+            return None;
+        }
+        sim.settings.sim_model = SimModel::GlobalCartesian.as_int();
+        sim.settings.friction_coefficient = 0.2;
+        sim.settings.velocity_threshold = 0.0;
+        sim.settings.no_new_cells_travel = 0.0;
+        sim.settings.max_time = 6.0;
+        sim.settings.max_steps = 100_000;
+        sim.update_settings(&Settings {
+            enable_active_tiles: Some(active_tiles),
+            integer_atomics: Some(integer_atomics),
+            enable_center_of_mass: Some(center_of_mass),
+            ..Default::default()
+        })
+        .unwrap();
+        sim.set_dem(&create_slope(size, size, 5.0, slope_angle), size, size, 5.0)
+            .expect("Failed to set DEM");
+        let mut release = vec![0.0; size * size];
+        for y in size / 2 - 6..size / 2 + 6 {
+            for x in 8..20 {
+                release[y * size + x] = 3.0;
+            }
+        }
+        sim.set_release_areas(&release)
+            .expect("Failed to set release");
+        block_on(sim.store_initial_state()).expect("Failed to store the initial state");
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            block_on(sim.restore_initial_state()).expect("Failed to restore");
+            block_on(sim.run()).expect("Failed to run");
+            assert_eq!(sim.active_tiles_enabled(), active_tiles);
+            assert_eq!(sim.orchestrator.has_float32_atomic(), !integer_atomics);
+            let info = sim.sim_info;
+            assert!(
+                info.parsed_flags().contains(SimInfoFlags::MAX_TIME),
+                "{info:?}"
+            );
+            let thickness = block_on(sim.fetch_peak_flow_thickness())
+                .expect("Failed to read the peak flow thickness")
+                .to_vec();
+            let velocity = block_on(sim.fetch_peak_velocity())
+                .expect("Failed to read the peak velocity")
+                .to_vec();
+            runs.push((thickness, velocity));
+        }
+        Some(runs)
+    }
+
+    /// Asserts `left` and `right` agree within `1e-3` of the larger field
+    /// maximum (at least 1).
+    fn assert_close_fields(left: &[f32], right: &[f32], what: &str) {
+        assert_eq!(left.len(), right.len(), "{what}");
+        let max = left
+            .iter()
+            .chain(right)
+            .fold(0.0f32, |acc, v| acc.max(v.abs()));
+        let tolerance = 1e-3 * max.max(1.0);
+        for (i, (l, r)) in left.iter().zip(right).enumerate() {
+            assert!(
+                (l - r).abs() <= tolerance,
+                "{what}, cell {i}: {l} != {r} (tolerance {tolerance})"
+            );
+        }
+    }
+
+    #[test_log::test]
+    fn test_active_tiles_give_the_same_results_as_the_whole_grid() {
+        // a block spreading on flat ground, and a slab sliding down a slope
+        // across many tiles
+        for (slope_angle, size) in [(0.0, 64), (30.0, 96)] {
+            let whole = run_active_tiles_case(slope_angle, size, false, true, true).unwrap();
+            let tiled = run_active_tiles_case(slope_angle, size, true, true, true).unwrap();
+            let fused = run_active_tiles_case(slope_angle, size, true, true, false).unwrap();
+            assert_eq!(tiled, fused, "slope {slope_angle}: fused step end");
+            for (run, ((whole_h, whole_v), (tiled_h, tiled_v))) in
+                whole.iter().zip(&tiled).enumerate()
+            {
+                let reached = whole_h.iter().filter(|&&h| h > 0.0).count();
+                assert!(
+                    reached > 200,
+                    "slope {slope_angle}: only {reached} cells reached"
+                );
+                assert_eq!(
+                    whole_h, tiled_h,
+                    "slope {slope_angle}, run {run}: thickness"
+                );
+                assert_eq!(whole_v, tiled_v, "slope {slope_angle}, run {run}: velocity");
+            }
+            // the restored run repeats the first
+            assert_eq!(tiled[0], tiled[1], "slope {slope_angle}: restored run");
+        }
+    }
+
+    /// With float atomics the sums round in thread order, so the active tiles
+    /// match the whole grid only within a tolerance. Skipped on GPUs without
+    /// float atomics.
+    #[test_log::test]
+    fn test_active_tiles_stay_close_to_the_whole_grid_with_float_atomics() {
+        for (slope_angle, size) in [(0.0, 64), (30.0, 96)] {
+            let Some(whole) = run_active_tiles_case(slope_angle, size, false, false, true) else {
+                info!("The GPU has no 32-bit float atomics; skipping");
+                return;
+            };
+            let tiled = run_active_tiles_case(slope_angle, size, true, false, true).unwrap();
+            for (run, ((whole_h, whole_v), (tiled_h, tiled_v))) in
+                whole.iter().zip(&tiled).enumerate()
+            {
+                let reached = whole_h.iter().filter(|&&h| h > 0.0).count();
+                assert!(
+                    reached > 200,
+                    "slope {slope_angle}: only {reached} cells reached"
+                );
+                let what = format!("slope {slope_angle}, run {run}");
+                assert_close_fields(whole_h, tiled_h, &format!("{what}: thickness"));
+                assert_close_fields(whole_v, tiled_v, &format!("{what}: velocity"));
+            }
+            // the restored run repeats the first
+            let what = format!("slope {slope_angle}: restored run");
+            assert_close_fields(&tiled[0].0, &tiled[1].0, &format!("{what} thickness"));
+            assert_close_fields(&tiled[0].1, &tiled[1].1, &format!("{what} velocity"));
+        }
+    }
+
+    /// A block spreading on flat ground for 2 s with the DAMPM global model and
+    /// the given friction map (mu, xi per cell, `None` for none); returns the
+    /// peak flow thickness.
+    fn run_friction_map_case(
+        friction_coefficient: f32,
+        drag_coefficient: f32,
+        map: Option<(Vec<f32>, Vec<f32>)>,
+    ) -> Vec<f32> {
+        let mut sim = setup_simple_sim(0.0, 5.0);
+        sim.settings.sim_model = SimModel::GlobalCartesian.as_int();
+        sim.settings.friction_model = compute_core::settings::FrictionModel::Voellmy.as_int();
+        sim.settings.friction_coefficient = friction_coefficient;
+        sim.settings.drag_coefficient = drag_coefficient;
+        sim.settings.velocity_threshold = 0.0;
+        sim.settings.no_new_cells_travel = 0.0;
+        sim.settings.max_time = 2.0;
+        sim.settings.max_steps = 100_000;
+        sim.set_dem(&create_slope(40, 40, 5.0, 0.0), 40, 40, 5.0)
+            .expect("Failed to set DEM");
+        let mut release = vec![0.0; 40 * 40];
+        for y in 16..24 {
+            for x in 16..24 {
+                release[y * 40 + x] = 3.0;
+            }
+        }
+        sim.set_release_areas(&release)
+            .expect("Failed to set release");
+        if let Some((mu, xi)) = &map {
+            sim.set_friction_map(Some(mu), Some(xi))
+                .expect("Failed to set the friction map");
+        }
+        block_on(sim.run()).expect("Failed to run");
+        assert!(sim.sim_info.parsed_flags().contains(SimInfoFlags::MAX_TIME));
+        block_on(sim.fetch_peak_flow_thickness())
+            .expect("Failed to read the peak flow thickness")
+            .to_vec()
+    }
+
+    fn reached_cells(peak: &[f32]) -> usize {
+        peak.iter().filter(|&&h| h > 0.01).count()
+    }
+
+    #[test_log::test]
+    fn test_friction_map_replaces_the_friction_settings() {
+        let cells = 40 * 40;
+        let low = run_friction_map_case(0.05, 4000.0, None);
+        let high = run_friction_map_case(0.6, 200.0, None);
+        assert!(reached_cells(&low) > reached_cells(&high));
+        // a uniform map of the low friction on high friction settings
+        let mapped =
+            run_friction_map_case(0.6, 200.0, Some((vec![0.05; cells], vec![4000.0; cells])));
+        let difference = low
+            .iter()
+            .zip(&mapped)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(difference < 1e-3, "max difference {difference}");
+        // NaN cells keep the settings
+        let unset = run_friction_map_case(
+            0.05,
+            4000.0,
+            Some((vec![f32::NAN; cells], vec![f32::NAN; cells])),
+        );
+        let difference = low
+            .iter()
+            .zip(&unset)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(difference < 1e-3, "max difference {difference}");
+    }
+
+    #[test_log::test]
+    fn test_friction_map_is_validated() {
+        let mut sim = setup_simple_sim(0.0, 5.0);
+        let cells = sim.dem.width * sim.dem.height;
+        assert!(sim.set_friction_map(Some(&[0.2; 3]), None).is_err());
+        assert!(
+            sim.set_friction_map(Some(&vec![-0.1; cells]), None)
+                .is_err()
+        );
+        assert!(sim.set_friction_map(None, Some(&vec![0.0; cells])).is_err());
+        sim.set_friction_map(Some(&vec![0.2; cells]), None)
+            .expect("Failed to set the friction map");
+        assert!(SimFlags::from_u32(sim.settings.flags).is_friction_map_enabled());
+        let map = sim.friction_map().expect("No friction map");
+        assert_eq!(map[0], 0.2);
+        assert!(map[1].is_nan());
+        // only the DAMPM global model reads it
+        sim.settings.sim_model = SimModel::TerrainFollowing.as_int();
+        assert!(block_on(sim.prepare()).is_err());
+        sim.set_friction_map(None, None)
+            .expect("Failed to remove the friction map");
+        assert!(!SimFlags::from_u32(sim.settings.flags).is_friction_map_enabled());
+    }
+
     /// Slab released on a 30 degree slope, with relaxed particles, for the
     /// initial-state tests.
     fn setup_restore_sim(sim_model: SimModel) -> Simulation {
@@ -5970,6 +6745,40 @@ fn test_trajectory() {
             assert_eq!(steps, steps_again, "{model}");
             assert_same_run(&sim, &thickness, &thickness_again);
             assert_same_run(&sim, &velocity, &velocity_again);
+        }
+    }
+
+    /// The per-step records are kept between runs of the same `max_steps`
+    /// and only the slots of the previous run are reset: a shorter run after
+    /// a longer one leaves no records of the longer one behind.
+    #[test_log::test]
+    fn test_restore_resets_the_step_records_of_the_previous_run() {
+        let mut sim = setup_restore_sim(SimModel::GlobalCartesian);
+        block_on(sim.store_initial_state()).expect("Failed to store initial state");
+        let (long_steps, _, _) = run_and_collect(&mut sim);
+
+        sim.update_settings(&Settings {
+            max_time: Some(0.5 * sim.sim_info.elapsed_time),
+            ..Default::default()
+        })
+        .expect("Failed to shorten the run");
+        block_on(sim.restore_initial_state()).expect("Failed to restore");
+        let (short_steps, _, _) = run_and_collect(&mut sim);
+        assert!(
+            short_steps < long_steps,
+            "{short_steps} steps after {long_steps}"
+        );
+
+        let records = block_on(sim.fetch_center_of_mass())
+            .expect("Failed to fetch the center of mass")
+            .clone();
+        for (slot, record) in records.iter().enumerate() {
+            let written = (1..=short_steps as usize).contains(&slot);
+            assert_eq!(
+                record.time.is_finite(),
+                written,
+                "slot {slot} of a run of {short_steps} steps (the previous one took {long_steps})"
+            );
         }
     }
 
@@ -7348,9 +8157,37 @@ fn test_trajectory() {
         );
     }
 
+    /// The trajectory record is off by default: its buffer keeps one slot,
+    /// reading it fails with a hint, and `fetch_results` leaves it out.
+    #[test_log::test]
+    fn test_timestep_data_is_off_by_default() {
+        let mut sim = setup_simple_sim(40.0, 4.0);
+        assert!(!SimFlags::from_u32(sim.settings.flags).is_timestep_data_enabled());
+        block_on(sim.run()).expect("Failed to run simulation");
+        let Err(error) = block_on(sim.fetch_timestep_data()) else {
+            panic!("timestep data read without enable_timestep_data");
+        };
+        assert!(
+            error.to_string().contains("enable_timestep_data"),
+            "{error}"
+        );
+        block_on(sim.fetch_results()).expect("Failed to fetch the results");
+        assert!(sim.gpu_cache.timestep_data.is_none());
+        let buffer = sim
+            .orchestrator
+            .resources
+            .get_buffer(&BufferName::TimestepData)
+            .expect("the shaders bind the buffer");
+        assert_eq!(
+            buffer.size(),
+            3 * size_of::<compute_core::TimestepDataAoS>() as u64
+        );
+    }
+
     #[test_log::test]
     fn test_get_gpu_data() {
         let mut sim = setup_simple_sim(40.0, 4.0);
+        sim.settings.flags |= SimFlags::TIMESTEP_DATA;
         block_on(sim.run()).expect("Failed to run simulation");
         block_on(sim.get_curvature()).expect("Failed to get normals_x");
         block_on(sim.get_terrain_geometry_x()).expect("Failed to get terrain_geometry_x");
@@ -7378,6 +8215,111 @@ fn test_trajectory() {
         assert_eq!(sim.get_state(), SimulationState::Finished);
         block_on(sim.save_with_path(&file_path.to_string_lossy()))
             .expect("Failed to save simulation");
+    }
+
+    /// A background save stores what a direct save stores, and the simulation
+    /// can run again before it is written.
+    #[test_log::test]
+    fn test_background_saves_match_direct_saves() {
+        let mut sim = setup_simple_sim(40.0, 4.0);
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let path = tmp_dir.path().join("runs.zarr").display().to_string();
+        block_on(sim.store_initial_state()).unwrap();
+        block_on(sim.run()).expect("Failed to run simulation");
+        let direct = block_on(sim.save_with_path_labeled(&path, "direct")).unwrap();
+
+        block_on(sim.restore_initial_state()).unwrap();
+        block_on(sim.run()).expect("Failed to run simulation");
+        let mut first = block_on(sim.save_with_path_labeled_in_background(&path, "first")).unwrap();
+        assert_eq!(
+            (&first.site, &first.scenario),
+            (&direct.site, &direct.scenario)
+        );
+        block_on(sim.restore_initial_state()).unwrap();
+        block_on(sim.run()).expect("Failed to run simulation");
+        let mut second = block_on(sim.save_labeled_in_background("second")).unwrap();
+        sim.wait_for_saves();
+
+        assert!(first.is_done() && second.is_done());
+        assert_eq!(first.wait().unwrap().run_id, 1);
+        assert_eq!(second.wait().unwrap().run_id, 2);
+        let metadata = std::fs::read(
+            std::path::Path::new(&path)
+                .join(&direct.site)
+                .join(&direct.scenario)
+                .join("zarr.json"),
+        )
+        .unwrap();
+        let attributes =
+            &serde_json::from_slice::<serde_json::Value>(&metadata).unwrap()["attributes"];
+        assert_eq!(attributes["number_of_runs"], 3);
+        assert_eq!(
+            attributes["run_labels"],
+            serde_json::json!(["direct", "first", "second"])
+        );
+    }
+
+    /// Inputs saved before the run hold the scenario its save appends to.
+    #[test_log::test]
+    fn test_inputs_saved_before_the_run_take_its_save() {
+        let mut sim = setup_simple_sim(40.0, 4.0);
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let path = tmp_dir.path().join("runs.zarr").display().to_string();
+        block_on(sim.store_initial_state()).unwrap();
+        let inputs = block_on(sim.save_inputs_with_path(&path)).unwrap();
+        let scenario_dir = std::path::Path::new(&path)
+            .join(&inputs.site)
+            .join(&inputs.scenario);
+        assert!(scenario_dir.join("release_area").join("zarr.json").exists());
+        assert!(!scenario_dir.join("peak_flow").join("c.0.0.0.0").exists());
+
+        block_on(sim.run()).expect("Failed to run simulation");
+        let saved = block_on(sim.save_with_path(&path)).unwrap();
+        assert_eq!(
+            (&saved.site, &saved.scenario),
+            (&inputs.site, &inputs.scenario)
+        );
+        assert_eq!(saved.run_id, 0);
+        assert!(scenario_dir.join("peak_flow").join("c.0.0.0.0").exists());
+        let scenarios = std::fs::read_dir(std::path::Path::new(&path).join(&inputs.site))
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().path().join("release_area").exists())
+            .count();
+        assert_eq!(scenarios, 1);
+    }
+
+    #[test_log::test]
+    fn test_inputs_saved_in_the_background_take_the_runs_queued_after_them() {
+        let mut sim = setup_simple_sim(40.0, 4.0);
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let path = tmp_dir.path().join("runs.zarr").display().to_string();
+        block_on(sim.store_initial_state()).unwrap();
+        let mut inputs = block_on(sim.save_inputs_with_path_in_background(&path)).unwrap();
+        block_on(sim.run()).expect("Failed to run simulation");
+        let mut run = block_on(sim.save_labeled_in_background("best")).unwrap();
+        let written = inputs.wait().unwrap();
+        let saved = run.wait().unwrap();
+        assert_eq!(
+            (&written.site, &written.scenario, 0),
+            (&saved.site, &saved.scenario, saved.run_id)
+        );
+    }
+
+    #[test_log::test]
+    fn test_saves_without_site_locks_create_no_lock_files() {
+        let mut sim = setup_simple_sim(40.0, 4.0);
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let path = tmp_dir.path().join("runs.zarr").display().to_string();
+        assert!(sim.site_locks());
+        sim.set_site_locks(false);
+        block_on(sim.run()).expect("Failed to run simulation");
+        let saved = block_on(sim.save_with_path(&path)).unwrap();
+        assert_eq!(saved.run_id, 0);
+        assert!(!tmp_dir.path().join("runs.zarr.locks").exists());
+
+        sim.set_site_locks(true);
+        block_on(sim.save_with_path(&path)).unwrap();
+        assert!(tmp_dir.path().join("runs.zarr.locks").exists());
     }
 
     /// A run started from a store continues the scenario it came from.

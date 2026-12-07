@@ -30,7 +30,9 @@ use pyo3::{
     types::PyDict,
 };
 use pythonize::depythonize;
-use simulation::{LogLevel, Simulation, init_logging};
+use simulation::{
+    LogLevel, PendingInputs, PendingSave, SavedInputs, SavedRun, Simulation, init_logging,
+};
 
 // A helper trait to make error conversion less verbose
 trait IntoPyResult<T> {
@@ -526,6 +528,123 @@ pub struct PySimulation {
     inner: Simulation,
 }
 
+/// The dict :meth:`PySimulation.save` returns.
+fn saved_run_dict(py: Python<'_>, saved: SavedRun) -> PyResult<Bound<'_, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("store", saved.store)?;
+    dict.set_item("site", saved.site)?;
+    dict.set_item("scenario", saved.scenario)?;
+    dict.set_item("run", saved.run_id)?;
+    Ok(dict)
+}
+
+fn saved_inputs_dict(py: Python<'_>, saved: SavedInputs) -> PyResult<Bound<'_, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("store", saved.store)?;
+    dict.set_item("site", saved.site)?;
+    dict.set_item("scenario", saved.scenario)?;
+    Ok(dict)
+}
+
+/// A run or the inputs of a simulation, queued to be written.
+enum Pending {
+    Run(PendingSave),
+    Inputs(PendingInputs),
+}
+
+impl Pending {
+    fn names(&self) -> (&str, &str, &str) {
+        match self {
+            Pending::Run(p) => (&p.store, &p.site, &p.scenario),
+            Pending::Inputs(p) => (&p.store, &p.site, &p.scenario),
+        }
+    }
+
+    fn is_done(&mut self) -> bool {
+        match self {
+            Pending::Run(p) => p.is_done(),
+            Pending::Inputs(p) => p.is_done(),
+        }
+    }
+}
+
+/// A run queued by :meth:`PySimulation.save_in_background`, or inputs queued
+/// by :meth:`PySimulation.save_inputs_in_background`.
+#[pyclass]
+pub struct PyPendingSave {
+    inner: std::sync::Mutex<Pending>,
+}
+
+impl PyPendingSave {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Pending> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[pymethods]
+impl PyPendingSave {
+    /// Path of the Zarr store.
+    #[getter]
+    pub fn store(&self) -> String {
+        self.lock().names().0.to_string()
+    }
+
+    /// Site the run is saved to.
+    #[getter]
+    pub fn site(&self) -> String {
+        self.lock().names().1.to_string()
+    }
+
+    /// Scenario the run is saved to.
+    #[getter]
+    pub fn scenario(&self) -> String {
+        self.lock().names().2.to_string()
+    }
+
+    /// Whether the run is written or its save failed, without waiting.
+    pub fn done(&self) -> bool {
+        self.lock().is_done()
+    }
+
+    /// Wait for the save.
+    ///
+    /// Returns:
+    ///     dict: what :meth:`PySimulation.save` returns, or for inputs what
+    ///     :meth:`PySimulation.save_inputs` returns.
+    ///
+    /// Raises:
+    ///     RuntimeError: if the save failed; the run is then not in the store.
+    pub fn result<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        enum Saved {
+            Run(SavedRun),
+            Inputs(SavedInputs),
+        }
+        let saved = py
+            .detach(|| match &mut *self.lock() {
+                Pending::Run(p) => p.wait().map(Saved::Run),
+                Pending::Inputs(p) => p.wait().map(Saved::Inputs),
+            })
+            .map_runtime_err()?;
+        match saved {
+            Saved::Run(saved) => saved_run_dict(py, saved),
+            Saved::Inputs(saved) => saved_inputs_dict(py, saved),
+        }
+    }
+
+    pub fn __repr__(&self) -> String {
+        let mut pending = self.lock();
+        let state = if pending.is_done() { "done" } else { "pending" };
+        let kind = match &*pending {
+            Pending::Run(_) => "PendingSave",
+            Pending::Inputs(_) => "PendingInputs",
+        };
+        let (_, site, scenario) = pending.names();
+        format!("{kind}({site}/{scenario}, {state})")
+    }
+}
+
 #[pymethods]
 impl PySimulation {
     /// Create a simulation instance, optionally pinned to a GPU.
@@ -702,6 +821,48 @@ impl PySimulation {
             )
         })?;
         self.inner.set_forest_cover(slice).map_runtime_err()
+    }
+
+    /// Set the friction coefficient mu and the Voellmy drag coefficient xi
+    /// per cell of the ``dampm-global-cartesian`` model.
+    ///
+    /// Where a map holds a value it replaces the ``friction_coefficient`` or
+    /// ``drag_coefficient`` setting; NaN cells and a map that is not given
+    /// keep the setting. Calling it without maps removes the friction map.
+    /// Changing the values of a map keeps a stored initial state (see
+    /// :meth:`store_initial_state`) and takes effect with the next run, so an
+    /// ensemble can run several parameter sets side by side on one grid.
+    /// Adding or removing a map prepares the simulation again.
+    ///
+    /// Args:
+    ///     friction_coefficient: ``(height, width)`` float32 array of mu, or
+    ///         ``None``.
+    ///     drag_coefficient: ``(height, width)`` float32 array of xi in
+    ///         m/s², or ``None``.
+    #[pyo3(signature = (friction_coefficient=None, drag_coefficient=None))]
+    pub fn set_friction_map(
+        &mut self,
+        friction_coefficient: Option<PyReadonlyArray2<f32>>,
+        drag_coefficient: Option<PyReadonlyArray2<f32>>,
+    ) -> PyResult<()> {
+        fn contiguous<'a>(
+            array: &'a Option<PyReadonlyArray2<'_, f32>>,
+            name: &str,
+        ) -> PyResult<Option<&'a [f32]>> {
+            array
+                .as_ref()
+                .map(|a| {
+                    a.as_slice().map_err(|_| {
+                        pyo3::exceptions::PyValueError::new_err(format!(
+                            "The {name} map must be C-contiguous; pass it with .copy()"
+                        ))
+                    })
+                })
+                .transpose()
+        }
+        let mu = contiguous(&friction_coefficient, "friction coefficient")?;
+        let xi = contiguous(&drag_coefficient, "drag coefficient")?;
+        self.inner.set_friction_map(mu, xi).map_runtime_err()
     }
 
     /// Set the erodible snow depth of the entrainment model from a 2D
@@ -906,12 +1067,125 @@ impl PySimulation {
             None => self.inner.save_labeled(&label).block_on(),
         }
         .map_runtime_err()?;
-        let dict = PyDict::new(py);
-        dict.set_item("store", saved.store)?;
-        dict.set_item("site", saved.site)?;
-        dict.set_item("scenario", saved.scenario)?;
-        dict.set_item("run", saved.run_id)?;
-        Ok(dict)
+        saved_run_dict(py, saved)
+    }
+
+    /// Write the site and scenario that :meth:`save` would write to (DEM,
+    /// release area and outline) without a run, unless the store has them
+    /// already. The runs saved later only add their own chunks, so saving the
+    /// inputs ahead, e.g. while a calibration searches the run to keep, takes
+    /// most files off those saves. Needs the release areas, i.e. a call after
+    /// :meth:`store_initial_state` or a run.
+    ///
+    /// Args:
+    ///     path: Output zarr path, as for :meth:`save`.
+    ///
+    /// Returns:
+    ///     dict: ``store``, ``site`` and ``scenario`` names.
+    #[pyo3(signature = (path=None))]
+    pub fn save_inputs<'py>(
+        &mut self,
+        py: Python<'py>,
+        path: Option<String>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let inner = &mut self.inner;
+        let saved = py
+            .detach(|| match path {
+                Some(path) => inner.save_inputs_with_path(&path).block_on(),
+                None => inner.save_inputs().block_on(),
+            })
+            .map_runtime_err()?;
+        saved_inputs_dict(py, saved)
+    }
+
+    /// Like :meth:`save_inputs`, but the store is written on a background
+    /// thread: the release area is read from the GPU before it returns, so the
+    /// simulation can run at once. The inputs are written ahead of the runs
+    /// of the site saved in the background after them.
+    ///
+    /// Args:
+    ///     path: Output zarr path, as for :meth:`save`.
+    ///
+    /// Returns:
+    ///     PyPendingSave: ``store``, ``site`` and ``scenario`` at once;
+    ///     ``result()`` waits and returns what :meth:`save_inputs` returns.
+    #[pyo3(signature = (path=None))]
+    pub fn save_inputs_in_background(
+        &mut self,
+        py: Python<'_>,
+        path: Option<String>,
+    ) -> PyResult<PyPendingSave> {
+        let inner = &mut self.inner;
+        let pending = py
+            .detach(|| match path {
+                Some(path) => inner.save_inputs_with_path_in_background(&path).block_on(),
+                None => inner.save_inputs_in_background().block_on(),
+            })
+            .map_runtime_err()?;
+        Ok(PyPendingSave {
+            inner: std::sync::Mutex::new(Pending::Inputs(pending)),
+        })
+    }
+
+    /// Like :meth:`save`, but the store is written on a background thread.
+    ///
+    /// The results are read from the GPU before it returns, so the simulation
+    /// can be run again at once. Runs of one site are written in the order
+    /// they were queued, runs of other sites side by side on a few threads,
+    /// which pays off on network filesystems. While several runs per thread
+    /// wait to be written, the call waits too.
+    ///
+    /// :meth:`wait_for_saves` waits for every queued run; so does dropping
+    /// the simulation. A run whose save failed is not in the store.
+    ///
+    /// Args:
+    ///     path: Output zarr path, as for :meth:`save`.
+    ///     label: Run label, as for :meth:`save`.
+    ///
+    /// Returns:
+    ///     PyPendingSave: ``store``, ``site`` and ``scenario`` at once;
+    ///     ``result()`` waits and returns what :meth:`save` returns.
+    #[pyo3(signature = (path=None, label=None))]
+    pub fn save_in_background(
+        &mut self,
+        py: Python<'_>,
+        path: Option<String>,
+        label: Option<String>,
+    ) -> PyResult<PyPendingSave> {
+        let label = label.unwrap_or_default();
+        let inner = &mut self.inner;
+        let pending = py
+            .detach(|| match path {
+                Some(path) => inner
+                    .save_with_path_labeled_in_background(&path, &label)
+                    .block_on(),
+                None => inner.save_labeled_in_background(&label).block_on(),
+            })
+            .map_runtime_err()?;
+        Ok(PyPendingSave {
+            inner: std::sync::Mutex::new(Pending::Run(pending)),
+        })
+    }
+
+    /// Wait until every run queued by :meth:`save_in_background` is written
+    /// or its save failed.
+    pub fn wait_for_saves(&self, py: Python<'_>) {
+        let inner = &self.inner;
+        py.detach(|| inner.wait_for_saves());
+    }
+
+    /// Whether saves lock their site (default ``True``). Set it to ``False``
+    /// only when this process is the only one saving to its sites, e.g. a
+    /// calibration shard that owns its avalanches: it saves opening and
+    /// locking a file per save, which is slow on network filesystems.
+    #[getter]
+    pub fn site_locks(&self) -> bool {
+        self.inner.site_locks()
+    }
+
+    #[setter]
+    pub fn set_site_locks(&mut self, enabled: bool) {
+        self.inner.set_site_locks(enabled);
     }
 
     /// Total particle mass (kg). Grows with entrainment.
@@ -926,6 +1200,35 @@ impl PySimulation {
     pub fn sim_info(&mut self) -> PyResult<PySimInfo> {
         let sim_info = self.inner.fetch_sim_info().block_on().map_runtime_err()?;
         Ok(PySimInfo { inner: sim_info })
+    }
+
+    /// GPU time per pass of the simulation steps, measured with the
+    /// ``profile_gpu_passes`` setting since it was enabled or
+    /// :meth:`reset_gpu_pass_times`.
+    ///
+    /// Returns:
+    ///     dict: pass name -> (total milliseconds, number of timed
+    ///     dispatches), slowest first; empty without profiling.
+    #[getter]
+    pub fn gpu_pass_times<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let dict = PyDict::new(py);
+        for (label, ms, count) in self.inner.pass_times() {
+            dict.set_item(label, (ms, count))?;
+        }
+        Ok(dict)
+    }
+
+    /// Clear the per-pass GPU times of :attr:`gpu_pass_times`.
+    pub fn reset_gpu_pass_times(&mut self) {
+        self.inner.reset_pass_times();
+    }
+
+    /// Whether the prepared run of the ``dampm-global-cartesian`` model runs
+    /// its grid passes only on the tiles that hold particles
+    /// (``enable_active_tiles``).
+    #[getter]
+    pub fn active_tiles_enabled(&self) -> bool {
+        self.inner.active_tiles_enabled()
     }
 
     /// The GPU adapter the simulation runs on.
@@ -1377,6 +1680,9 @@ impl PySimulation {
     }
 
     /// :class:`PyTimestepData` trace of the first particle.
+    ///
+    /// Recorded only with the ``enable_timestep_data`` setting (default
+    /// ``False``, a development aid); raises otherwise.
     #[getter]
     pub fn get_timestep_data(&mut self) -> PyResult<PyTimestepData> {
         let data = self
@@ -1833,6 +2139,7 @@ fn _avalanchers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     init_logging();
 
     m.add_class::<PySimulation>()?;
+    m.add_class::<PyPendingSave>()?;
     m.add_class::<PySettings>()?;
     m.add_class::<PyEvaluation>()?;
     m.add_class::<PyChamferDistance>()?;

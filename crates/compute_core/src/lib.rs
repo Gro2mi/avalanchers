@@ -45,6 +45,8 @@ bitflags! {
         /// may have wrapped around: its mass more than doubled within one
         /// step (see [`SimInfo::mass_scale`]).
         const QUANTIZATION_OVERFLOW    = 1 << 5;
+        /// The simulated time reached `max_time`.
+        const MAX_TIME                 = 1 << 26;
         const LOW_MOMENTUM             = 1 << 27;
         const AT_REST                  = 1 << 28;
         const NO_NEW_CELLS             = 1 << 29;
@@ -211,6 +213,16 @@ impl GpuCache {
     }
 }
 
+/// Simulation steps on the GPU queue with a pending copy of their final
+/// [`SimInfo`], see [`ComputeOrchestrator::finish_steps`].
+struct SubmittedSteps {
+    staging: wgpu::Buffer,
+    /// Browsers cannot wait for a submission; the mapping resolves when the
+    /// copy is done.
+    #[cfg(not(target_arch = "wasm32"))]
+    submission: wgpu::SubmissionIndex,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct SimInfo {
@@ -302,7 +314,9 @@ impl SimInfo {
             return None;
         }
         // the order of update_sim_info.wgsl, which sets only the first that holds
-        Some(if flags.contains(SimInfoFlags::ALL_PARTICLES_STOPPED) {
+        Some(if flags.contains(SimInfoFlags::MAX_TIME) {
+            "the simulated time reached max_time"
+        } else if flags.contains(SimInfoFlags::ALL_PARTICLES_STOPPED) {
             "all particles stopped"
         } else if flags.contains(SimInfoFlags::AT_REST) {
             "99 % of the particles came to rest"
@@ -680,6 +694,70 @@ struct SimulationPipelines {
     center_of_mass: ComputePipeline,
 }
 
+/// Pipelines and bind groups of the active-tile passes of the DAMPM global
+/// model (see active_tiles.wgsl): the grid passes run only on the 16x16 tiles
+/// that hold particles, dispatched indirectly.
+struct ActiveTilePasses {
+    mark: (ComputePipeline, BindGroup),
+    build: (ComputePipeline, BindGroup),
+    /// build that also runs the update_sim_info of the previous step
+    build_update: (ComputePipeline, BindGroup),
+    /// g2p that also marks the tiles of the next step
+    g2p_mark: (ComputePipeline, BindGroup),
+    reset_grid: (ComputePipeline, BindGroup),
+    grid_physics: (ComputePipeline, BindGroup),
+    center_of_mass_partials: (ComputePipeline, BindGroup),
+    dispatch_tiles: u32,
+}
+
+/// Storage buffers the tiled grid physics of the DAMPM global model binds.
+const ACTIVE_TILES_STORAGE_BUFFERS: u32 = 15;
+
+/// Timestamp query pairs (one per dispatch) recorded per submission when
+/// profiling the passes; the dispatches beyond them run untimed.
+const PROFILER_QUERY_PAIRS: u32 = 2048;
+
+/// GPU time per pass, measured with timestamp queries around each dispatch.
+struct PassProfiler {
+    query_set: wgpu::QuerySet,
+    /// Total GPU time (ns) and number of dispatches per pass label.
+    totals: std::collections::BTreeMap<&'static str, (f64, u64)>,
+}
+
+/// Number of workgroups of one dispatch: given, or read by the GPU from the
+/// indirect argument buffer.
+#[derive(Clone, Copy)]
+enum Workgroups<'a> {
+    Direct(u32, u32, u32),
+    Indirect(&'a wgpu::Buffer),
+}
+
+/// One dispatch of a simulation step.
+struct Dispatch<'a> {
+    label: &'static str,
+    pipeline: &'a ComputePipeline,
+    bind_group: &'a BindGroup,
+    workgroups: Workgroups<'a>,
+}
+
+impl Dispatch<'_> {
+    fn record(&self, compute_pass: &mut wgpu::ComputePass<'_>) {
+        compute_pass.set_pipeline(self.pipeline);
+        compute_pass.set_bind_group(0, self.bind_group, &[]);
+        match self.workgroups {
+            Workgroups::Direct(x, y, z) => compute_pass.dispatch_workgroups(x, y, z),
+            Workgroups::Indirect(arguments) => {
+                compute_pass.dispatch_workgroups_indirect(arguments, 0)
+            }
+        }
+    }
+}
+
+/// Particle sorts per physical reorder of the particles (reorder_particles.wgsl):
+/// at every 4th sort the reorder (about two particle copies) costs less than
+/// the coherent particle loads it gives the steps until the next one.
+const PARTICLE_REORDER_SORTS: u32 = 4;
+
 /// Pipelines and bind groups of the optional tile-sorted P2G.
 struct ParticleSort {
     clear_bins: (ComputePipeline, BindGroup),
@@ -687,6 +765,9 @@ struct ParticleSort {
     scan_bins: (ComputePipeline, BindGroup),
     scatter_particles: (ComputePipeline, BindGroup),
     p2g: (ComputePipeline, BindGroup),
+    /// gather into and scatter back from the sorted scratch copy of the
+    /// particles (3D model without tracked trajectories)
+    reorder: Option<[(ComputePipeline, BindGroup); 2]>,
     dispatch_bins: u32,
     dispatch_p2g: u32,
 }
@@ -753,6 +834,7 @@ pub struct ComputeOrchestrator {
     pub particle_sort_interval: u32,
     particle_sort: Option<ParticleSort>,
     steps_since_particle_sort: u32,
+    sorts_since_particle_reorder: u32,
     /// Integer-atomic grid range the first step starts with, in reference
     /// nodes (`SimInfo::mass_scale`), sized from the seeded particles.
     initial_mass_scale: f32,
@@ -772,6 +854,10 @@ pub struct ComputeOrchestrator {
     dispatch_number_workgroups_1d: u32,
     prepared_max_steps: Option<u32>,
     completed_steps: u32,
+    /// Slots of the per-step records (`CenterOfMass`, `TimestepData`) the
+    /// steps since the last preparation may have written: the highest
+    /// timestep reached plus one.
+    written_step_slots: usize,
     prepared_model: Option<u32>,
     simulation_pipelines: Option<SimulationPipelines>,
     simulation_bind_groups: Option<SimulationBindGroups>,
@@ -784,6 +870,21 @@ pub struct ComputeOrchestrator {
     pub enable_center_of_mass: bool,
     center_of_mass_biggest_blob: bool,
     initial_particles: Option<InitialParticles>,
+    /// Run the grid passes of the DAMPM global model on the active tiles only
+    /// (when the adapter allows [`ACTIVE_TILES_STORAGE_BUFFERS`]).
+    pub enable_active_tiles: bool,
+    active_tiles: Option<ActiveTilePasses>,
+    /// The next step runs the grid passes on the whole grid: the first step
+    /// of a run, which clears what a previous run left on the grid.
+    full_grid_step_pending: bool,
+    /// The last g2p marked the active tiles of the next step at the current
+    /// particle positions (g2p_3d_mark), so the next step needs no
+    /// mark_active_tiles; false whenever the positions change otherwise.
+    tiles_marked: bool,
+    /// Storage buffers per shader stage of the device.
+    max_storage_buffers_per_shader_stage: u32,
+    /// Per-pass GPU timing, see [`Self::set_profile_passes`].
+    profiler: Option<PassProfiler>,
 }
 
 impl ComputeOrchestrator {
@@ -926,6 +1027,9 @@ impl ComputeOrchestrator {
 
         let max_texture_size = limits.max_texture_dimension_2d;
         let max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size;
+        // the tiled grid physics of the DAMPM global model binds 15
+        let max_storage_buffers_per_shader_stage =
+            min(16, limits.max_storage_buffers_per_shader_stage);
         let max_buffer_size = limits.max_buffer_size;
         let max_compute_invocations_per_workgroup = min(
             limits.max_compute_invocations_per_workgroup,
@@ -1014,10 +1118,7 @@ impl ComputeOrchestrator {
                     max_compute_invocations_per_workgroup,
                     max_storage_buffer_binding_size,
                     max_buffer_size,
-                    max_storage_buffers_per_shader_stage: min(
-                        14,
-                        limits.max_storage_buffers_per_shader_stage,
-                    ),
+                    max_storage_buffers_per_shader_stage,
                     ..Limits::default()
                 },
                 experimental_features: wgpu::ExperimentalFeatures::default(),
@@ -1071,6 +1172,7 @@ impl ComputeOrchestrator {
             particle_sort_interval: 25,
             particle_sort: None,
             steps_since_particle_sort: 0,
+            sorts_since_particle_reorder: 0,
             initial_mass_scale: 1.0,
             initial_max_thickness: 0.0,
             weak_pressure: None,
@@ -1078,9 +1180,16 @@ impl ComputeOrchestrator {
             float32_atomic_supported: has_float32_atomic,
             has_float32_atomic,
             completed_steps: 0,
+            written_step_slots: 0,
             enable_center_of_mass: true,
             center_of_mass_biggest_blob: false,
             initial_particles: None,
+            enable_active_tiles: true,
+            active_tiles: None,
+            full_grid_step_pending: true,
+            tiles_marked: false,
+            max_storage_buffers_per_shader_stage,
+            profiler: None,
         })
     }
 
@@ -1122,6 +1231,8 @@ impl ComputeOrchestrator {
         self.prepared_max_steps = None;
         self.particle_sort = None;
         self.steps_since_particle_sort = 0;
+        self.sorts_since_particle_reorder = 0;
+        self.tiles_marked = false;
         self.weak_pressure = None;
         self.entrain_particles = None;
         self.initial_particles = None;
@@ -1130,6 +1241,79 @@ impl ComputeOrchestrator {
 
     pub fn set_enable_center_of_mass(&mut self, enabled: bool) {
         self.enable_center_of_mass = enabled;
+    }
+
+    /// Whether the prepared simulation runs its grid passes on the active
+    /// tiles only (DAMPM global model with `enable_active_tiles`).
+    pub fn active_tiles_enabled(&self) -> bool {
+        self.active_tiles.is_some()
+    }
+
+    /// Times every dispatch of the simulation steps on the GPU with timestamp
+    /// queries; read the totals with [`Self::pass_times`]. Each dispatch then
+    /// runs in its own compute pass, which adds some overhead. Fails without
+    /// the `TIMESTAMP_QUERY` feature.
+    pub fn set_profile_passes(&mut self, enabled: bool) -> Result<()> {
+        if !enabled {
+            self.profiler = None;
+            return Ok(());
+        }
+        if self.profiler.is_some() {
+            return Ok(());
+        }
+        if !self.device.features().contains(Features::TIMESTAMP_QUERY) {
+            return Err(anyhow!("The GPU does not support timestamp queries"));
+        }
+        let query_set = self.device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("Pass Profiler Queries"),
+            ty: wgpu::QueryType::Timestamp,
+            count: 2 * PROFILER_QUERY_PAIRS,
+        });
+        self.profiler = Some(PassProfiler {
+            query_set,
+            totals: Default::default(),
+        });
+        Ok(())
+    }
+
+    /// GPU time per pass since profiling was enabled or last reset: label,
+    /// total milliseconds and number of timed dispatches, slowest first.
+    pub fn pass_times(&self) -> Vec<(String, f64, u64)> {
+        let Some(profiler) = &self.profiler else {
+            return Vec::new();
+        };
+        let mut times: Vec<(String, f64, u64)> = profiler
+            .totals
+            .iter()
+            .map(|(label, (ns, count))| (label.to_string(), ns * 1e-6, *count))
+            .collect();
+        times.sort_by(|a, b| b.1.total_cmp(&a.1));
+        times
+    }
+
+    /// Adds the resolved timestamps of the dispatches `timed` to the totals.
+    async fn accumulate_pass_times(&mut self, timed: &[&'static str]) -> Result<()> {
+        let timestamps: Vec<u64> = self
+            .resources
+            .read_buffer(&self.device, &self.queue, BufferName::GpuTimestamps)
+            .await?;
+        let period = self.queue.get_timestamp_period() as f64;
+        if let Some(profiler) = &mut self.profiler {
+            for (index, label) in timed.iter().enumerate() {
+                let (start, end) = (timestamps[2 * index], timestamps[2 * index + 1]);
+                let entry = profiler.totals.entry(label).or_insert((0.0, 0));
+                entry.0 += end.saturating_sub(start) as f64 * period;
+                entry.1 += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Clears the per-pass totals of the profiler.
+    pub fn reset_pass_times(&mut self) {
+        if let Some(profiler) = &mut self.profiler {
+            profiler.totals.clear();
+        }
     }
 
     // Helper function to safely parse hex ("0x1e84") or decimal strings into a u32 Device ID
@@ -1235,6 +1419,7 @@ impl ComputeOrchestrator {
             self.has_float32_filterable,
             SimFlags::from_u32(sim_settings.flags).is_grid_occupied_enabled(),
             SimFlags::from_u32(sim_settings.flags).is_forest_enabled(),
+            SimFlags::from_u32(sim_settings.flags).is_friction_map_enabled(),
         )?;
         Ok(())
     }
@@ -1284,6 +1469,7 @@ impl ComputeOrchestrator {
             self.has_float32_filterable,
             SimFlags::from_u32(sim_settings.flags).is_grid_occupied_enabled(),
             SimFlags::from_u32(sim_settings.flags).is_forest_enabled(),
+            SimFlags::from_u32(sim_settings.flags).is_friction_map_enabled(),
         )?;
 
         self.resources.write_buffer(
@@ -1736,6 +1922,7 @@ impl ComputeOrchestrator {
         number_release_particles: u32,
         placement: settings::ParticlePlacement,
     ) -> Result<()> {
+        self.tiles_marked = false;
         if sim_settings.sim_model > 4 {
             return Err(anyhow!(
                 "Unsupported simulation model: {}",
@@ -2139,23 +2326,38 @@ impl ComputeOrchestrator {
         // the center-of-mass shader writes the slot with the index of the
         // current sim_info.timestep, which runs from 1 to max_steps inclusive,
         // so slot 0 is unused and max_steps + 1 slots are needed
-        let center_of_mass_buffer_bytes: Vec<CenterOfMassResult> =
-            vec![CenterOfMassResult::default(); max_timesteps + 1];
-        self.add_buffer_with_data(
+        // the trajectory record (enable_timestep_data) is a development aid;
+        // without it the shaders never write the buffer, which keeps one slot
+        // for its binding
+        let timestep_buffer_count =
+            if SimFlags::from_u32(sim_settings.flags).is_timestep_data_enabled() {
+                max_timesteps
+                    .checked_mul(3)
+                    .ok_or_else(|| anyhow!("Timestep buffer size overflow"))?
+            } else {
+                3
+            };
+        // Both per-step records start as NaN ("not written"). A run writes
+        // the slot of each step it takes, so a buffer kept from an earlier run
+        // only needs its first `written_step_slots` slots reset; filling and
+        // uploading them whole costs hundreds of ms per run for a large
+        // max_steps (320 MB at 1,000,000).
+        let written_slots = std::mem::take(&mut self.written_step_slots);
+        let usage = BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC;
+        self.reset_or_add_buffer(
             BufferName::CenterOfMass,
-            &center_of_mass_buffer_bytes,
-            BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
-        );
-
-        let timestep_buffer_count = max_timesteps
-            .checked_mul(3)
-            .ok_or_else(|| anyhow!("Timestep buffer size overflow"))?;
-        let timestep_buffer_bytes = vec![TimestepDataAoS::default(); timestep_buffer_count];
-        self.add_buffer_with_data(
+            max_timesteps + 1,
+            CenterOfMassResult::default(),
+            written_slots,
+            usage,
+        )?;
+        self.reset_or_add_buffer(
             BufferName::TimestepData,
-            &timestep_buffer_bytes,
-            BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
-        );
+            timestep_buffer_count,
+            TimestepDataAoS::default(),
+            written_slots.saturating_mul(3),
+            usage,
+        )?;
 
         let sim_info = SimInfo {
             timestep: 0,
@@ -2173,7 +2375,12 @@ impl ComputeOrchestrator {
                 sim_settings.cfl,
                 sim_settings.cell_size,
                 self.initial_max_thickness,
-            ),
+            )
+            .min(if sim_settings.max_time_enabled() {
+                sim_settings.max_time
+            } else {
+                f32::INFINITY
+            }),
             elevation_threshold: minimum_dem_elevation - 0.1,
             ..Default::default()
         };
@@ -2188,11 +2395,9 @@ impl ComputeOrchestrator {
             BufferName::SimSettings,
             sim_settings.as_bytes(),
         )?;
-        // every slot starts full so the run cannot stop before one window passed
-        let window = sim_settings.no_new_cells_window();
         self.add_buffer_with_data(
             BufferName::NewCellsRollingWindow,
-            &vec![window; window as usize],
+            &sim_settings.no_new_cells_initial_window(),
             BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
         );
 
@@ -2354,6 +2559,78 @@ impl ComputeOrchestrator {
         self.prepared_model = Some(sim_settings.sim_model);
         self.center_of_mass_biggest_blob =
             SimFlags::from_u32(sim_settings.flags).is_center_of_mass_biggest_blob_enabled();
+        self.prepare_active_tiles(sim_settings)?;
+        Ok(())
+    }
+
+    /// Sets up the active-tile passes of the DAMPM global model (see
+    /// active_tiles.wgsl), unless disabled or the device binds too few storage
+    /// buffers. The first step of the run uses the whole grid.
+    fn prepare_active_tiles(&mut self, sim_settings: &settings::SimSettings) -> Result<()> {
+        self.active_tiles = None;
+        self.full_grid_step_pending = true;
+        self.tiles_marked = false;
+        if !self.enable_active_tiles || sim_settings.sim_model != SimModel::GlobalCartesian.as_int()
+        {
+            return Ok(());
+        }
+        if self.max_storage_buffers_per_shader_stage < ACTIVE_TILES_STORAGE_BUFFERS {
+            debug!(
+                "The GPU binds {} storage buffers per stage, the active tiles need {};                  the grid passes run on the whole grid",
+                self.max_storage_buffers_per_shader_stage, ACTIVE_TILES_STORAGE_BUFFERS
+            );
+            return Ok(());
+        }
+        let tiles = sim_settings.grid_shape_x.div_ceil(WORKGROUP_SIZE_2D)
+            * sim_settings.grid_shape_y.div_ceil(WORKGROUP_SIZE_2D);
+        self.add_buffer_with_data(
+            BufferName::TileFlags,
+            &vec![0u32; 2 * tiles as usize],
+            BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        );
+        self.add_buffer(
+            BufferName::ActiveTiles,
+            tiles as usize * size_of::<u32>(),
+            BufferUsages::STORAGE,
+        );
+        self.add_buffer_with_data(
+            BufferName::ActiveTileArgs,
+            &[0u32, 1, 1],
+            BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+        );
+        let shaders = [
+            ShaderName::MarkActiveTiles,
+            ShaderName::BuildActiveTiles,
+            ShaderName::BuildActiveTilesUpdate,
+            ShaderName::G2P3DMark,
+            ShaderName::ResetGridTiled,
+            ShaderName::GridPhysics3DTiled,
+            ShaderName::CenterOfMassPartialsTiled,
+        ];
+        self.shader_configs.prepare(&shaders);
+        let mut passes = Vec::with_capacity(shaders.len());
+        for shader in shaders {
+            let config = self
+                .shader_configs
+                .get(&shader)
+                .ok_or_else(|| anyhow!("{shader} shader config not found"))?;
+            passes.push((
+                config.pipeline.clone(),
+                config.create_bind_group(&self.device, &self.resources)?,
+            ));
+        }
+        let mut passes = passes.into_iter();
+        let mut next = || passes.next().expect("one pass per shader");
+        self.active_tiles = Some(ActiveTilePasses {
+            mark: next(),
+            build: next(),
+            build_update: next(),
+            g2p_mark: next(),
+            reset_grid: next(),
+            grid_physics: next(),
+            center_of_mass_partials: next(),
+            dispatch_tiles: tiles.div_ceil(self.max_compute_invocations_per_workgroup),
+        });
         Ok(())
     }
 
@@ -2372,6 +2649,59 @@ impl ComputeOrchestrator {
     }
 
     async fn step_simulation(&mut self, steps: u32, sim_model: SimModel) -> Result<SimInfo> {
+        match self.submit_steps(steps, sim_model).await? {
+            Some(submitted) => self.finish_steps(submitted).await,
+            None => self.get_sim_info().await,
+        }
+    }
+
+    /// Runs the prepared simulation for up to `max_steps` steps in chunks of
+    /// [`Self::batch_compute_steps`], until it stops.
+    ///
+    /// The next chunk is submitted before the [`SimInfo`] of the previous one
+    /// is read back, so the GPU keeps working while the CPU waits for the
+    /// readback and encodes. The steps of a chunk queued behind the stop do
+    /// nothing, as the passes skip their work once `SIM_STOPPED` is set (as
+    /// for the rest of the chunk in which the simulation stops). The GPU
+    /// profiler shares one timestamp buffer between chunks, so it reads every
+    /// chunk back before the next.
+    async fn run_steps(&mut self, max_steps: u32, sim_model: SimModel) -> Result<()> {
+        if self.batch_compute_steps == 0 {
+            return Err(anyhow!("batch_compute_steps must be greater than zero"));
+        }
+        let depth = if self.profiler.is_some() { 1 } else { 2 };
+        let mut queued = std::collections::VecDeque::with_capacity(depth);
+        let mut steps_run = 0;
+        loop {
+            while queued.len() < depth && steps_run < max_steps {
+                let steps = self.batch_compute_steps.min(max_steps - steps_run);
+                queued.extend(self.submit_steps(steps, sim_model).await?);
+                steps_run += steps;
+            }
+            let Some(oldest) = queued.pop_front() else {
+                return Ok(());
+            };
+            let flags = self.finish_steps(oldest).await?.parsed_flags();
+            if !flags.is_empty() {
+                trace!("Flags after {} submitted steps: {:?}", steps_run, flags);
+            }
+            if flags.contains(SimInfoFlags::SIM_STOPPED) {
+                // the queued chunk changes nothing, but must not be left in flight
+                while let Some(submitted) = queued.pop_front() {
+                    self.finish_steps(submitted).await?;
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    /// Encodes and submits `steps` simulation steps, followed by a copy of the
+    /// [`SimInfo`] for [`Self::finish_steps`]; `None` for zero steps.
+    async fn submit_steps(
+        &mut self,
+        steps: u32,
+        sim_model: SimModel,
+    ) -> Result<Option<SubmittedSteps>> {
         let prepared_model = self
             .prepared_model
             .ok_or_else(|| anyhow!("Simulation has not been prepared"))?;
@@ -2391,7 +2721,15 @@ impl ComputeOrchestrator {
             ));
         }
         if steps == 0 {
-            return self.get_sim_info().await;
+            return Ok(None);
+        }
+        if self.profiler.is_some() {
+            // the resources are replaced on terrain analysis
+            self.ensure_buffer(
+                BufferName::GpuTimestamps,
+                2 * PROFILER_QUERY_PAIRS as usize * size_of::<u64>(),
+                BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC,
+            );
         }
 
         let simulation_pipelines = self
@@ -2434,128 +2772,375 @@ impl ComputeOrchestrator {
         let particle_sort = self.particle_sort.as_ref();
         let weak_pressure = self.weak_pressure.as_ref();
         let entrain_particles = self.entrain_particles.as_ref();
+        let active_tiles = self.active_tiles.as_ref();
+        let active_tile_args = match active_tiles {
+            Some(_) => Some(
+                self.resources
+                    .get_buffer(&BufferName::ActiveTileArgs)
+                    .ok_or_else(|| anyhow!("ActiveTileArgs buffer not found"))?,
+            ),
+            None => None,
+        };
+        let grid_2d = Workgroups::Direct(
+            self.dispatch_number_workgroups_x_2d,
+            self.dispatch_number_workgroups_y_2d,
+            1,
+        );
+        let particles_1d = Workgroups::Direct(self.dispatch_number_workgroups_1d, 1, 1);
+        let profiler = self.profiler.as_ref();
+        // labels of the timed dispatches, in query order
+        let mut timed: Vec<&'static str> = Vec::new();
         let mut steps_since_particle_sort = self.steps_since_particle_sort;
-        for _ in 0..steps {
+        let mut sorts_since_particle_reorder = self.sorts_since_particle_reorder;
+        let mut full_grid_step = self.full_grid_step_pending;
+        // All steps of the chunk go into one compute pass unless the profiler
+        // times every dispatch or a buffer copy separates the steps: wgpu
+        // records every pass as its own command buffers, and on Windows
+        // (without hardware GPU scheduling) the GPU idles between them while
+        // the OS schedules the next one.
+        let single_pass = profiler.is_none() && !snapshot_mass;
+        let mut dispatches: Vec<Dispatch> =
+            Vec::with_capacity(if single_pass { 16 * steps as usize } else { 16 });
+        // Without the center of mass (which reads the active tiles and the
+        // SimInfo after g2p), g2p marks the tiles of the next step and the
+        // next step's build_active_tiles runs update_sim_info: two passes
+        // fewer per step. The last step of the chunk still ends with
+        // update_sim_info, which the readback needs.
+        let fused_step_end = active_tiles.is_some() && !self.enable_center_of_mass;
+        let mut tiles_marked = self.tiles_marked;
+        for step in 0..steps {
             if let (Some(source), Some(destination)) =
                 (mass_buffer.as_ref(), mass_previous_buffer.as_ref())
             {
                 command_encoder.copy_buffer_to_buffer(source, 0, destination, 0, mass_copy_bytes);
             }
-            let mut compute_pass =
-                command_encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("Simulation Step Pass"),
-                    timestamp_writes: None,
+            if !single_pass {
+                dispatches.clear();
+            }
+            // the active tiles of this step; the first step of a run still
+            // runs the grid passes on the whole grid
+            if let Some(tiles) = active_tiles {
+                if !tiles_marked {
+                    dispatches.push(Dispatch {
+                        label: "mark_active_tiles",
+                        pipeline: &tiles.mark.0,
+                        bind_group: &tiles.mark.1,
+                        workgroups: particles_1d,
+                    });
+                }
+                // the first step of the chunk follows the update_sim_info
+                // that ended the last chunk
+                let (pipeline, bind_group) = if fused_step_end && step > 0 {
+                    &tiles.build_update
+                } else {
+                    &tiles.build
+                };
+                dispatches.push(Dispatch {
+                    label: "build_active_tiles",
+                    pipeline,
+                    bind_group,
+                    workgroups: Workgroups::Direct(tiles.dispatch_tiles, 1, 1),
                 });
+            }
+            let tiled = if full_grid_step {
+                None
+            } else {
+                active_tiles.zip(active_tile_args)
+            };
+            full_grid_step = false;
 
-            compute_pass.set_pipeline(&simulation_pipelines.reset_grid);
-            compute_pass.set_bind_group(0, &simulation_bind_groups.reset_grid, &[]);
-            compute_pass.dispatch_workgroups(
-                self.dispatch_number_workgroups_x_2d,
-                self.dispatch_number_workgroups_y_2d,
-                1,
-            );
+            dispatches.push(match tiled {
+                Some((tiles, args)) => Dispatch {
+                    label: "reset_grid",
+                    pipeline: &tiles.reset_grid.0,
+                    bind_group: &tiles.reset_grid.1,
+                    workgroups: Workgroups::Indirect(args),
+                },
+                None => Dispatch {
+                    label: "reset_grid",
+                    pipeline: &simulation_pipelines.reset_grid,
+                    bind_group: &simulation_bind_groups.reset_grid,
+                    workgroups: grid_2d,
+                },
+            });
 
             if let Some(sort) = particle_sort {
                 if steps_since_particle_sort >= self.particle_sort_interval {
                     let passes = [
-                        (&sort.clear_bins, sort.dispatch_bins),
-                        (&sort.count_particles, self.dispatch_number_workgroups_1d),
-                        (&sort.scan_bins, 1),
-                        (&sort.scatter_particles, self.dispatch_number_workgroups_1d),
+                        ("sort_clear_bins", &sort.clear_bins, sort.dispatch_bins),
+                        (
+                            "sort_count_particles",
+                            &sort.count_particles,
+                            self.dispatch_number_workgroups_1d,
+                        ),
+                        ("sort_scan_bins", &sort.scan_bins, 1),
+                        (
+                            "sort_scatter_particles",
+                            &sort.scatter_particles,
+                            self.dispatch_number_workgroups_1d,
+                        ),
                     ];
-                    for ((pipeline, bind_group), workgroups) in passes {
-                        compute_pass.set_pipeline(pipeline);
-                        compute_pass.set_bind_group(0, bind_group, &[]);
-                        compute_pass.dispatch_workgroups(workgroups, 1, 1);
+                    for (label, (pipeline, bind_group), workgroups) in passes {
+                        dispatches.push(Dispatch {
+                            label,
+                            pipeline,
+                            bind_group,
+                            workgroups: Workgroups::Direct(workgroups, 1, 1),
+                        });
+                    }
+                    // the order decays slowly: every sort leaves p2g its
+                    // index, every PARTICLE_REORDER_SORTS-th also moves the
+                    // particles for g2p and the particle loads of p2g
+                    sorts_since_particle_reorder += 1;
+                    if let (Some(reorder), true) = (
+                        &sort.reorder,
+                        sorts_since_particle_reorder >= PARTICLE_REORDER_SORTS,
+                    ) {
+                        sorts_since_particle_reorder = 0;
+                        for (label, (pipeline, bind_group)) in ["reorder_gather", "reorder_scatter"]
+                            .into_iter()
+                            .zip(reorder)
+                        {
+                            dispatches.push(Dispatch {
+                                label,
+                                pipeline,
+                                bind_group,
+                                workgroups: particles_1d,
+                            });
+                        }
                     }
                     steps_since_particle_sort = 0;
                 }
                 steps_since_particle_sort += 1;
-                compute_pass.set_pipeline(&sort.p2g.0);
-                compute_pass.set_bind_group(0, &sort.p2g.1, &[]);
-                compute_pass.dispatch_workgroups(sort.dispatch_p2g, 1, 1);
+                dispatches.push(Dispatch {
+                    label: "p2g",
+                    pipeline: &sort.p2g.0,
+                    bind_group: &sort.p2g.1,
+                    workgroups: Workgroups::Direct(sort.dispatch_p2g, 1, 1),
+                });
             } else {
-                compute_pass.set_pipeline(&simulation_pipelines.p2g);
-                compute_pass.set_bind_group(0, &simulation_bind_groups.p2g, &[]);
-                compute_pass.dispatch_workgroups(self.dispatch_number_workgroups_1d, 1, 1);
+                dispatches.push(Dispatch {
+                    label: "p2g",
+                    pipeline: &simulation_pipelines.p2g,
+                    bind_group: &simulation_bind_groups.p2g,
+                    workgroups: particles_1d,
+                });
             }
             // needs the complete grid mass of this step
             if let Some((pipeline, bind_group)) = weak_pressure {
-                compute_pass.set_pipeline(pipeline);
-                compute_pass.set_bind_group(0, bind_group, &[]);
-                compute_pass.dispatch_workgroups(self.dispatch_number_workgroups_1d, 1, 1);
+                dispatches.push(Dispatch {
+                    label: "weak_pressure",
+                    pipeline,
+                    bind_group,
+                    workgroups: particles_1d,
+                });
             }
 
-            compute_pass.set_pipeline(&simulation_pipelines.grid_physics);
-            compute_pass.set_bind_group(0, &simulation_bind_groups.grid_physics, &[]);
-            compute_pass.dispatch_workgroups(
-                self.dispatch_number_workgroups_x_2d,
-                self.dispatch_number_workgroups_y_2d,
-                1,
-            );
+            dispatches.push(match tiled {
+                Some((tiles, args)) => Dispatch {
+                    label: "grid_physics",
+                    pipeline: &tiles.grid_physics.0,
+                    bind_group: &tiles.grid_physics.1,
+                    workgroups: Workgroups::Indirect(args),
+                },
+                None => Dispatch {
+                    label: "grid_physics",
+                    pipeline: &simulation_pipelines.grid_physics,
+                    bind_group: &simulation_bind_groups.grid_physics,
+                    workgroups: grid_2d,
+                },
+            });
 
             // the entrained mass of this step, before g2p moves the particles
             // off the stencils the grid physics entrained on
             if let Some((pipeline, bind_group)) = entrain_particles {
-                compute_pass.set_pipeline(pipeline);
-                compute_pass.set_bind_group(0, bind_group, &[]);
-                compute_pass.dispatch_workgroups(self.dispatch_number_workgroups_1d, 1, 1);
+                dispatches.push(Dispatch {
+                    label: "entrain_particles",
+                    pipeline,
+                    bind_group,
+                    workgroups: particles_1d,
+                });
             }
 
-            compute_pass.set_pipeline(&simulation_pipelines.particle_update);
-            compute_pass.set_bind_group(0, &simulation_bind_groups.particle_update, &[]);
-            compute_pass.dispatch_workgroups(self.dispatch_number_workgroups_1d, 1, 1);
-
-            compute_pass.set_pipeline(&simulation_pipelines.update_sim_info);
-            compute_pass.set_bind_group(0, &simulation_bind_groups.update_sim_info, &[]);
-            compute_pass.dispatch_workgroups(1, 1, 1);
+            let (pipeline, bind_group) = match active_tiles {
+                Some(tiles) if fused_step_end => (&tiles.g2p_mark.0, &tiles.g2p_mark.1),
+                _ => (
+                    &simulation_pipelines.particle_update,
+                    &simulation_bind_groups.particle_update,
+                ),
+            };
+            dispatches.push(Dispatch {
+                label: "g2p",
+                pipeline,
+                bind_group,
+                workgroups: particles_1d,
+            });
+            tiles_marked = fused_step_end;
+            if !fused_step_end || step + 1 == steps {
+                dispatches.push(Dispatch {
+                    label: "update_sim_info",
+                    pipeline: &simulation_pipelines.update_sim_info,
+                    bind_group: &simulation_bind_groups.update_sim_info,
+                    workgroups: Workgroups::Direct(1, 1, 1),
+                });
+            }
 
             if self.enable_center_of_mass {
                 if self.center_of_mass_biggest_blob {
-                    compute_pass.set_pipeline(&simulation_pipelines.center_of_mass_seed);
-                    compute_pass.set_bind_group(
-                        0,
-                        &simulation_bind_groups.center_of_mass_seed,
-                        &[],
-                    );
-                    compute_pass.dispatch_workgroups(
-                        self.dispatch_number_workgroups_x_2d,
-                        self.dispatch_number_workgroups_y_2d,
-                        1,
-                    );
-                    compute_pass.set_pipeline(&simulation_pipelines.center_of_mass_propagate);
-                    compute_pass.set_bind_group(
-                        0,
-                        &simulation_bind_groups.center_of_mass_propagate,
-                        &[],
-                    );
-                    compute_pass.dispatch_workgroups(
-                        self.dispatch_number_workgroups_x_2d,
-                        self.dispatch_number_workgroups_y_2d,
-                        1,
-                    );
+                    dispatches.push(Dispatch {
+                        label: "center_of_mass_seed",
+                        pipeline: &simulation_pipelines.center_of_mass_seed,
+                        bind_group: &simulation_bind_groups.center_of_mass_seed,
+                        workgroups: grid_2d,
+                    });
+                    dispatches.push(Dispatch {
+                        label: "center_of_mass_propagate",
+                        pipeline: &simulation_pipelines.center_of_mass_propagate,
+                        bind_group: &simulation_bind_groups.center_of_mass_propagate,
+                        workgroups: grid_2d,
+                    });
                 } else {
-                    compute_pass.set_pipeline(&simulation_pipelines.center_of_mass_partials);
-                    compute_pass.set_bind_group(
-                        0,
-                        &simulation_bind_groups.center_of_mass_partials,
-                        &[],
-                    );
-                    compute_pass.dispatch_workgroups(
-                        self.dispatch_number_workgroups_x_2d,
-                        self.dispatch_number_workgroups_y_2d,
-                        1,
-                    );
+                    dispatches.push(match tiled {
+                        Some((tiles, args)) => Dispatch {
+                            label: "center_of_mass_partials",
+                            pipeline: &tiles.center_of_mass_partials.0,
+                            bind_group: &tiles.center_of_mass_partials.1,
+                            workgroups: Workgroups::Indirect(args),
+                        },
+                        None => Dispatch {
+                            label: "center_of_mass_partials",
+                            pipeline: &simulation_pipelines.center_of_mass_partials,
+                            bind_group: &simulation_bind_groups.center_of_mass_partials,
+                            workgroups: grid_2d,
+                        },
+                    });
                 }
-                compute_pass.set_pipeline(&simulation_pipelines.center_of_mass);
-                compute_pass.set_bind_group(0, &simulation_bind_groups.center_of_mass, &[]);
-                compute_pass.dispatch_workgroups(1, 1, 1);
+                dispatches.push(Dispatch {
+                    label: "center_of_mass",
+                    pipeline: &simulation_pipelines.center_of_mass,
+                    bind_group: &simulation_bind_groups.center_of_mass,
+                    workgroups: Workgroups::Direct(1, 1, 1),
+                });
+            }
+
+            match profiler {
+                // one pass per dispatch, timed while queries are left
+                Some(profiler) => {
+                    for dispatch in &dispatches {
+                        let index = timed.len() as u32;
+                        let timestamp_writes = (index < PROFILER_QUERY_PAIRS).then(|| {
+                            timed.push(dispatch.label);
+                            wgpu::ComputePassTimestampWrites {
+                                query_set: &profiler.query_set,
+                                beginning_of_pass_write_index: Some(2 * index),
+                                end_of_pass_write_index: Some(2 * index + 1),
+                            }
+                        });
+                        let mut compute_pass =
+                            command_encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some(dispatch.label),
+                                timestamp_writes,
+                            });
+                        dispatch.record(&mut compute_pass);
+                    }
+                }
+                // recorded after the loop
+                None if single_pass => {}
+                None => {
+                    let mut compute_pass =
+                        command_encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("Simulation Step Pass"),
+                            timestamp_writes: None,
+                        });
+                    for dispatch in &dispatches {
+                        dispatch.record(&mut compute_pass);
+                    }
+                }
             }
         }
-        self.queue.submit(Some(command_encoder.finish()));
+        if single_pass {
+            let mut compute_pass =
+                command_encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("Simulation Steps Pass"),
+                    timestamp_writes: None,
+                });
+            for dispatch in &dispatches {
+                dispatch.record(&mut compute_pass);
+            }
+        }
+        if let (Some(profiler), false) = (profiler, timed.is_empty()) {
+            let timestamps = self
+                .resources
+                .get_buffer(&BufferName::GpuTimestamps)
+                .ok_or_else(|| anyhow!("GpuTimestamps buffer not found"))?;
+            command_encoder.resolve_query_set(
+                &profiler.query_set,
+                0..2 * timed.len() as u32,
+                timestamps,
+                0,
+            );
+        }
+        drop(dispatches);
+        let sim_info_buffer = self
+            .resources
+            .get_buffer(&BufferName::SimInfo)
+            .ok_or_else(|| anyhow!("SimInfo buffer not found"))?;
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("SimInfo Staging Buffer"),
+            size: sim_info_buffer.size(),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        command_encoder.copy_buffer_to_buffer(sim_info_buffer, 0, &staging, 0, staging.size());
+        let submission = self.queue.submit(Some(command_encoder.finish()));
         self.steps_since_particle_sort = steps_since_particle_sort;
+        self.sorts_since_particle_reorder = sorts_since_particle_reorder;
+        self.tiles_marked = tiles_marked;
+        self.full_grid_step_pending = full_grid_step;
+        if !timed.is_empty() {
+            self.accumulate_pass_times(&timed).await?;
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = submission;
+        Ok(Some(SubmittedSteps {
+            staging,
+            #[cfg(not(target_arch = "wasm32"))]
+            submission,
+        }))
+    }
 
-        self.get_sim_info().await
+    /// Waits for the steps of [`Self::submit_steps`] and returns their
+    /// [`SimInfo`]; later submissions keep running.
+    async fn finish_steps(&mut self, submitted: SubmittedSteps) -> Result<SimInfo> {
+        let slice = submitted.staging.slice(..);
+        let (sender, receiver) = futures_intrusive::channel::shared::oneshot_channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submitted.submission),
+                timeout: None,
+            })
+            .map_err(|error| anyhow!("Failed to poll device: {error:?}"))?;
+        #[cfg(target_arch = "wasm32")]
+        self.device
+            .poll(wgpu::PollType::Poll)
+            .map_err(|error| anyhow!("Failed to poll device: {error:?}"))?;
+        receiver
+            .receive()
+            .await
+            .ok_or_else(|| anyhow!("Failed to receive the SimInfo map result"))??;
+        let sim_info = {
+            let data = slice
+                .get_mapped_range()
+                .map_err(|error| anyhow!("Failed to get mapped range: {error:?}"))?;
+            bytemuck::pod_read_unaligned::<SimInfo>(&data[..size_of::<SimInfo>()])
+        };
+        submitted.staging.unmap();
+        self.written_step_slots = self.written_step_slots.max(sim_info.timestep as usize + 1);
+        Ok(sim_info)
     }
 
     /// Whether the prepared simulation uses the tile-sorted P2G.
@@ -2607,6 +3192,20 @@ impl ComputeOrchestrator {
             &(0..number_release_particles).collect::<Vec<u32>>(),
             usage,
         );
+        // the 3D model keeps its particles physically in sort order, unless
+        // a tracked trajectory follows a fixed particle index
+        let reorder = sorted_p2g == ShaderName::P2G3DSorted
+            && !SimFlags::from_u32(sim_settings.flags).is_timestep_data_enabled();
+        if reorder {
+            // ReorderedParticle of reorder_particles.wgsl
+            self.add_buffer(
+                BufferName::ParticlesReorder,
+                56 * number_release_particles as usize,
+                BufferUsages::STORAGE,
+            );
+            self.shader_configs
+                .prepare(&[ShaderName::ReorderGather, ShaderName::ReorderScatter]);
+        }
         self.shader_configs.prepare(&[
             ShaderName::SortClearBins,
             ShaderName::SortCountParticles,
@@ -2630,12 +3229,21 @@ impl ComputeOrchestrator {
             scan_bins: stage(ShaderName::SortScanBins)?,
             scatter_particles: stage(ShaderName::SortScatterParticles)?,
             p2g: stage(sorted_p2g)?,
+            reorder: if reorder {
+                Some([
+                    stage(ShaderName::ReorderGather)?,
+                    stage(ShaderName::ReorderScatter)?,
+                ])
+            } else {
+                None
+            },
             dispatch_bins: number_bins.div_ceil(self.max_compute_invocations_per_workgroup),
             // p2g_sorted.wgsl uses a fixed workgroup size of 256
             dispatch_p2g: number_release_particles.div_ceil(256),
         });
-        // sort before the first step
+        // sort and reorder before the first step
         self.steps_since_particle_sort = self.particle_sort_interval;
+        self.sorts_since_particle_reorder = PARTICLE_REORDER_SORTS;
         Ok(())
     }
 
@@ -2676,28 +3284,14 @@ impl ComputeOrchestrator {
         )
         .await?;
 
-        let mut steps_run = 0;
-        while steps_run < sim_settings.max_steps {
-            let steps = self
-                .batch_compute_steps
-                .min(sim_settings.max_steps - steps_run);
-            let sim_info = if sim_settings.sim_model == SimModel::SlidingBlock.as_int() {
-                self.step_sliding_block(steps).await?
-            } else if sim_settings.sim_model == SimModel::GlobalCartesian.as_int() {
-                self.step_3d(steps).await?
-            } else {
-                self.step_terrain_following(steps).await?
-            };
-            steps_run += steps;
-            let flags = sim_info.parsed_flags();
-            if !flags.is_empty() {
-                trace!("Flags after {} submitted steps: {:?}", steps_run, flags);
-            }
-            if flags.contains(SimInfoFlags::SIM_STOPPED) {
-                break;
-            }
-        }
-        Ok(())
+        let sim_model = if sim_settings.sim_model == SimModel::SlidingBlock.as_int() {
+            SimModel::SlidingBlock
+        } else if sim_settings.sim_model == SimModel::GlobalCartesian.as_int() {
+            SimModel::GlobalCartesian
+        } else {
+            SimModel::TerrainFollowing
+        };
+        self.run_steps(sim_settings.max_steps, sim_model).await
     }
 
     pub async fn run_sim(
@@ -2777,7 +3371,9 @@ impl ComputeOrchestrator {
             | SimInfoFlags::PARTICLE_OUT_OF_DEM_DATA
             | SimInfoFlags::OUT_OF_BOUNDS
             | SimInfoFlags::IS_NAN;
-        if !flags.intersects(problems) {
+        // the counts only go into warnings; reading every particle's state
+        // costs a readback per run, e.g. in ensembles that log only errors
+        if !flags.intersects(problems) || !tracing::enabled!(tracing::Level::WARN) {
             return Ok(());
         }
         let states: Vec<ParticleState> = self
@@ -2853,22 +3449,8 @@ impl ComputeOrchestrator {
         )
         .await?;
 
-        let mut steps_run = 0;
-        while steps_run < sim_settings.max_steps {
-            let steps = self
-                .batch_compute_steps
-                .min(sim_settings.max_steps - steps_run);
-            let sim_info = self.step_curvilinear(steps).await?;
-            steps_run += steps;
-            let flags = sim_info.parsed_flags();
-            if !flags.is_empty() {
-                trace!("Flags after {} submitted steps: {:?}", steps_run, flags);
-            }
-            if flags.contains(SimInfoFlags::SIM_STOPPED) {
-                break;
-            }
-        }
-        Ok(())
+        self.run_steps(sim_settings.max_steps, SimModel::Curvilinear)
+            .await
     }
 
     pub async fn prepare_mpmdac(
@@ -2905,22 +3487,8 @@ impl ComputeOrchestrator {
         )
         .await?;
 
-        let mut steps_run = 0;
-        while steps_run < sim_settings.max_steps {
-            let steps = self
-                .batch_compute_steps
-                .min(sim_settings.max_steps - steps_run);
-            let sim_info = self.step_mpmdac(steps).await?;
-            steps_run += steps;
-            let flags = sim_info.parsed_flags();
-            if !flags.is_empty() {
-                trace!("Flags after {} submitted steps: {:?}", steps_run, flags);
-            }
-            if flags.contains(SimInfoFlags::SIM_STOPPED) {
-                break;
-            }
-        }
-        Ok(())
+        self.run_steps(sim_settings.max_steps, SimModel::MpmDaC)
+            .await
     }
 
     pub async fn read_texture<T: bytemuck::Pod + Send + Sync>(
@@ -2959,6 +3527,9 @@ impl ComputeOrchestrator {
         name: BufferName,
         data: &[T],
     ) -> Result<()> {
+        if name == BufferName::ParticlesPosition {
+            self.tiles_marked = false;
+        }
         self.resources.write_buffer(&self.queue, name, data)
     }
 
@@ -2971,6 +3542,34 @@ impl ComputeOrchestrator {
         if !exists {
             self.add_buffer(name, size_bytes, usage);
         }
+    }
+
+    /// Makes `name` a buffer of `len` copies of `value`. A buffer of that size
+    /// and usage is kept and only its first `written` elements are reset;
+    /// otherwise a new one is allocated and filled.
+    fn reset_or_add_buffer<T: bytemuck::Pod + Send + Sync>(
+        &mut self,
+        name: BufferName,
+        len: usize,
+        value: T,
+        written: usize,
+        usage: BufferUsages,
+    ) -> Result<()> {
+        let size = (len * size_of::<T>()).next_multiple_of(16) as u64;
+        let reusable = self
+            .resources
+            .get_buffer(&name)
+            .is_some_and(|buffer| buffer.size() == size && buffer.usage() == usage);
+        if reusable {
+            let written = written.min(len);
+            if written > 0 {
+                self.resources
+                    .write_buffer(&self.queue, name, &vec![value; written])?;
+            }
+        } else {
+            self.add_buffer_with_data(name, &vec![value; len], usage);
+        }
+        Ok(())
     }
 
     pub fn add_buffer(&mut self, name: BufferName, size_bytes: usize, usage: BufferUsages) {
@@ -3060,6 +3659,7 @@ impl ComputeOrchestrator {
         mass_scale: f32,
         volume_scale: f32,
     ) -> Result<()> {
+        self.tiles_marked = false;
         let initial = self
             .initial_particles
             .as_ref()
@@ -3234,6 +3834,7 @@ mod tests {
         assert_eq!(with(SimInfoFlags::empty()).stop_reason(), None);
         assert_eq!(with(SimInfoFlags::OUT_OF_BOUNDS).stop_reason(), None);
         for flag in [
+            SimInfoFlags::MAX_TIME,
             SimInfoFlags::ALL_PARTICLES_STOPPED,
             SimInfoFlags::AT_REST,
             SimInfoFlags::LOW_MOMENTUM,
