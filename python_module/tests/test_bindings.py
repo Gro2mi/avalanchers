@@ -336,7 +336,11 @@ def test_active_tiles_match_the_whole_grid():
     results = []
     for active_tiles in (True, False):
         sim, _ = friction_map_simulation()
-        sim.update_settings({"enable_active_tiles": active_tiles})
+        # float atomics sum P2G in a varying order; only the integer grid
+        # repeats bit for bit
+        sim.update_settings(
+            {"enable_active_tiles": active_tiles, "integer_atomics": True}
+        )
         sim.run()
         assert sim.active_tiles_enabled == active_tiles
         results.append((sim.peak_flow_thickness.copy(), sim.peak_velocity.copy()))
