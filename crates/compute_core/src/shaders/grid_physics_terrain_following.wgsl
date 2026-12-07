@@ -57,7 +57,7 @@ fn grid_physics_terrain_following(@builtin(global_invocation_id) id: vec3u) {
     }
     let mass = node_mass(idx);
     let velocity = surface_to_tangent(node_velocity_xy(idx, mass), n);
-    grid_velocity[idx] = tangent_to_surface(update_node(id.xy, n, velocity, mass, true, false, vec2f(0.0), 0.0, settings_friction_parameters()).velocity, n);
+    grid_velocity[idx] = tangent_to_surface(update_node(id.xy, n, velocity, mass, true, false, vec2f(0.0), 0.0, settings_friction_parameters(), node_loads(id.xy)).velocity, n);
 }
 
 // The same update on a node velocity carried as a full 3D vector.
@@ -85,12 +85,17 @@ fn grid_physics_3d_node(xy: vec2u) {
         // reads the growth of every node in its stencil
         entrainment_state[idx].y = 0.0;
     }
-    if neighbourhood_is_empty(xy) {
+    let neighbourhood = load_neighbourhood(xy);
+    var friction_map_value = vec2f(0.0);
+    if friction_map_enabled() {
+        friction_map_value = textureLoad(friction_map_texture, vec2<i32>(xy), 0).xy;
+    }
+    if neighbourhood.empty {
         grid_velocity[idx] = vec2f(0.0);
         grid_velocity_z[idx] = 0.0;
         return;
     }
-    let n = textureLoad(terrain_geometry_texture, vec2<i32>(xy), 0).xyz;
+    let n = neighbourhood.n;
     if !is_finite(n.z) {
         grid_velocity[idx] = vec2f(0.0);
         grid_velocity_z[idx] = 0.0;
@@ -119,9 +124,9 @@ fn grid_physics_3d_node(xy: vec2u) {
     }
     var friction = settings_friction_parameters();
     if friction_map_enabled() {
-        friction = friction_parameters_from_map(textureLoad(friction_map_texture, vec2<i32>(xy), 0).xy);
+        friction = friction_parameters_from_map(friction_map_value);
     }
-    let update = update_node(xy, n, velocity, mass, record_peaks, use_weak_pressure, weak_sum, forest_cover, friction);
+    let update = update_node(xy, n, velocity, mass, record_peaks, use_weak_pressure, weak_sum, forest_cover, friction, neighbourhood.loads);
     var new_velocity = update.velocity;
     if use_entrainment && mass >= min_node_mass() {
         let state = entrainment_state[idx];
@@ -161,6 +166,84 @@ fn neighbourhood_is_empty(xy: vec2u) -> bool {
     return true;
 }
 
+// Values update_node reads besides the node's mass and velocity.
+struct NodeLoads {
+    hessian: vec3f,
+    // centred horizontal gradient of the bed-normal thickness
+    grad_h: vec2f,
+    peak_flow_thickness: f32,
+    peak_velocity: f32,
+}
+
+// NodeLoads of node xy, loaded one after another (2D entry).
+fn node_loads(xy: vec2u) -> NodeLoads {
+    let idx = xy_to_idx(xy);
+    return NodeLoads(
+        textureLoad(curvature_texture, vec2<i32>(xy), 0).xyz,
+        vec2f(
+            (get_h(xy.x + 1, xy.y) - get_h(xy.x - 1, xy.y)) / (2.0 * sim_settings.cell_size),
+            (get_h(xy.x, xy.y + 1) - get_h(xy.x, xy.y - 1)) / (2.0 * sim_settings.cell_size)
+        ),
+        peak_flow_thickness[idx],
+        grid_peak_velocity[idx]
+    );
+}
+
+struct Neighbourhood {
+    // neighbourhood_is_empty
+    empty: bool,
+    // bed normal of the node
+    n: vec3f,
+    loads: NodeLoads,
+}
+
+// neighbourhood_is_empty, the bed normal and the NodeLoads of node xy. All
+// loads are issued before any is used: the kernel waits on memory latency, and
+// independent loads overlap theirs, where an early exit after every load would
+// wait for one after the other.
+fn load_neighbourhood(xy: vec2u) -> Neighbourhood {
+    let row = sim_settings.grid_shape.x;
+    let c = xy_to_idx(xy);
+    let m_sw = f32(grid_mass_atomic[c - row - 1u]);
+    let m_s = f32(grid_mass_atomic[c - row]);
+    let m_se = f32(grid_mass_atomic[c - row + 1u]);
+    let m_w = f32(grid_mass_atomic[c - 1u]);
+    let m_c = f32(grid_mass_atomic[c]);
+    let m_e = f32(grid_mass_atomic[c + 1u]);
+    let m_nw = f32(grid_mass_atomic[c + row - 1u]);
+    let m_n = f32(grid_mass_atomic[c + row]);
+    let m_ne = f32(grid_mass_atomic[c + row + 1u]);
+    let texel = vec2<i32>(xy);
+    let n = textureLoad(terrain_geometry_texture, texel, 0).xyz;
+    let n_z_w = textureLoad(terrain_geometry_texture, texel - vec2i(1, 0), 0).z;
+    let n_z_e = textureLoad(terrain_geometry_texture, texel + vec2i(1, 0), 0).z;
+    let n_z_s = textureLoad(terrain_geometry_texture, texel - vec2i(0, 1), 0).z;
+    let n_z_n = textureLoad(terrain_geometry_texture, texel + vec2i(0, 1), 0).z;
+    let hessian = textureLoad(curvature_texture, texel, 0).xyz;
+    let peak_h = peak_flow_thickness[c];
+    let peak_v = grid_peak_velocity[c];
+
+    let largest = max(max(max(m_sw, m_s), max(m_se, m_w)),
+                      max(max(m_c, m_e), max(max(m_nw, m_n), m_ne)));
+    // get_h of the four neighbours
+    let grad_h = vec2f(
+        (thickness_of(m_e, n_z_e) - thickness_of(m_w, n_z_w)) / (2.0 * sim_settings.cell_size),
+        (thickness_of(m_n, n_z_n) - thickness_of(m_s, n_z_s)) / (2.0 * sim_settings.cell_size)
+    );
+    return Neighbourhood(!(largest > 0.0), n, NodeLoads(hessian, grad_h, peak_h, peak_v));
+}
+
+// get_h from a grid_mass_atomic value and the bed normal's z component
+fn thickness_of(raw_mass: f32, n_z: f32) -> f32 {
+    return mass_of_raw(raw_mass) / (sim_settings.snow_density * sim_settings.cell_size * sim_settings.cell_size) * n_z;
+}
+
+// node_mass of a grid_mass_atomic value
+fn mass_of_raw(raw_mass: f32) -> f32 {
+    return raw_mass * inv_mass_factor(); // no_atomic_float
+    // atomic_float return raw_mass;
+}
+
 fn node_mass(idx: u32) -> f32 {
     return f32(grid_mass_atomic[idx]) * inv_mass_factor(); // no_atomic_float
     // atomic_float return grid_mass_atomic[idx];
@@ -197,17 +280,17 @@ struct NodeUpdate {
 
 fn update_node(xy: vec2u, n: vec3f, velocity: vec3f, mass: f32, record_peaks: bool,
                use_weak_pressure: bool, weak_sum: vec2f, forest_cover: f32,
-               friction: FrictionParameters) -> NodeUpdate {
+               friction: FrictionParameters, loads: NodeLoads) -> NodeUpdate {
     let use_curvature: bool = (sim_settings.flags & (1u << 0u)) != 0u;
     let use_particle_interaction: bool = (sim_settings.flags & (1u << 1u)) != 0u;
     let use_earth_pressure_coefficient: bool = (sim_settings.flags & (1u << 2u)) != 0u;
 
     let idx = xy_to_idx(xy);
-    let hessian = textureLoad(curvature_texture, vec2<i32>(xy), 0).xyz;
+    let hessian = loads.hessian;
 
     // get_h(xy) from the node's own mass and bed normal, without reloading them
     let h = mass / (sim_settings.snow_density * sim_settings.cell_size * sim_settings.cell_size) * n.z;
-    let current_peak_flow_thickness = peak_flow_thickness[idx];
+    let current_peak_flow_thickness = loads.peak_flow_thickness;
     if record_peaks && current_peak_flow_thickness < h {
         // only if previously cell was empty, we count it as a new cell for diagnostics
         if no_new_cells_enabled() && current_peak_flow_thickness < 1e-5 {
@@ -229,10 +312,7 @@ fn update_node(xy: vec2u, n: vec3f, velocity: vec3f, mass: f32, record_peaks: bo
 
     // 3. Driving accelerations: tangential gravity and hydrostatic pressure
     let gravity_acceleration = vec3f(0.0, 0.0, -g) + g * n.z * n;
-    var grad_h = vec2f(
-        (get_h(xy.x + 1, xy.y) - get_h(xy.x - 1, xy.y)) / (2.0 * sim_settings.cell_size),
-        (get_h(xy.x, xy.y + 1) - get_h(xy.x, xy.y - 1)) / (2.0 * sim_settings.cell_size)
-    );
+    var grad_h = loads.grad_h;
     if use_weak_pressure {
         let node_is_empty = mass < min_node_mass(); // no_atomic_float
         // atomic_float let node_is_empty = mass <= 0.0;
@@ -285,7 +365,7 @@ fn update_node(xy: vec2u, n: vec3f, velocity: vec3f, mass: f32, record_peaks: bo
         atomicMax(&atomic_values.peak_velocity, bitcast<u32>(v_mag));
     }
     if record_peaks && !is_nan(v_mag) && h > 1e-3 {
-        grid_peak_velocity[idx] = max(grid_peak_velocity[idx], v_mag);
+        grid_peak_velocity[idx] = max(loads.peak_velocity, v_mag);
     }
     if sim_settings.momentum_stop_fraction > 0.0 && !is_nan(v_mag) {
         // total momentum in kg m/s as a 64-bit sum of two u32 atomics
