@@ -2463,16 +2463,43 @@ fn collect_shader_configs(
             },
         ),
         (BufferName::SimInfo.to_string(), storage_buffer(false)),
-        (BufferName::SortedParticleIndex.to_string(), storage_buffer(false)),
-        (BufferName::ParticlesReorder.to_string(), storage_buffer(false)),
-        (BufferName::ParticlesPosition.to_string(), storage_buffer(false)),
-        (BufferName::ParticlesVelocity.to_string(), storage_buffer(false)),
-        (BufferName::ParticlesAffineMatrix.to_string(), storage_buffer(false)),
-        (BufferName::ParticlesAffineZ.to_string(), storage_buffer(false)),
+        (
+            BufferName::SortedParticleIndex.to_string(),
+            storage_buffer(false),
+        ),
+        (
+            BufferName::ParticlesReorder.to_string(),
+            storage_buffer(false),
+        ),
+        (
+            BufferName::ParticlesPosition.to_string(),
+            storage_buffer(false),
+        ),
+        (
+            BufferName::ParticlesVelocity.to_string(),
+            storage_buffer(false),
+        ),
+        (
+            BufferName::ParticlesAffineMatrix.to_string(),
+            storage_buffer(false),
+        ),
+        (
+            BufferName::ParticlesAffineZ.to_string(),
+            storage_buffer(false),
+        ),
         (BufferName::ParticlesMass.to_string(), storage_buffer(false)),
-        (BufferName::ParticlesElevation.to_string(), storage_buffer(false)),
-        (BufferName::ParticlesVelocityZ.to_string(), storage_buffer(false)),
-        (BufferName::ParticlesState.to_string(), storage_buffer(false)),
+        (
+            BufferName::ParticlesElevation.to_string(),
+            storage_buffer(false),
+        ),
+        (
+            BufferName::ParticlesVelocityZ.to_string(),
+            storage_buffer(false),
+        ),
+        (
+            BufferName::ParticlesState.to_string(),
+            storage_buffer(false),
+        ),
     ];
     for shader in [ShaderName::ReorderGather, ShaderName::ReorderScatter] {
         shader_configs.insert(

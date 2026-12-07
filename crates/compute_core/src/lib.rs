@@ -2897,8 +2897,9 @@ impl ComputeOrchestrator {
                         sorts_since_particle_reorder >= PARTICLE_REORDER_SORTS,
                     ) {
                         sorts_since_particle_reorder = 0;
-                        for (label, (pipeline, bind_group)) in
-                            ["reorder_gather", "reorder_scatter"].into_iter().zip(reorder)
+                        for (label, (pipeline, bind_group)) in ["reorder_gather", "reorder_scatter"]
+                            .into_iter()
+                            .zip(reorder)
                         {
                             dispatches.push(Dispatch {
                                 label,

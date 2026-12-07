@@ -738,7 +738,10 @@ fn float_atomic_runs_stay_close() {
     }
     print_adapter();
     let mut failures = Vec::new();
-    for model in MODELS.into_iter().filter(|&model| model != SimModel::MpmDaC) {
+    for model in MODELS
+        .into_iter()
+        .filter(|&model| model != SimModel::MpmDaC)
+    {
         let case = Case::new(model, ParticlePlacement::UniformRelaxed, false);
         let Some((_, comparisons)) = compare_runs(case) else {
             println!("The GPU has no 32-bit float atomics; skipping");
