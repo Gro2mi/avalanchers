@@ -42,7 +42,8 @@ runs:
         7z x "$RUNNER_TEMP/mesa.7z" -o"$dir/mesa" -y > /dev/null
         fetch "$RUNNER_TEMP/vulkan-rt.zip" \
           "https://sdk.lunarg.com/sdk/download/${VULKAN}/windows/VulkanRT-X64-${VULKAN}-Components.zip"
-        unzip -q "$RUNNER_TEMP/vulkan-rt.zip" -d "$dir/vulkan-rt"
+        # Git Bash on the Windows runner has no unzip; 7z reads zip as well.
+        7z x "$RUNNER_TEMP/vulkan-rt.zip" -o"$dir/vulkan-rt" -y > /dev/null
 
     - name: Use lavapipe
       shell: bash
