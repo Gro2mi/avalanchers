@@ -22,12 +22,17 @@ steps, stop flags, center-of-mass travel with ``--center-of-mass``) is written p
 The grid passes run only on the 16x16 tiles that hold particles (``enable_active_tiles``;
 ``--no-active-tiles`` runs them on the whole grid, for comparison).
 
+``--zarr`` saves into an avalanchers zarr store (blosc/zstd compressed) instead of .npy files. With
+ensembles each member is one run of the store, saved on the background writer
+(``PySimulation.member(k).save_in_background``) while the next ensemble simulates.
+
 ``--sequential`` runs one simulation after the other instead, optionally spread over ``--workers``
 processes that share the GPU.
 
 Usage:
     python validation/brienz_benchmark2.py                       # 1000 runs, 250 per ensemble
     python validation/brienz_benchmark2.py --ensemble-size 500 --center-of-mass
+    python validation/brienz_benchmark2.py --zarr                # compressed, written in the background
     python validation/brienz_benchmark2.py --sequential --workers 2
     python validation/brienz_benchmark2.py --n-mu 4 --n-xi 3 --repeat 1 --check-sequential 3
 """
@@ -120,9 +125,13 @@ def run_ensembles(
     gpu,
     active_tiles: bool = True,
     center_of_mass: bool = False,
-) -> tuple[float, list]:
-    """Runs the ensemble in ensembles of ``ensemble_size`` members; returns the wall-clock time (s)
-    and the per-run rows."""
+    use_zarr: bool = False,
+) -> tuple[float, list, dict]:
+    """Runs the ensemble in ensembles of ``ensemble_size`` members; returns the wall-clock time (s),
+    the per-run rows and the time (s) of each phase: ``setup`` (terrain analysis, seeding, member
+    parameters and restores), ``simulate`` (the steps) and ``write`` (reading the peak fields back
+    and copying them into the output files, flushing those to disk and writing runs.csv; with
+    ``use_zarr`` queueing the background saves and waiting for the last of them)."""
     import avalanchers
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -133,7 +142,11 @@ def run_ensembles(
     sim.create(settings)
     # terrain analysis, release and particle seeding once for every member
     sim.store_initial_state()
-    pft_out, pv_out = open_outputs(out_dir, len(grid), sim.dem.shape)
+    zarr_store = str(out_dir / "brienz_benchmark2.zarr")
+    pending_saves = []
+    if not use_zarr:
+        pft_out, pv_out = open_outputs(out_dir, len(grid), sim.dem.shape)
+    phases = {"setup": time.perf_counter() - t_start, "simulate": 0.0, "write": 0.0}
 
     rows = []
     for ensemble, start in enumerate(range(0, len(grid), ensemble_size)):
@@ -144,12 +157,28 @@ def run_ensembles(
             drag_coefficient=[xi for _, xi in members],
         )
         sim.restore_initial_state()
+        t_setup = time.perf_counter()
         infos = run_ensemble_to_end_time(sim)
         collect_pass_times(sim)
         pass_steps[0] += max(info.timestep for info in infos)
-        pft_out[start : start + len(members)] = sim.ensemble_peak_flow_thickness
-        pv_out[start : start + len(members)] = sim.ensemble_peak_velocity
-        wall = time.perf_counter() - t0
+        t_simulated = time.perf_counter()
+        if use_zarr:
+            # reads each member's results back, then the store is written while the next
+            # ensemble runs
+            for k, (mu, xi) in enumerate(members):
+                pending_saves.append(
+                    sim.member(k).save_in_background(
+                        zarr_store, label=f"mu={mu:.4f},xi={xi:.1f}"
+                    )
+                )
+        else:
+            pft_out[start : start + len(members)] = sim.ensemble_peak_flow_thickness
+            pv_out[start : start + len(members)] = sim.ensemble_peak_velocity
+        t_end = time.perf_counter()
+        phases["setup"] += t_setup - t0
+        phases["simulate"] += t_simulated - t_setup
+        phases["write"] += t_end - t_simulated
+        wall = t_end - t0
         for k, ((mu, xi), info) in enumerate(zip(members, infos)):
             row = {
                 "index": start + k,
@@ -169,10 +198,17 @@ def run_ensembles(
             row["wall_ensemble_s"] = round(wall, 4)
             row["wall_per_run_s"] = round(wall / len(members), 4)
             rows.append(row)
-    pft_out.flush()
-    pv_out.flush()
+    t_flush = time.perf_counter()
+    if use_zarr:
+        for pending in pending_saves:
+            pending.result()  # waits; raises if the save failed
+    else:
+        pft_out.flush()
+        pv_out.flush()
     write_rows(out_dir, rows)
-    return time.perf_counter() - t_start, rows
+    t_end = time.perf_counter()
+    phases["write"] += t_end - t_flush
+    return t_end - t_start, rows, phases
 
 
 def check_sequential(
@@ -331,7 +367,8 @@ def main() -> None:
     parser.add_argument(
         "--zarr",
         action="store_true",
-        help="with --sequential: save every run into an avalanchers zarr store instead of .npy",
+        help="save into an avalanchers zarr store instead of .npy (ensembles: one run per member, "
+        "written in the background)",
     )
     parser.add_argument(
         "--gpu", default=None, help="GPU name, see avalanchers.list_available_gpus()"
@@ -365,10 +402,12 @@ def main() -> None:
     args = parser.parse_args()
     if args.profile:
         os.environ["BRIENZ_PROFILE"] = "1"
-    if not args.sequential and (args.workers != 1 or args.zarr):
-        parser.error("--workers and --zarr need --sequential")
+    if not args.sequential and args.workers != 1:
+        parser.error("--workers needs --sequential")
     if args.sequential and (args.center_of_mass or args.check_sequential):
         parser.error("--center-of-mass and --check-sequential need ensembles")
+    if args.check_sequential and args.zarr:
+        parser.error("--check-sequential compares the .npy outputs, it does not work with --zarr")
     if args.ensemble_size < 1:
         parser.error("--ensemble-size must be at least 1")
 
@@ -382,7 +421,10 @@ def main() -> None:
     if args.sequential:
         mode = f"sequential, {args.workers} worker(s), output: {'zarr' if args.zarr else 'npy'}"
     else:
-        mode = f"ensembles of {min(args.ensemble_size, len(grid))} members, output: npy"
+        mode = (
+            f"ensembles of {min(args.ensemble_size, len(grid))} members, "
+            f"output: {'zarr (background writer)' if args.zarr else 'npy'}"
+        )
     print(
         f"Ensemble: {len(grid)} runs ({args.n_mu} mu x {args.n_xi} xi), {END_TIME:.0f} s each, {mode}"
     )
@@ -390,14 +432,13 @@ def main() -> None:
     wall_times = []
     rows = []
     for attempt in range(args.repeat):
-        if args.sequential:
-            if args.zarr:
-                # start from an empty store so every attempt writes the same amount of data
-                import shutil
+        phases = None
+        if args.zarr:
+            # start from an empty store so every attempt writes the same amount of data
+            import shutil
 
-                shutil.rmtree(
-                    args.out_dir / "brienz_benchmark2.zarr", ignore_errors=True
-                )
+            shutil.rmtree(args.out_dir / "brienz_benchmark2.zarr", ignore_errors=True)
+        if args.sequential:
             wall, rows = run_sequential(
                 grid,
                 args.data_dir,
@@ -408,7 +449,7 @@ def main() -> None:
                 not args.no_active_tiles,
             )
         else:
-            wall, rows = run_ensembles(
+            wall, rows, phases = run_ensembles(
                 grid,
                 args.data_dir,
                 args.out_dir,
@@ -416,10 +457,18 @@ def main() -> None:
                 args.gpu,
                 not args.no_active_tiles,
                 args.center_of_mass,
+                args.zarr,
             )
         wall_times.append(wall)
+        split = ""
+        if phases is not None:
+            split = (
+                f", setup {phases['setup']:.1f} s, simulate {phases['simulate']:.1f} s, "
+                f"write {phases['write']:.1f} s"
+            )
         print(
-            f"  attempt {attempt + 1}: {format_duration(wall)} ({len(grid) / wall:.1f} runs/s)"
+            f"  attempt {attempt + 1}: {format_duration(wall)} "
+            f"({len(grid) / wall:.1f} runs/s{split})"
         )
 
     best = min(wall_times)

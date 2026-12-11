@@ -152,6 +152,9 @@ All notable changes to this project might be documented in this file.
   (25) as tiles of one grid, separated by gutters of missing DEM data and with their own mu and xi
   from the friction map, which shares the fixed per-step GPU overhead between them. `--sequential`
   keeps one run at a time.
+- `validation/brienz_benchmark2.py` reports the setup, simulate and write time of the ensembles,
+  and `--zarr` works with ensembles: each member is queued with
+  `member(k).save_in_background` while the next ensemble runs.
 - `max_time` setting (CLI `--max-time`): the simulated time in s at which a run ends, with stop
   flag `MAX_TIME` (1 << 26). The last time step is shortened to land on it (within two steps of the
   end the rest is split in halves, so the final step is never a tiny remainder), so a run ends at
@@ -183,6 +186,12 @@ All notable changes to this project might be documented in this file.
     `advance_sim_info.wgsl`.
   - The grid reset clears the grid forces only for MPMDAC and the weak pressure pass, which alone
     deposit them (`SIM_FLAG_WEAK_PRESSURE` in `sim_settings.wgsl`); -30 % reset time.
+- Cheaper saves for ensembles: the simulation caches the release areas with their scenario hash
+  and the DEM copy for the store, and a save shares them with the background writer (`Arc` in
+  `RunToSave` and `GatheredSave`) instead of reading back, hashing and copying them each time.
+  `restore_initial_state` keeps the cached release areas, and a changed release thickness
+  replaces them with the rescaled values. A save call of Benchmark 2 takes 12 instead of 26 ms;
+  the batched zarr write now takes as long as the `.npy` output (0.5 s) at 1/13 of the size.
 - The live viewer drapes orthophotos up to 8192 px per side instead of 4096 (or the GPU's texture
   limit, if lower), so DEMs up to about 2 km across get native SWISSIMAGE / basemap.at resolution.
   It keeps two orthophotos in memory instead of four, so the cache holds at most 512 MB of RGBA

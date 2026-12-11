@@ -305,6 +305,10 @@ pub struct Simulation {
     entrainment_area: Option<Vec<f32>>,
     #[cfg(not(target_arch = "wasm32"))]
     output: Option<std::sync::Arc<data_processor::output::Output>>,
+    /// The DEM as the result stores keep it, shared by the saves of the
+    /// current DEM (see [`Self::dem_for_store`]); reset with the DEM.
+    #[cfg(not(target_arch = "wasm32"))]
+    store_dem: Option<std::sync::Arc<Dem>>,
     /// Writes the runs of [`Self::save_labeled_in_background`]; started on
     /// first use. Dropping the simulation waits for its queued runs.
     #[cfg(not(target_arch = "wasm32"))]
@@ -410,7 +414,7 @@ struct GatheredSave {
     output: std::sync::Arc<data_processor::output::Output>,
     site: String,
     scenario: String,
-    release_area: Vec<f32>,
+    release_area: std::sync::Arc<[f32]>,
     run: RunRecord,
 }
 
@@ -570,6 +574,8 @@ impl Simulation {
             entrainment_area: None,
             #[cfg(not(target_arch = "wasm32"))]
             output: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            store_dem: None,
             #[cfg(not(target_arch = "wasm32"))]
             writer: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -731,6 +737,7 @@ impl Simulation {
         }
 
         self.dem = data.dem;
+        self.forget_store_dem();
         self.dem_path = data.dem_path;
         self.roi = data.roi;
         self.roi_uploaded = false;
@@ -983,6 +990,7 @@ impl Simulation {
             source: String::new(),
             projection: String::new(),
         };
+        self.forget_store_dem();
         self.settings.set_dem(&self.dem);
         self.initial_state = None;
         self.number_particles = 0;
@@ -1707,6 +1715,9 @@ impl Simulation {
                 .write_buffer(BufferName::ReleaseAreas, &release_areas)
                 .await?;
             initial.release_areas_scale = thickness_scale;
+            // the buffer now holds them; nothing else changes it between runs
+            self.gpu_cache.release_areas = Some(release_areas.into());
+            self.gpu_cache.release_areas_hash = None;
         }
         self.orchestrator
             .restore_initial_particles(mass_scale, thickness_scale)
@@ -1716,8 +1727,9 @@ impl Simulation {
         self.upload_friction_map()?;
         self.upload_entrainment_state().await?;
 
+        // the release areas stay cached: only a new release thickness rewrites
+        // them (above), so the saves of an ensemble read them back once
         self.gpu_cache.reset_simulation_result();
-        self.gpu_cache.release_areas = None;
         self.sim_info = SimInfo::default();
         self.state = SimulationState::ParticlesInitialized;
         Ok(())
@@ -2004,6 +2016,12 @@ impl Simulation {
 
     /// Name of the scenario, derived from the release areas it was run with.
     pub fn scenario_name(&self, release_areas: &[f32]) -> String {
+        self.scenario_name_for_hash(hash_release_areas(release_areas))
+    }
+
+    /// [`Self::scenario_name`] of release areas with hash `release_hash`
+    /// (see [`hash_release_areas`]).
+    fn scenario_name_for_hash(&self, release_hash: u64) -> String {
         let base = match &self.release_areas_path {
             Some(path) => store_path_stem(path)
                 .or_else(|| std::path::Path::new(path).file_stem()?.to_str())
@@ -2018,7 +2036,7 @@ impl Simulation {
                 self.settings.roughness_threshold,
             ),
         };
-        format!("{}_{:x}", base, hash_release_areas(release_areas))
+        format!("{}_{:x}", base, release_hash)
     }
 
     /// Gathers everything the result stores keep of the finished run.
@@ -2266,9 +2284,9 @@ impl Simulation {
     /// site queued after them (see [`Self::save_labeled_in_background`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn save_inputs_in_background(&mut self) -> Result<PendingInputs> {
-        let release_area = self.fetch_release_areas().await?.to_vec();
+        let (release_area, release_hash) = self.release_areas_for_store().await?;
         let site = self.site_name();
-        let scenario = self.scenario_name(&release_area);
+        let scenario = self.scenario_name_for_hash(release_hash);
         let inputs = data_processor::background_writer::RunToSave {
             output: self.open_output()?,
             site: site.clone(),
@@ -2345,11 +2363,11 @@ impl Simulation {
     #[cfg(not(target_arch = "wasm32"))]
     async fn gather_save(&mut self, member: Option<u32>, label: &str) -> Result<GatheredSave> {
         let run = self.collect_run(member, label).await?;
-        let release_area = self.fetch_release_areas().await?.to_vec();
+        let (release_area, release_hash) = self.release_areas_for_store().await?;
         timer_checkpoint("Peak data fetched");
 
         let site = self.site_name();
-        let scenario = self.scenario_name(&release_area);
+        let scenario = self.scenario_name_for_hash(release_hash);
         Ok(GatheredSave {
             output: self.open_output()?,
             site,
@@ -2406,12 +2424,23 @@ impl Simulation {
         self.save_inputs().await
     }
 
+    /// Drops the DEM copy of the result stores, after the DEM changed.
+    fn forget_store_dem(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.store_dem = None;
+        }
+    }
+
     /// The DEM as the store reads it, for a save that outlives this borrow:
     /// without the row-oriented copy `data`, which the store does not use.
     #[cfg(not(target_arch = "wasm32"))]
-    fn dem_for_store(&self) -> Dem {
+    fn dem_for_store(&mut self) -> std::sync::Arc<Dem> {
+        if let Some(dem) = &self.store_dem {
+            return dem.clone();
+        }
         let dem = &self.dem;
-        Dem {
+        let dem = std::sync::Arc::new(Dem {
             width: dem.width,
             height: dem.height,
             bounds: dem.bounds.clone(),
@@ -2424,7 +2453,27 @@ impl Simulation {
             minimum_elevation: dem.minimum_elevation,
             source: dem.source.clone(),
             projection: dem.projection.clone(),
-        }
+        });
+        self.store_dem = Some(dem.clone());
+        dem
+    }
+
+    /// The release areas the result stores keep and their hash, which names
+    /// the scenario. Both are cached until the release areas change, so the
+    /// saves of an ensemble neither read them back nor hash them again.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn release_areas_for_store(&mut self) -> Result<(std::sync::Arc<[f32]>, u64)> {
+        self.fetch_release_areas().await?;
+        let release_areas = self
+            .gpu_cache
+            .release_areas
+            .clone()
+            .expect("fetched above");
+        let hash = *self
+            .gpu_cache
+            .release_areas_hash
+            .get_or_insert_with(|| hash_release_areas(&release_areas));
+        Ok((release_areas, hash))
     }
 
     /// The outline stored with the results, if `roi` is one and still fits
@@ -2937,7 +2986,7 @@ impl Simulation {
             .write_buffer(BufferName::SimSettings, self.settings.as_bytes())
             .await?;
 
-        self.gpu_cache.release_areas = None;
+        self.gpu_cache.clear_release_areas();
         self.gpu_cache.reset_simulation_result();
         let number_release_cells = match &self.release_areas_path {
             Some(path) => {
@@ -3424,11 +3473,12 @@ impl Simulation {
         }
         if self.gpu_cache.release_areas.is_none() {
             self.gpu_cache.read_count += 1;
-            self.gpu_cache.release_areas = Some(
-                self.orchestrator
-                    .read_buffer(BufferName::ReleaseAreas)
-                    .await?,
-            );
+            let release_areas: Vec<f32> = self
+                .orchestrator
+                .read_buffer(BufferName::ReleaseAreas)
+                .await?;
+            self.gpu_cache.release_areas = Some(release_areas.into());
+            self.gpu_cache.release_areas_hash = None;
         }
         Ok(self.gpu_cache.release_areas.as_deref().unwrap())
     }
@@ -7596,6 +7646,38 @@ fn test_trajectory() {
         for (m, restored) in mass.iter().zip(&restored_mass) {
             assert!((m * 2.0 - restored).abs() <= 1e-6 * restored.abs());
         }
+    }
+
+    /// Restoring keeps the cached release areas, so repeated saves of an
+    /// ensemble do not read them back; a new thickness replaces the cache
+    /// with the values on the GPU and gives a new scenario hash.
+    #[test_log::test]
+    fn test_restore_initial_state_keeps_the_release_area_cache() {
+        let mut sim = setup_varying_release_sim();
+        block_on(sim.store_initial_state()).expect("Failed to store initial state");
+        let (first, first_hash) =
+            block_on(sim.release_areas_for_store()).expect("Failed to fetch release areas");
+
+        block_on(sim.restore_initial_state()).expect("Failed to restore");
+        let cached = sim.gpu_cache.release_areas.clone().expect("cache dropped");
+        assert!(std::sync::Arc::ptr_eq(&first, &cached));
+        assert_eq!(sim.gpu_cache.release_areas_hash, Some(first_hash));
+
+        let patch = Settings {
+            release_thickness: Some(2.0),
+            ..Default::default()
+        };
+        sim.update_settings(&patch)
+            .expect("Failed to update settings");
+        block_on(sim.restore_initial_state()).expect("Failed to restore");
+        let (rescaled, rescaled_hash) =
+            block_on(sim.release_areas_for_store()).expect("Failed to fetch release areas");
+        assert_ne!(rescaled_hash, first_hash);
+        assert_eq!(rescaled_hash, hash_release_areas(&rescaled));
+
+        sim.gpu_cache.clear_release_areas();
+        let on_gpu = block_on(sim.fetch_release_areas()).unwrap().to_vec();
+        assert_eq!(&*rescaled, on_gpu.as_slice());
     }
 
     fn total_particle_mass(sim: &mut Simulation) -> f32 {

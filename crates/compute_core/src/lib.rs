@@ -179,7 +179,11 @@ pub struct GpuCache {
     pub slope_angle: Option<Vec<f32>>,
     pub slope_aspect: Option<Vec<f32>>,
     pub roughness: Option<Vec<f32>>,
-    pub release_areas: Option<Vec<f32>>,
+    /// Shared with the result stores, which keep it past the save call.
+    pub release_areas: Option<std::sync::Arc<[f32]>>,
+    /// Hash of `release_areas` that names their scenario in the result
+    /// stores, kept with them so ensembles hash a release once.
+    pub release_areas_hash: Option<u64>,
     pub timestep_data: Option<TimestepData>,
     pub center_of_mass: Option<Vec<CenterOfMassResult>>,
     pub read_count: usize,
@@ -209,7 +213,13 @@ impl GpuCache {
         self.slope_angle = None;
         self.slope_aspect = None;
         self.roughness = None;
+        self.clear_release_areas();
+    }
+
+    /// Forgets the release areas and their hash, after the GPU buffer changed.
+    pub fn clear_release_areas(&mut self) {
         self.release_areas = None;
+        self.release_areas_hash = None;
     }
 }
 

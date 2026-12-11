@@ -26,8 +26,9 @@ pub struct RunToSave {
     pub output: Arc<Output>,
     pub site: String,
     pub scenario: String,
-    pub dem: Dem,
-    pub release_area: Vec<f32>,
+    /// Shared: the saves of an ensemble keep one copy of the DEM and release.
+    pub dem: Arc<Dem>,
+    pub release_area: Arc<[f32]>,
     /// Cells and source of the outline, see [`Outline`].
     pub outline: Option<(Vec<bool>, String)>,
     /// `None` writes only the inputs, see [`Output::add_inputs`].
@@ -270,8 +271,8 @@ mod tests {
             output: output.clone(),
             site: site.to_string(),
             scenario: "release".to_string(),
-            dem: dem(),
-            release_area: vec![1.0; CELLS],
+            dem: Arc::new(dem()),
+            release_area: vec![1.0; CELLS].into(),
             outline: Some((vec![true; CELLS], "polygon".to_string())),
             run: Some(RunRecord {
                 peak_flow_velocity: vec![value; CELLS],
@@ -345,7 +346,7 @@ mod tests {
         let (_tmp_dir, output) = output();
         let writer = BackgroundWriter::new(1, 1).unwrap();
         let mut bad = run_to_save(&output, "a", 1.0);
-        bad.release_area.pop();
+        bad.release_area = vec![1.0; CELLS - 1].into();
         let error = writer.submit(bad).wait().unwrap_err();
         assert!(error.contains("release_area"), "{error}");
         // The thread goes on with the next run.
