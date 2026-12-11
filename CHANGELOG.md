@@ -4,6 +4,8 @@ All notable changes to this project might be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-11
+
 ### Added
 - `outlines_crop_height` setting (CLI `--outlines-crop-height`): crops the domain padded around an
   outline (`outlines_padding`) to the smallest rectangle that holds the outline and every cell
@@ -19,6 +21,28 @@ All notable changes to this project might be documented in this file.
   so opposite slopes and long valleys the flow cannot reach are cut as well. The 8-connected path
   is up to 8 % longer than a straight line, so the line falls up to 8 % faster. Either setting
   enables the crop; an unset one counts as 0.
+
+### Changed
+- Default `cfl` is 0.8 (was 0.9). On avaWog (`verification/run_cfl_convergence_test.py`) both
+  take about the same number of steps (1780 against 1776), and 0.8 lies slightly closer to the
+  CFL 0.05 reference (IoU 0.773 against 0.766). Also in `settings.json`, the Python defaults, the
+  frontend slider and `live_sim`. The no-new-cells stopping window is 81 steps by default (was 72).
+
+### Fixed
+- The no-new-cells stop criterion works at every CFL number. The CPU sized its rolling window with
+  Rust's `round` (half away from zero), and the GPU computed the length again with WGSL's `round`
+  (half to even). Where `no_new_cells_travel / cfl` falls on a half (65 / 0.4 = 162.5), the GPU
+  read the running sum from a step slot, and the u32 sum underflowed. The run then ended far too
+  early (avaWog at CFL 0.4 with active tiles: step 887, still at 34 m/s) or was never ended by the
+  criterion (without active tiles: 3578 steps until rest). The CPU now passes the window length in
+  `SimInfo::no_new_cells_window` (the former `_pad0`), and the GPU no longer computes it. The
+  CFL 0.4 run now stops by the criterion after 3279 steps with active tiles or without
+  (`verification/run_cfl_convergence_test.py` no longer switches them off). The other CFL numbers
+  stop at the same step as before.
+
+## [0.4.0] - 2026-12-07
+
+### Added
 - Background saves: `PySimulation.save_in_background(path, label)` (Rust
   `Simulation::save_labeled_in_background`) reads the results from the GPU and returns, so the next
   run can start while the store is written. It returns a `PyPendingSave` with `store`, `site` and
@@ -53,7 +77,6 @@ All notable changes to this project might be documented in this file.
     frontend plots the trajectory only when it was recorded.
   - The Brienz benchmarks cap `max_steps` at 10,000 instead of 1,000,000; `max_time` ends their
     runs after about 1300 (5 m) or 5000 (1 m) steps.
-
   A one-run Brienz batch (5 m, 80 s) on an Iris Xe went from 1.0 to 0.39 s.
 - The tile-sorted P2G (GPUs without float atomics) flushes only the node box of each workgroup's
   particles instead of all 31 x 31 shared tile slots: about 100 instead of 961 slots per workgroup,
@@ -81,76 +104,8 @@ All notable changes to this project might be documented in this file.
 - `validation/brienz_benchmark1.py` and `validation/brienz_benchmark2.py` recreate the performance
   benchmarks of Kammholz et al. (Sec. 3.3.3) on the 2023 Brienz/Brinzauls rockslide: one run at 1 m
   and 1000 Voellmy runs at 5 m, with the inputs of the Slab-Pro examples downloaded on first use.
-- `k-epsilon` friction model (id 6, aliases `k-eps`, `keps`, `kepsilon`): a one-equation k-ε closure
-  of the basal stress, tau_b = mu sigma_b + rho c_mu^(1/2) k, with the depth-averaged turbulent
-  kinetic energy k in local equilibrium of production by the basal shear work and dissipation
-  c_mu^(3/4) k^(3/2) / l. The mixing length l = h sqrt(g / `drag_coefficient`) makes it exactly Voellmy
-  for `k_epsilon_contact_production` 0 (default) at any `k_epsilon_c_mu` (default 0.09); with a
-  positive share of the Coulomb work producing k the friction grows faster with speed. Follows the
-  critique of random kinetic energy friction by Issler, Jenkins & McElwaine (2017): friction
-  increases with the fluctuation energy, dissipation scales as k^(3/2), algebraic closure. Equations
-  and the reason for a diagnosed instead of transported epsilon in `docs/dampm_global-cartesian.md`;
-  `verification/run_k_epsilon_friction_test.py` checks an accelerating slab against the
-  sliding-block ODE (within 1 % at CFL 0.1).
-- Snow entrainment for the DAMPM global model with the erosion-energy law of AvaFrame com1DFA /
-  SamosAT: the basal frictional power erodes q = tau_b |u| / `erosion_energy` (default 5000 J/kg)
-  kg per m^2 and second, at most the remaining erodible snow `entrainment_density` (default
-  100 kg/m^3) times its depth. The entrained snow is at rest, so the node keeps its momentum.
-  The erodible depth comes from `entrainment_area_path` (.asc/.tif in m, .png in cm in the alpha
-  channel; Python `set_entrainment_area`) or is `entrainment_thickness` (default 0.3 m)
-  everywhere. A new pass between grid physics and g2p adds the entrained mass of each node to
-  its particles with the p2g weights, so particle mass grows by exactly the eroded snow. Physics
-  in `entrainment.wgsl` and `entrain_particles.wgsl`. Python getters `entrainment_depth`
-  (remaining) and `entrained_depth`; `write_asc` layers of the same names.
-- Further entrainment rate laws, selected with `entrainment_model`: `erosion-energy` (default,
-  above), `excess-shear-stress` q = `shear_erosion_coefficient` (default 0.01 s/m) times
-  max(tau_b - `critical_shear_stress`, 0) (default 300 Pa), after Naaim et al. (2003), and
-  `velocity-proportional` q = `entrainment_velocity_coefficient` (kappa, default 0.5) times
-  rho_e |u|, as in RAMMS.
-- `verification/run_entrainment_test.py`: entrainment compared with AvaFrame com1DFA on the
-  avaHockeyChannel test (`avaHockeyChannelEntTest`) with the benchmark 0.3 m cover and a 3 m cover
-  that is not stripped completely: entrained mass over time, ent - null peak fields, entrained depth
-  map. com1DFA runs through `verification/entrainment_com1dfa_runner.py` in an AvaFrame environment
-  (`--avaframe-python`); results are cached. The erosion-energy law entrains 0.94 times the com1DFA
-  mass in both scenarios, with the same timing.
-- Python getter `total_mass` (particle mass, grows with entrainment); the total mass is now summed
-  in f64.
-- Forest model (NAKSIN / MoT-Voellmy type) for the DAMPM global model. A canopy cover raster
-  (`forest_cover_path`: .asc, .tif or .png with percent in the alpha channel; Python
-  `set_forest_cover`) gives the stem density n = cover / (pi/4 `forest_crown_diameter`^2) of stems of
-  `forest_trunk_diameter`. The stems decelerate the flow by 1/2 C_D n D min(h, H)/h u^2 and break
-  once the bending moment exceeds the `forest_modulus_of_rupture` (default 50 MPa); the standing
-  cover then decays at the rate `forest_decay_coefficient` / D. The physics lives in `forest.wgsl`.
-  The cover also suppresses release above `forest_release_max_cover` with every model.
-  `enable_forest: false` runs without the loaded forest. Python getters `forest_cover` and
-  `forest_standing`.
-- Live and web viewer overlays for the forest (key `9` toggles them): the forest damage, i.e. the
-  destroyed fraction 1 - standing / initial cover (green intact to brown destroyed), which changes
-  live as the avalanche breaks the stems, and the initial forest cover (green ramp). The live
-  viewer's headless snapshot takes `LIVE_SIM_SNAPSHOT_OVERLAY` (an overlay label).
-- `data/landcover/forest_cover_from_clcplus.py` derives the cover raster from CLCplus Backbone.
-- `verification/run_forest_parabola_test.py`: forest band on half the width of a parabolic slope,
-  so the same avalanche runs with and without forest side by side (runout per half, inertness of
-  zero cover, breaking criterion), with `--export` for the live viewer.
-- Orthophoto basemap in the live viewer (key `O` or the panel's "basemap"): swisstopo SWISSIMAGE
-  in Switzerland and the basemap.at orthofoto in Austria, draped over the terrain in place of the
-  elevation colours. The DEM's coordinate system (LV95, LV03, MGI GK West/Central/East, MGI
-  Lambert, ETRS89-LAEA, UTM 32N/33N) is detected from its coordinates and can be overridden in the
-  panel. Tiles are cached in `ortho_cache/` and honour `AVALANCHERS_TILES_OFFLINE` and
-  `AVALANCHERS_TILE_DELAY_MS`. `data_processor::orthophoto` fetches and resamples the imagery
-  (new dependency `proj4rs`), and `Renderer::set_orthophoto` drapes any RGBA image.
-- Wasm `update_settings`: applies settings to the loaded simulation without reloading its data,
-  like the Python method; keys that are not set keep their value, input data keys are rejected.
-  Takes effect with the next `prepare()`.
-- Wasm `store_initial_state`, `restore_initial_state` and the `has_initial_state` getter, as in
-  Python: the kept particles start further runs, and only the preparation stages that settings
-  changed with `update_settings` affect run again.
 
 ### Changed
-- Default `cfl` is 0.8 (was 0.9). On avaWog (`verification/run_cfl_convergence_test.py`) both
-  take about the same number of steps (1780 against 1776), and 0.8 lies slightly closer to the
-  CFL 0.05 reference (IoU 0.773 against 0.766). Also in `settings.json`, the Python defaults, the
-  frontend slider and `live_sim`. The no-new-cells stopping window is 81 steps by default (was 72).
 - Fewer and cheaper passes per step of the DAMPM global model on the integer-atomic grid, with
   bit-identical results. Benchmark 2 (1000 runs) on an RTX 2080 takes 18.0 instead of about 20 s
   (about -13 % batch time in alternating A/B runs, from the four changes below):
@@ -219,40 +174,8 @@ All notable changes to this project might be documented in this file.
 - Saves can skip the site lock: `sim.site_locks = False` (Rust `Simulation::set_site_locks`,
   `Output::without_site_locks`), for a process that is the only one saving to its sites. It saves
   opening and locking a file per save on network filesystems.
-- `enable_entrainment` now defaults to false (it had no effect before entrainment existed), and
-  all verification scripts, settings files, examples and notebooks set it to false explicitly.
-- Grid models renamed: `3d-depth-averaged` is now **DAMPM global** (`dampm-global-cartesian`, short `global`),
-  `terrain-following` is **DAMPM terrain-following** (`dampm-terrain-following`, short `terrain-following`
-  or `terrain`) and `curvilinear` is **DAMPM curvilinear** (`dampm-curvilinear`, short `curvilinear` or
-  `curvi`). Settings and stores record the new names; the old strings, including `3d-depth-averaged`
-  and `3d`, are still accepted. The Rust enum variant `SimModel::ThreeDDepthAveraged` is now `SimModel::Global`.
-- `post_process` is removed; `evaluate` takes the thresholds instead:
-  `evaluate(min_peak_flow_thickness, min_peak_velocity)` (Python: both optional, defaulting to the
-  `peak_flow_thickness_threshold` setting and 0). The evaluation shaders apply the thresholds when
-  they read the peak fields, so `peak_flow_thickness` and `peak_velocity` are no longer zeroed on the
-  GPU and are saved unthresholded, which lets a stored run be evaluated again with other thresholds.
-  `evaluate` only needs a finished simulation; the `PostProcessed` state is gone.
-  The Python `evaluate` also takes `min_peak_flow_pressure` (Pa), a threshold on
-  `density * peak_velocity**2` (default 0).
-- The web frontend applies changed settings with `update_settings` instead of rebuilding the
-  engine, so re-running an example or an uploaded DEM with other settings neither reloads the
-  data nor re-attaches the 3D view. "Load & run example" only runs when the selected example is
-  already loaded. Unsetting the release thickness override still rebuilds the engine, as a patch
-  cannot unset a key. Every run after the first on a data set restores the kept initial
-  particles, so an unchanged re-run or one with other friction parameters neither reloads the
-  release areas nor seeds particles again.
 
 ### Fixed
-- The no-new-cells stop criterion works at every CFL number. The CPU sized its rolling window with
-  Rust's `round` (half away from zero), and the GPU computed the length again with WGSL's `round`
-  (half to even). Where `no_new_cells_travel / cfl` falls on a half (65 / 0.4 = 162.5), the GPU
-  read the running sum from a step slot, and the u32 sum underflowed. The run then ended far too
-  early (avaWog at CFL 0.4 with active tiles: step 887, still at 34 m/s) or was never ended by the
-  criterion (without active tiles: 3578 steps until rest). The CPU now passes the window length in
-  `SimInfo::no_new_cells_window` (the former `_pad0`), and the GPU no longer computes it. The
-  CFL 0.4 run now stops by the criterion after 3279 steps with active tiles or without
-  (`verification/run_cfl_convergence_test.py` no longer switches them off). The other CFL numbers
-  stop at the same step as before.
 - Repeated runs of every model on the integer-atomic grid give identical results again
   (`tests/determinism.rs`), which changes results slightly (benchmark 2: mean peak thickness
   difference 0.0016 m, reached cells -0.003 %):
@@ -275,58 +198,219 @@ All notable changes to this project might be documented in this file.
   `crates/simulation/tests/determinism.rs` and, for machines with only a wheel,
   `python_module/tests/test_determinism.py` compare repeated runs bit for bit and report where
   they part, with float atomics too (`AVALANCHERS_TEST_GPU` selects the adapter).
+
+## [0.3.1] - 2026-11-30
+
+### Added
+- `k-epsilon` friction model (id 6, aliases `k-eps`, `keps`, `kepsilon`): a one-equation k-ε closure
+  of the basal stress, tau_b = mu sigma_b + rho c_mu^(1/2) k, with the depth-averaged turbulent
+  kinetic energy k in local equilibrium of production by the basal shear work and dissipation
+  c_mu^(3/4) k^(3/2) / l. The mixing length l = h sqrt(g / `drag_coefficient`) makes it exactly Voellmy
+  for `k_epsilon_contact_production` 0 (default) at any `k_epsilon_c_mu` (default 0.09); with a
+  positive share of the Coulomb work producing k the friction grows faster with speed. Follows the
+  critique of random kinetic energy friction by Issler, Jenkins & McElwaine (2017): friction
+  increases with the fluctuation energy, dissipation scales as k^(3/2), algebraic closure. Equations
+  and the reason for a diagnosed instead of transported epsilon in `docs/dampm_global-cartesian.md`;
+  `verification/run_k_epsilon_friction_test.py` checks an accelerating slab against the
+  sliding-block ODE (within 1 % at CFL 0.1).
+- Wasm `update_settings`: applies settings to the loaded simulation without reloading its data,
+  like the Python method; keys that are not set keep their value, input data keys are rejected.
+  Takes effect with the next `prepare()`.
+- Wasm `store_initial_state`, `restore_initial_state` and the `has_initial_state` getter, as in
+  Python: the kept particles start further runs, and only the preparation stages that settings
+  changed with `update_settings` affect run again.
+
+### Changed
+- The web frontend applies changed settings with `update_settings` instead of rebuilding the
+  engine, so re-running an example or an uploaded DEM with other settings neither reloads the
+  data nor re-attaches the 3D view. "Load & run example" only runs when the selected example is
+  already loaded. Unsetting the release thickness override still rebuilds the engine, as a patch
+  cannot unset a key. Every run after the first on a data set restores the kept initial
+  particles, so an unchanged re-run or one with other friction parameters neither reloads the
+  release areas nor seeds particles again.
+
+### Fixed
 - `prepare()` and a `run()` that seeds particles drop the state kept by `store_initial_state()`:
   it described the particles of the previous seeding, and `restore_initial_state()` failed on
   them with "No initial particles stored". Store again after preparing; `has_initial_state`
   reports it.
-- GeoTIFF DEMs written by GDAL keep their no-data cells out of the simulation. The no-data tag
-  (42113) is an ASCII string such as `"-9999"`, which was read as a number and ignored, so the
-  cells counted as elevations of -9999 m and the flow fell off a 12 km cliff at the edge of the
-  data (peak velocities up to 10^12 m/s on the Vals DEM). Elevations below -1000 m in a file
-  without the tag are treated as no data too, with a warning.
-- Terrain-following and 3D particles next to no-data cells are stopped there instead of being
-  thrown across the grid. Bilinear sampling of a footprint that holds a NaN texel is undefined
-  and returned NaN or degenerate normals and curvatures. The terrain analysis marks every texel
-  whose normal or curvature touches missing data in the w channel of the terrain geometry
-  texture (the unused profile curvature before), so the normal sample the particle needs anyway
-  tells whether its footprint is valid, at no extra texture reads. Particles stopped at missing
-  data also carry `out_of_dem_data` in every grid model, not only in the sliding block model.
-- Release areas never include cells without elevation data, so the released volume and mass
-  are always finite. The terrain-based release estimation compared NaN slopes, elevations and
-  roughnesses with its thresholds, which is always false, so every no-data cell became a release
-  cell with a NaN mass (62 % of the Vals DEM instead of 16 %). Release areas from files or arrays
-  lose cells with a non-finite thickness or without valid terrain in or next to them, with a
-  warning that gives their number.
-- The flow front no longer stalls behind a steep wall on GPUs with float atomics when particles
-  are light (many particles per cell, thin release margins). The tile-sorted P2G still rounded
-  every contribution to 0.1 kg and dropped those that rounded to zero, and the grid treated nodes
-  below 10 g as empty, so particles at the margin gathered zero velocity from their outer stencil
-  nodes and lost a few percent of their speed every step. Float-atomic devices now use the direct
-  P2G and treat only massless nodes as empty. The similarity solution test of the 3D model at 64
-  particles per cell drops from 15.2 % to 5.1 % thickness error at 20 s, and centre-of-mass
-  runouts no longer depend on the particle count.
-- The Linux wheel imports on systems with an older glibc than the CI runner, e.g. Ubuntu 24.04. It
-  is built in the manylinux_2_28 container and runs from glibc 2.28 on.
-- Errors of the swissALTI3D tile manager now say what went wrong instead of only "Failed to create
-  tile manager", also when the tiles were fetched for an existing manager.
-- The simulation runs in Chrome again. The center of mass shader failed WGSL uniformity validation
-  there, which Firefox does not enforce.
-- The biggest-blob center of mass no longer risks reading stale blob labels or masses. Its phases
-  only synchronized workgroup memory, not the storage buffers they hand over.
-- GPUs with float atomics no longer produce NaN velocities on empty grid nodes in the curvilinear,
-  MPMDAC and sliding block models, and show the particle height jitter again.
-- The curvilinear model no longer produces NaN when the flow reaches the outermost grid nodes on
-  GPUs that evaluate 0/0 strictly.
-- Repeated GPU evaluations no longer grow GPU memory until the driver reports `Out of Memory`.
-  `evaluate` records its passes into one command encoder instead of about 30 submissions, and the
-  chamfer buffers are allocated once per grid instead of on every call. The particle relaxation
-  records its 30 iterations the same way and reuses its buffers while the grid and particle count
-  stay the same.
-- Creating a simulation or a headless render context no longer leaves 16 MB of GPU memory behind
-  after it is dropped. Only the primary backends (Vulkan, Metal, DX12, WebGPU) are used; the unused
-  OpenGL backend caused this.
+
+## [0.3.0] - 2026-11-28
+
+### Added
+- Snow entrainment for the DAMPM global model with the erosion-energy law of AvaFrame com1DFA /
+  SamosAT: the basal frictional power erodes q = tau_b |u| / `erosion_energy` (default 5000 J/kg)
+  kg per m^2 and second, at most the remaining erodible snow `entrainment_density` (default
+  100 kg/m^3) times its depth. The entrained snow is at rest, so the node keeps its momentum.
+  The erodible depth comes from `entrainment_area_path` (.asc/.tif in m, .png in cm in the alpha
+  channel; Python `set_entrainment_area`) or is `entrainment_thickness` (default 0.3 m)
+  everywhere. A new pass between grid physics and g2p adds the entrained mass of each node to
+  its particles with the p2g weights, so particle mass grows by exactly the eroded snow. Physics
+  in `entrainment.wgsl` and `entrain_particles.wgsl`. Python getters `entrainment_depth`
+  (remaining) and `entrained_depth`; `write_asc` layers of the same names.
+- Further entrainment rate laws, selected with `entrainment_model`: `erosion-energy` (default,
+  above), `excess-shear-stress` q = `shear_erosion_coefficient` (default 0.01 s/m) times
+  max(tau_b - `critical_shear_stress`, 0) (default 300 Pa), after Naaim et al. (2003), and
+  `velocity-proportional` q = `entrainment_velocity_coefficient` (kappa, default 0.5) times
+  rho_e |u|, as in RAMMS.
+- `verification/run_entrainment_test.py`: entrainment compared with AvaFrame com1DFA on the
+  avaHockeyChannel test (`avaHockeyChannelEntTest`) with the benchmark 0.3 m cover and a 3 m cover
+  that is not stripped completely: entrained mass over time, ent - null peak fields, entrained depth
+  map. com1DFA runs through `verification/entrainment_com1dfa_runner.py` in an AvaFrame environment
+  (`--avaframe-python`); results are cached. The erosion-energy law entrains 0.94 times the com1DFA
+  mass in both scenarios, with the same timing.
+- Python getter `total_mass` (particle mass, grows with entrainment); the total mass is now summed
+  in f64.
+- Forest model (NAKSIN / MoT-Voellmy type) for the DAMPM global model. A canopy cover raster
+  (`forest_cover_path`: .asc, .tif or .png with percent in the alpha channel; Python
+  `set_forest_cover`) gives the stem density n = cover / (pi/4 `forest_crown_diameter`^2) of stems of
+  `forest_trunk_diameter`. The stems decelerate the flow by 1/2 C_D n D min(h, H)/h u^2 and break
+  once the bending moment exceeds the `forest_modulus_of_rupture` (default 50 MPa); the standing
+  cover then decays at the rate `forest_decay_coefficient` / D. The physics lives in `forest.wgsl`.
+  The cover also suppresses release above `forest_release_max_cover` with every model.
+  `enable_forest: false` runs without the loaded forest. Python getters `forest_cover` and
+  `forest_standing`.
+- Live and web viewer overlays for the forest (key `9` toggles them): the forest damage, i.e. the
+  destroyed fraction 1 - standing / initial cover (green intact to brown destroyed), which changes
+  live as the avalanche breaks the stems, and the initial forest cover (green ramp). The live
+  viewer's headless snapshot takes `LIVE_SIM_SNAPSHOT_OVERLAY` (an overlay label).
+- `data/landcover/forest_cover_from_clcplus.py` derives the cover raster from CLCplus Backbone.
+- `verification/run_forest_parabola_test.py`: forest band on half the width of a parabolic slope,
+  so the same avalanche runs with and without forest side by side (runout per half, inertness of
+  zero cover, breaking criterion), with `--export` for the live viewer.
+- Orthophoto basemap in the live viewer (key `O` or the panel's "basemap"): swisstopo SWISSIMAGE
+  in Switzerland and the basemap.at orthofoto in Austria, draped over the terrain in place of the
+  elevation colours. The DEM's coordinate system (LV95, LV03, MGI GK West/Central/East, MGI
+  Lambert, ETRS89-LAEA, UTM 32N/33N) is detected from its coordinates and can be overridden in the
+  panel. Tiles are cached in `ortho_cache/` and honour `AVALANCHERS_TILES_OFFLINE` and
+  `AVALANCHERS_TILE_DELAY_MS`. `data_processor::orthophoto` fetches and resamples the imagery
+  (new dependency `proj4rs`), and `Renderer::set_orthophoto` drapes any RGBA image.
+- The web app has a gully wall reference length control (`reference_surface_length`, 0 = off).
+- The web app shows engine warnings as yellow notifications that fade after 5 s and errors (also
+  engine crashes) as red notifications that stay until closed. Repeated messages count up
+  instead of stacking. Programs embedding the web package receive the messages with
+  `onLogMessage(callback)`, Rust programs with `simulation::set_message_listener`.
+- `integer_atomics` (CLI `--integer-atomics`, verification `run_all_tests.py --integer-atomics`)
+  accumulates the grid with integer atomics also on GPUs with float atomics, to reproduce browser
+  results or test the WebGPU path natively. Switching it on a prepared simulation rebuilds the
+  shader pipelines and prepares the simulation again.
+- The dam break verification test runs on a refined grid: `--refine N` (default 4, cell size
+  1.25 m instead of the DEM's 5 m) interpolates the plane DEM and splits every release cell. At 64
+  particles per cell the thickness error at 15 s drops from 7.4 % to 2.5 % and the front lag at
+  h = 1 mm from 25 m to 7 m; the 5 m grid smeared the initial step over 3-4 cells.
+- Every build names its commit: the version string written to result stores and shown by
+  `cli --version` is `<version>+<short commit>`, with `.dirty` when the build sources (`crates/`,
+  `Cargo.toml`, `Cargo.lock`) differed from the commit. New stores also get the full hash in the
+  root attributes `avalanchers_git_commit`, `avalanchers_git_dirty` and
+  `avalanchers_software_version`. Python: `avalanchers.build_info()`, `__git_commit__`,
+  `__software_version__`, `__git_dirty__`. Builds without a git checkout take the commit from
+  the environment variables `AVALANCHERS_GIT_COMMIT` and `AVALANCHERS_GIT_DIRTY`. Release builds
+  track the dirty flag exactly; debug builds only update it on commits, checkouts and staging.
+- Runs can carry a label that tells them apart within a scenario, e.g. a calibrated optimum and a
+  predicted run: `Simulation::save_labeled` / `save_with_path_labeled`, and
+  `PySimulation.save(path, label=...)` in Python. The scenario attribute `run_labels` lists the
+  labels and the new `run_label` column indexes into it, like `software_version`; the empty label
+  marks a run saved without one. `AvalanchersScenario.run_labels`, `.labels` and
+  `.runs_labeled(label)` read them back. The store format stays 0.2.0: older stores have no
+  `run_label` column, and their runs count as unlabeled.
+- Result stores keep the outline: a scenario run from an outline gets an `outline` array (`uint8`,
+  1 inside) and its `outline_hash`. A run with another outline is not appended to that scenario,
+  and a scenario loaded from a store brings its outline back as the region of interest. DEM-only
+  runs store none. The store format stays 0.2.0.
+- A simulation created from an outline with a DEM fetched from swissALTI3D tiles names its site
+  after the outline file (`polygon-10720_<hash>`) instead of `default-site_<hash>`.
+- `save` returns the `store`, `site`, `scenario` and `run` it wrote to. Python also gets the
+  `sim_info` and `adapter_info` getters and `run_summary()`, which gives the release volume and the
+  center-of-mass travel length and angle without the grid readbacks of a save.
+- `AVALANCHERS_TILES_OFFLINE=1` turns a missing swissALTI3D tile into a `tile_missing` error
+  instead of a download, so many concurrent jobs only read a prefilled cache.
+  `AVALANCHERS_TILE_DELAY_MS` pauses after each downloaded tile. Tiles are still downloaded one
+  after another, and a request the server throttles (HTTP 429 or 503) is retried after its
+  `Retry-After`, up to five times.
+- `Simulation::release_area_terrain` and the Python getters `release_mean_slope_angle`,
+  `release_max_slope_angle`, `release_mean_aspect` and `release_mean_elevation` give the mean
+  terrain and the largest slope angle of the release cells.
+  The aspect is a circular mean.
+- `release_swe` (`--release-swe` in the CLI) sets the release by snow water equivalent in kg/m²
+  instead of `release_thickness`; setting both is an error. It is the mass per horizontal area, so
+  a release cell holds `release_swe * cell_size²` whatever its slope. It must be positive, and
+  `release_swe / density` must be above 0.01 m. Result stores keep it as `release_swe`, NaN if unset.
+- CLI flags `--release-max-elevation` and `--enable-particle-relaxation`.
+- `release_areas_path` accepts polygon shapefiles (`.shp`, native and Python). All features are
+  rasterized onto the DEM grid; holes stay free. As in AvaFrame, the thickness of each feature comes
+  from its `thickness` or `d0` attribute, either all features or none must have one, and features
+  must not overlap. Without these attributes the thickness is 1 m.
+- `dem_path` and `release_areas_path` accept paths into a result store, such as
+  `avalanchers.zarr/avaWog/avaWogreleaseTexture`, so the DEM and, if present, the release areas
+  of an earlier run can be reused. Saving into the same store continues the scenario.
+- `sim.write_asc(layer, path)` writes `peak_velocity`, `peak_flow_thickness` or `release_areas` as an
+  ESRI ASCII grid, north row first and georeferenced by the DEM.
+- Reusable initial state for back calibration (Rust `Simulation` and Python `PySimulation`):
+  `store_initial_state()` prepares once and keeps the seeded, relaxed particle positions and
+  masses on the GPU; `update_settings(dict)` changes settings without reloading the data;
+  `restore_initial_state()` resets particle state and the peak fields for the next `run()`.
+  Changed settings re-run only the preparation stage they affect: model or reference surface
+  the full preparation, release thresholds, particles per cell or crown settings the release
+  and seeding, density or a changed uniform `release_thickness` a mass rescale.
+- `run()` no longer repeats terrain analysis, release areas and particle seeding when the
+  particles are already initialized (after `prepare()` or `restore_initial_state()`).
+- `sliding-block` (model 3): the previous per-particle terrain-following model.
+- `3d-depth-averaged` (model 4, alias `3d`): the terrain-following model with a full 3D Cartesian velocity through P2G and G2P.
+  Slower than `terrain-following` but keeps the z velocity and affine state on the particles.
+- Optional particle elevation jitter in the renderer (live viewer key `J`).
+- `particle_sort_interval` (CLI `--particle-sort-interval`, default 25): curvilinear,
+  terrain-following and 3D P2G over particles sorted by 8x8-cell tiles, accumulating each workgroup in shared memory before the
+  global atomics; 0 disables it. Results are identical to the direct P2G on the integer-atomic
+  grid. Devices with float atomics do not sort and always use the direct P2G, which does not
+  quantize.
+- `momentum_stop_fraction` (CLI `--momentum-stop-fraction`, default 0 = off): stops a curvilinear,
+  terrain-following or 3D run once the total grid momentum falls below this fraction of its peak (flag `LOW_MOMENTUM`).
+- `reference_surface_length` (CLI `--reference-surface-length`, default 0 = off): gully
+  confinement in the curvilinear, terrain-following and 3d-depth-averaged models. Bed inclined by beta against a Gaussian-smoothed reference surface of this
+  width counts as a gully wall: the snow beside it presses it with its lateral stress, so the
+  normal load of the basal friction grows by `1 + K tan^2 beta` (K = 1, or the cross-slope
+  earth pressure coefficient when enabled). All other terms stay on the real bed. (Moving the
+  metric, gravity and pressure onto the reference surface, as in Gray et al. 1999, made deposits
+  creep on gorge floors below steep walls and dropped the centrifugal load of narrow bends.)
+  The live viewer exposes the setting under "terrain & release" (0 = off).
+  `verification/run_gully_test.py` checks the V-channel friction factor against the wedge limit
+  (`--sim-model` selects the model). All grid models load the walls with the cross-slope earth
+  pressure coefficient when it is enabled, otherwise with K = 1.
+- `enable_earth_pressure_coefficient` is off by default in all models (engine, live viewer, web
+  frontend, Python defaults): Voellmy-type parameters are calibrated with hydrostatic pressure.
+- Curvilinear: `enable_earth_pressure_coefficient` now applies the Savage-Hutter
+  earth pressure coefficients of Hutter et al. (1993) to the hydrostatic pressure gradient:
+  `k_x` along the fall line of the (reference) surface and `k_y` across it, each active or
+  passive by the sign of the strain rate in its direction, from `internal_friction_angle` and
+  `basal_friction_angle`. Previously the flag had no effect in this model. The strain rates use
+  each node's own mass (the old `div_u` divided neighbour momentum by the centre mass) and turn
+  one-sided at the flow edge. `run_similarity_solution_test.py --earth-pressure` compares it
+  with the analytic solution; the dam break, similarity and gully tests pin the flag to match
+  their references.
+- Terrain-following and 3d-depth-averaged: the optional earth pressure coefficients (off by
+  default) act on the pressure gradient and the gully wall load like in the curvilinear model.
+  The helpers moved into the shared `earth_pressure.wgsl`. On the similarity solution with earth
+  pressure the relative thickness error at 20 s is 0.075 (0.066 with K = 1).
+- Sliding block: `div_u` for the earth pressure coefficient uses each node's own mass (it divided
+  neighbour momentum by the centre mass), turns one-sided at the flow edge and reads float-atomic
+  momentum correctly.
 
 ### Changed
+- `enable_entrainment` now defaults to false (it had no effect before entrainment existed), and
+  all verification scripts, settings files, examples and notebooks set it to false explicitly.
+- Grid models renamed: `3d-depth-averaged` is now **DAMPM global** (`dampm-global-cartesian`, short `global`),
+  `terrain-following` is **DAMPM terrain-following** (`dampm-terrain-following`, short `terrain-following`
+  or `terrain`) and `curvilinear` is **DAMPM curvilinear** (`dampm-curvilinear`, short `curvilinear` or
+  `curvi`). Settings and stores record the new names; the old strings, including `3d-depth-averaged`
+  and `3d`, are still accepted. The Rust enum variant `SimModel::ThreeDDepthAveraged` is now `SimModel::Global`.
+- `post_process` is removed; `evaluate` takes the thresholds instead:
+  `evaluate(min_peak_flow_thickness, min_peak_velocity)` (Python: both optional, defaulting to the
+  `peak_flow_thickness_threshold` setting and 0). The evaluation shaders apply the thresholds when
+  they read the peak fields, so `peak_flow_thickness` and `peak_velocity` are no longer zeroed on the
+  GPU and are saved unthresholded, which lets a stored run be evaluated again with other thresholds.
+  `evaluate` only needs a finished simulation; the `PostProcessed` state is gone.
+  The Python `evaluate` also takes `min_peak_flow_pressure` (Pa), a threshold on
+  `density * peak_velocity**2` (default 0).
 - Logging reports only warnings and errors in release builds (info in debug builds). The level is
   set with `--log-level` (command line), `avalanchers.set_log_level()` (Python), the `log` URL
   parameter or `setLogLevel()` (web app), or the `AVALANCHERS_LOG` environment variable, which
@@ -470,116 +554,53 @@ All notable changes to this project might be documented in this file.
 - Sliding block: the fixed velocity damping of 1 % per step is gone. It depended on the timestep and
   shortened the runout: the energy line benchmark is now 5 m from its reference, not 307 m.
 
-### Added
-- The web app has a gully wall reference length control (`reference_surface_length`, 0 = off).
-- The web app shows engine warnings as yellow notifications that fade after 5 s and errors (also
-  engine crashes) as red notifications that stay until closed. Repeated messages count up
-  instead of stacking. Programs embedding the web package receive the messages with
-  `onLogMessage(callback)`, Rust programs with `simulation::set_message_listener`.
-- `integer_atomics` (CLI `--integer-atomics`, verification `run_all_tests.py --integer-atomics`)
-  accumulates the grid with integer atomics also on GPUs with float atomics, to reproduce browser
-  results or test the WebGPU path natively. Switching it on a prepared simulation rebuilds the
-  shader pipelines and prepares the simulation again.
-- The dam break verification test runs on a refined grid: `--refine N` (default 4, cell size
-  1.25 m instead of the DEM's 5 m) interpolates the plane DEM and splits every release cell. At 64
-  particles per cell the thickness error at 15 s drops from 7.4 % to 2.5 % and the front lag at
-  h = 1 mm from 25 m to 7 m; the 5 m grid smeared the initial step over 3-4 cells.
-- Every build names its commit: the version string written to result stores and shown by
-  `cli --version` is `<version>+<short commit>`, with `.dirty` when the build sources (`crates/`,
-  `Cargo.toml`, `Cargo.lock`) differed from the commit. New stores also get the full hash in the
-  root attributes `avalanchers_git_commit`, `avalanchers_git_dirty` and
-  `avalanchers_software_version`. Python: `avalanchers.build_info()`, `__git_commit__`,
-  `__software_version__`, `__git_dirty__`. Builds without a git checkout take the commit from
-  the environment variables `AVALANCHERS_GIT_COMMIT` and `AVALANCHERS_GIT_DIRTY`. Release builds
-  track the dirty flag exactly; debug builds only update it on commits, checkouts and staging.
-- Runs can carry a label that tells them apart within a scenario, e.g. a calibrated optimum and a
-  predicted run: `Simulation::save_labeled` / `save_with_path_labeled`, and
-  `PySimulation.save(path, label=...)` in Python. The scenario attribute `run_labels` lists the
-  labels and the new `run_label` column indexes into it, like `software_version`; the empty label
-  marks a run saved without one. `AvalanchersScenario.run_labels`, `.labels` and
-  `.runs_labeled(label)` read them back. The store format stays 0.2.0: older stores have no
-  `run_label` column, and their runs count as unlabeled.
-- Result stores keep the outline: a scenario run from an outline gets an `outline` array (`uint8`,
-  1 inside) and its `outline_hash`. A run with another outline is not appended to that scenario,
-  and a scenario loaded from a store brings its outline back as the region of interest. DEM-only
-  runs store none. The store format stays 0.2.0.
-- A simulation created from an outline with a DEM fetched from swissALTI3D tiles names its site
-  after the outline file (`polygon-10720_<hash>`) instead of `default-site_<hash>`.
-- `save` returns the `store`, `site`, `scenario` and `run` it wrote to. Python also gets the
-  `sim_info` and `adapter_info` getters and `run_summary()`, which gives the release volume and the
-  center-of-mass travel length and angle without the grid readbacks of a save.
-- `AVALANCHERS_TILES_OFFLINE=1` turns a missing swissALTI3D tile into a `tile_missing` error
-  instead of a download, so many concurrent jobs only read a prefilled cache.
-  `AVALANCHERS_TILE_DELAY_MS` pauses after each downloaded tile. Tiles are still downloaded one
-  after another, and a request the server throttles (HTTP 429 or 503) is retried after its
-  `Retry-After`, up to five times.
-- `Simulation::release_area_terrain` and the Python getters `release_mean_slope_angle`,
-  `release_max_slope_angle`, `release_mean_aspect` and `release_mean_elevation` give the mean
-  terrain and the largest slope angle of the release cells.
-  The aspect is a circular mean.
-- `release_swe` (`--release-swe` in the CLI) sets the release by snow water equivalent in kg/m²
-  instead of `release_thickness`; setting both is an error. It is the mass per horizontal area, so
-  a release cell holds `release_swe * cell_size²` whatever its slope. It must be positive, and
-  `release_swe / density` must be above 0.01 m. Result stores keep it as `release_swe`, NaN if unset.
-- CLI flags `--release-max-elevation` and `--enable-particle-relaxation`.
-- `release_areas_path` accepts polygon shapefiles (`.shp`, native and Python). All features are
-  rasterized onto the DEM grid; holes stay free. As in AvaFrame, the thickness of each feature comes
-  from its `thickness` or `d0` attribute, either all features or none must have one, and features
-  must not overlap. Without these attributes the thickness is 1 m.
-- `dem_path` and `release_areas_path` accept paths into a result store, such as
-  `avalanchers.zarr/avaWog/avaWogreleaseTexture`, so the DEM and, if present, the release areas
-  of an earlier run can be reused. Saving into the same store continues the scenario.
-- `sim.write_asc(layer, path)` writes `peak_velocity`, `peak_flow_thickness` or `release_areas` as an
-  ESRI ASCII grid, north row first and georeferenced by the DEM.
-- Reusable initial state for back calibration (Rust `Simulation` and Python `PySimulation`):
-  `store_initial_state()` prepares once and keeps the seeded, relaxed particle positions and
-  masses on the GPU; `update_settings(dict)` changes settings without reloading the data;
-  `restore_initial_state()` resets particle state and the peak fields for the next `run()`.
-  Changed settings re-run only the preparation stage they affect: model or reference surface
-  the full preparation, release thresholds, particles per cell or crown settings the release
-  and seeding, density or a changed uniform `release_thickness` a mass rescale.
-- `run()` no longer repeats terrain analysis, release areas and particle seeding when the
-  particles are already initialized (after `prepare()` or `restore_initial_state()`).
-- `sliding-block` (model 3): the previous per-particle terrain-following model.
-- `3d-depth-averaged` (model 4, alias `3d`): the terrain-following model with a full 3D Cartesian velocity through P2G and G2P.
-  Slower than `terrain-following` but keeps the z velocity and affine state on the particles.
-- Optional particle elevation jitter in the renderer (live viewer key `J`).
-- `particle_sort_interval` (CLI `--particle-sort-interval`, default 25): curvilinear,
-  terrain-following and 3D P2G over particles sorted by 8x8-cell tiles, accumulating each workgroup in shared memory before the
-  global atomics; 0 disables it. Results are identical to the direct P2G on the integer-atomic
-  grid. Devices with float atomics do not sort and always use the direct P2G, which does not
-  quantize.
-- `momentum_stop_fraction` (CLI `--momentum-stop-fraction`, default 0 = off): stops a curvilinear,
-  terrain-following or 3D run once the total grid momentum falls below this fraction of its peak (flag `LOW_MOMENTUM`).
-- `reference_surface_length` (CLI `--reference-surface-length`, default 0 = off): gully
-  confinement in the curvilinear, terrain-following and 3d-depth-averaged models. Bed inclined by beta against a Gaussian-smoothed reference surface of this
-  width counts as a gully wall: the snow beside it presses it with its lateral stress, so the
-  normal load of the basal friction grows by `1 + K tan^2 beta` (K = 1, or the cross-slope
-  earth pressure coefficient when enabled). All other terms stay on the real bed. (Moving the
-  metric, gravity and pressure onto the reference surface, as in Gray et al. 1999, made deposits
-  creep on gorge floors below steep walls and dropped the centrifugal load of narrow bends.)
-  The live viewer exposes the setting under "terrain & release" (0 = off).
-  `verification/run_gully_test.py` checks the V-channel friction factor against the wedge limit
-  (`--sim-model` selects the model). All grid models load the walls with the cross-slope earth
-  pressure coefficient when it is enabled, otherwise with K = 1.
-- `enable_earth_pressure_coefficient` is off by default in all models (engine, live viewer, web
-  frontend, Python defaults): Voellmy-type parameters are calibrated with hydrostatic pressure.
-- Curvilinear: `enable_earth_pressure_coefficient` now applies the Savage-Hutter
-  earth pressure coefficients of Hutter et al. (1993) to the hydrostatic pressure gradient:
-  `k_x` along the fall line of the (reference) surface and `k_y` across it, each active or
-  passive by the sign of the strain rate in its direction, from `internal_friction_angle` and
-  `basal_friction_angle`. Previously the flag had no effect in this model. The strain rates use
-  each node's own mass (the old `div_u` divided neighbour momentum by the centre mass) and turn
-  one-sided at the flow edge. `run_similarity_solution_test.py --earth-pressure` compares it
-  with the analytic solution; the dam break, similarity and gully tests pin the flag to match
-  their references.
-- Terrain-following and 3d-depth-averaged: the optional earth pressure coefficients (off by
-  default) act on the pressure gradient and the gully wall load like in the curvilinear model.
-  The helpers moved into the shared `earth_pressure.wgsl`. On the similarity solution with earth
-  pressure the relative thickness error at 20 s is 0.075 (0.066 with K = 1).
-- Sliding block: `div_u` for the earth pressure coefficient uses each node's own mass (it divided
-  neighbour momentum by the centre mass), turns one-sided at the flow edge and reads float-atomic
-  momentum correctly.
+### Fixed
+- GeoTIFF DEMs written by GDAL keep their no-data cells out of the simulation. The no-data tag
+  (42113) is an ASCII string such as `"-9999"`, which was read as a number and ignored, so the
+  cells counted as elevations of -9999 m and the flow fell off a 12 km cliff at the edge of the
+  data (peak velocities up to 10^12 m/s on the Vals DEM). Elevations below -1000 m in a file
+  without the tag are treated as no data too, with a warning.
+- Terrain-following and 3D particles next to no-data cells are stopped there instead of being
+  thrown across the grid. Bilinear sampling of a footprint that holds a NaN texel is undefined
+  and returned NaN or degenerate normals and curvatures. The terrain analysis marks every texel
+  whose normal or curvature touches missing data in the w channel of the terrain geometry
+  texture (the unused profile curvature before), so the normal sample the particle needs anyway
+  tells whether its footprint is valid, at no extra texture reads. Particles stopped at missing
+  data also carry `out_of_dem_data` in every grid model, not only in the sliding block model.
+- Release areas never include cells without elevation data, so the released volume and mass
+  are always finite. The terrain-based release estimation compared NaN slopes, elevations and
+  roughnesses with its thresholds, which is always false, so every no-data cell became a release
+  cell with a NaN mass (62 % of the Vals DEM instead of 16 %). Release areas from files or arrays
+  lose cells with a non-finite thickness or without valid terrain in or next to them, with a
+  warning that gives their number.
+- The flow front no longer stalls behind a steep wall on GPUs with float atomics when particles
+  are light (many particles per cell, thin release margins). The tile-sorted P2G still rounded
+  every contribution to 0.1 kg and dropped those that rounded to zero, and the grid treated nodes
+  below 10 g as empty, so particles at the margin gathered zero velocity from their outer stencil
+  nodes and lost a few percent of their speed every step. Float-atomic devices now use the direct
+  P2G and treat only massless nodes as empty. The similarity solution test of the 3D model at 64
+  particles per cell drops from 15.2 % to 5.1 % thickness error at 20 s, and centre-of-mass
+  runouts no longer depend on the particle count.
+- The Linux wheel imports on systems with an older glibc than the CI runner, e.g. Ubuntu 24.04. It
+  is built in the manylinux_2_28 container and runs from glibc 2.28 on.
+- Errors of the swissALTI3D tile manager now say what went wrong instead of only "Failed to create
+  tile manager", also when the tiles were fetched for an existing manager.
+- The simulation runs in Chrome again. The center of mass shader failed WGSL uniformity validation
+  there, which Firefox does not enforce.
+- The biggest-blob center of mass no longer risks reading stale blob labels or masses. Its phases
+  only synchronized workgroup memory, not the storage buffers they hand over.
+- GPUs with float atomics no longer produce NaN velocities on empty grid nodes in the curvilinear,
+  MPMDAC and sliding block models, and show the particle height jitter again.
+- The curvilinear model no longer produces NaN when the flow reaches the outermost grid nodes on
+  GPUs that evaluate 0/0 strictly.
+- Repeated GPU evaluations no longer grow GPU memory until the driver reports `Out of Memory`.
+  `evaluate` records its passes into one command encoder instead of about 30 submissions, and the
+  chamfer buffers are allocated once per grid instead of on every call. The particle relaxation
+  records its 30 iterations the same way and reuses its buffers while the grid and particle count
+  stay the same.
+- Creating a simulation or a headless render context no longer leaves 16 MB of GPU memory behind
+  after it is dropped. Only the primary backends (Vulkan, Metal, DX12, WebGPU) are used; the unused
+  OpenGL backend caused this.
 
 ## [0.2.0] - 2026-05-20
 
