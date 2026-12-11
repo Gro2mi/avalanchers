@@ -1714,6 +1714,21 @@ impl<'de> Deserialize<'de> for ReleaseFillMethod {
 pub struct Settings {
     pub outlines_path: Option<String>,
     pub outlines_padding: Option<f32>,
+    /// Crops the domain padded around the outline (`outlines_padding`) to the
+    /// smallest rectangle that holds the outline and every cell reachable
+    /// from it through 8-connected cells at most this many metres above the
+    /// outline's highest cell; cells without elevation block. The cut-off
+    /// cells, mostly terrain above the release, cannot be reached by the flow
+    /// and only cost time. Unset (default): the whole padded domain.
+    pub outlines_crop_height: Option<f32>,
+    /// Angle (degrees, 0 to < 90) of an energy line for the same crop: the
+    /// allowed height above (`outlines_crop_height`) falls by `tan` of this
+    /// angle per metre of horizontal path from the outline, so opposite
+    /// slopes and distant terrain the flow cannot reach are cut as well. The
+    /// path runs through 8-connected cells and is up to 8 % longer than a
+    /// straight line, so the line falls up to 8 % faster than the angle says.
+    /// Either setting enables the crop; an unset one counts as 0.
+    pub outlines_crop_angle: Option<f32>,
     pub dem_path: Option<String>,
     pub release_areas_path: Option<String>,
     pub output_path: Option<String>,
@@ -2163,6 +2178,8 @@ mod tests {
         let mut patch = Settings {
             outlines_path: Some("path/to/outlines".to_string()),
             outlines_padding: Some(10.0),
+            outlines_crop_height: Some(20.0),
+            outlines_crop_angle: Some(15.0),
             max_steps: Some(42),
             sim_model: Some(SimModel::Curvilinear),
             friction_model: Some(FrictionModel::VoellmyMinShear),

@@ -1445,6 +1445,8 @@ impl Simulation {
             ("release_areas_path", patch.release_areas_path.is_some()),
             ("outlines_path", patch.outlines_path.is_some()),
             ("outlines_padding", patch.outlines_padding.is_some()),
+            ("outlines_crop_height", patch.outlines_crop_height.is_some()),
+            ("outlines_crop_angle", patch.outlines_crop_angle.is_some()),
             ("output_path", patch.output_path.is_some()),
             ("forest_cover_path", patch.forest_cover_path.is_some()),
         ];

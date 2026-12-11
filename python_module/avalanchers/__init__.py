@@ -53,6 +53,8 @@ CALIBRATION_PARAMETER_DEFAULTS = {
     "release_fill_method": "geodesic",
     "release_slope_weight": 3.0,
     "outlines_padding": None,
+    "outlines_crop_height": None,
+    "outlines_crop_angle": None,
     "velocity_threshold": 0.1,
     "roughness_threshold": 0.01,
     "peak_flow_thickness_threshold": 0.1,

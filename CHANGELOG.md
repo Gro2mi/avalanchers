@@ -5,6 +5,20 @@ All notable changes to this project might be documented in this file.
 ## [Unreleased]
 
 ### Added
+- `outlines_crop_height` setting (CLI `--outlines-crop-height`): crops the domain padded around an
+  outline (`outlines_padding`) to the smallest rectangle that holds the outline and every cell
+  reachable from it through 8-connected cells at most this many metres above the outline's highest
+  cell. Cells without elevation block. The cut-off cells, mostly terrain above the release, cannot
+  be reached by the flow and only cost time, so a larger padding can be used where the flow runs
+  out. The DEM is read again from the tile cache for the cropped window, and the NaN check
+  (missing swissALTI3D coverage) applies to it, so gaps in the cut-off terrain no longer fail a
+  case. Unset (default), the whole padded domain is kept, as before.
+- `outlines_crop_angle` setting (CLI `--outlines-crop-angle`, degrees): turns the crop into an
+  energy line. The allowed height starts `outlines_crop_height` above the outline's highest cell
+  and falls by `tan(angle)` per metre of the shortest horizontal 8-connected path from the outline,
+  so opposite slopes and long valleys the flow cannot reach are cut as well. The 8-connected path
+  is up to 8 % longer than a straight line, so the line falls up to 8 % faster. Either setting
+  enables the crop; an unset one counts as 0.
 - Background saves: `PySimulation.save_in_background(path, label)` (Rust
   `Simulation::save_labeled_in_background`) reads the results from the GPU and returns, so the next
   run can start while the store is written. It returns a `PyPendingSave` with `store`, `site` and

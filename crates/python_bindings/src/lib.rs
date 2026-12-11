@@ -1016,7 +1016,9 @@ impl PySimulation {
     /// their value. The change applies to the next
     /// :meth:`restore_initial_state` (or preparation). Input data keys
     /// (``dem_path``, ``release_areas_path``, ``outlines_path``,
-    /// ``outlines_padding``, ``output_path``) raise an error; load new data
+    /// ``outlines_padding``, ``outlines_crop_height``, ``outlines_crop_angle``,
+    /// ``output_path``) raise
+    /// an error; load new data
     /// with :meth:`create`.
     ///
     /// Args:
