@@ -37,7 +37,8 @@ def test_restore_initial_state_repeats_run():
     sim.run()
     changed = sim.peak_flow_thickness.copy()
 
-    sim.update_settings({"cfl": 0.9})
+    # Back to the default cfl the first run used.
+    sim.update_settings({"cfl": avalanchers.CALIBRATION_PARAMETER_DEFAULTS["cfl"]})
     sim.restore_initial_state()
     sim.run()
     again = sim.peak_flow_thickness.copy()

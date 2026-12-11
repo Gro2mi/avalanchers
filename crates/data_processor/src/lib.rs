@@ -1111,6 +1111,7 @@ fn load_outline(path: &str, padding: f32) -> Result<RasterGrid, DataProcessorErr
 
 /// Energy line that bounds the reachable cells: a cell at the horizontal path
 /// distance `d` from the outline may lie at most `top - slope * d` high.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug)]
 struct EnergyLine {
     /// Highest allowed elevation on the outline (m).
@@ -1121,6 +1122,7 @@ struct EnergyLine {
     cell_size: f32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl EnergyLine {
     fn limit(&self, distance: f32) -> f32 {
         self.top - self.slope * distance
@@ -1132,6 +1134,7 @@ impl EnergyLine {
 /// below the energy `line`, measured along the shortest horizontal path from
 /// the outline. Cells without elevation (NaN) block. `None` for an empty
 /// outline.
+#[cfg(not(target_arch = "wasm32"))]
 fn reachable_box(
     elevation: &[f32],
     outline: &[bool],
@@ -1195,6 +1198,7 @@ fn reachable_box(
 /// line starting `crop_height` m above the outline's highest cell
 /// (`Settings::outlines_crop_height`) and falling at `crop_angle` degrees
 /// along the horizontal path from the outline (`Settings::outlines_crop_angle`).
+#[cfg(not(target_arch = "wasm32"))]
 async fn crop_outline_domain(
     outline: &mut RasterGrid,
     dem: Dem,
