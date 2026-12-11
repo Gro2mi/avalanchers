@@ -316,6 +316,14 @@ def test_no_new_cells_disabled_by_non_positive_travel(travel):
     assert info.timestep == 200
 
 
+# Tests that follow particles by index need a fixed particle order: on the
+# integer-atomic grid the global model sorts its particles and physically
+# reorders them every few sorts, so an index names another particle after it.
+# The timestep data keeps the order (it tracks a fixed particle index) and
+# still runs the sorted P2G.
+FIXED_PARTICLE_ORDER = {"enable_timestep_data": True}
+
+
 def rest_simulation(dem, release, **overrides):
     sim = avalanchers.PySimulation.new()
     sim.create(
@@ -391,6 +399,7 @@ def test_coulomb_static_friction_holds_block_below_yield(angle, slides, cfl, sim
         cfl=cfl,
         enable_particle_interaction=False,
         sim_model=sim_model,
+        **FIXED_PARTICLE_ORDER,
     )
     before = np.asarray(sim.particles_position_xy, dtype=np.float64)
     info = sim.run_n_steps(50)
@@ -435,7 +444,9 @@ def test_resting_deposit_is_remobilised_by_incoming_flow(sim_model):
     release = np.zeros((64, 64))
     release[24:40, 4:14] = 3.0
     release[24:40, 36:44] = 0.5
-    sim = rest_simulation(dem, release, cfl=0.2, sim_model=sim_model)
+    sim = rest_simulation(
+        dem, release, cfl=0.2, sim_model=sim_model, **FIXED_PARTICLE_ORDER
+    )
     before = np.asarray(sim.particles_position_xy, dtype=np.float64)
     deposit = before[:, 0] > 175.0
     sim.run_n_steps(100)
