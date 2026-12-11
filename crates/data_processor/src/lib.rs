@@ -1109,6 +1109,143 @@ fn load_outline(path: &str, padding: f32) -> Result<RasterGrid, DataProcessorErr
     Ok(outline)
 }
 
+/// Energy line that bounds the reachable cells: a cell at the horizontal path
+/// distance `d` from the outline may lie at most `top - slope * d` high.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug)]
+struct EnergyLine {
+    /// Highest allowed elevation on the outline (m).
+    top: f32,
+    /// Drop of the line per metre of horizontal travel (`tan` of its angle).
+    slope: f32,
+    /// Cell size (m): an orthogonal step is this long, a diagonal one √2 times.
+    cell_size: f32,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl EnergyLine {
+    fn limit(&self, distance: f32) -> f32 {
+        self.top - self.slope * distance
+    }
+}
+
+/// Cell box `(x0, y0, x1, y1)` (end exclusive) holding every outline cell and
+/// every cell reachable from the outline through 8-connected cells that stay
+/// below the energy `line`, measured along the shortest horizontal path from
+/// the outline. Cells without elevation (NaN) block. `None` for an empty
+/// outline.
+#[cfg(not(target_arch = "wasm32"))]
+fn reachable_box(
+    elevation: &[f32],
+    outline: &[bool],
+    width: usize,
+    height: usize,
+    line: EnergyLine,
+) -> Option<(usize, usize, usize, usize)> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let passable =
+        |i: usize, distance: f32| elevation[i].is_finite() && elevation[i] <= line.limit(distance);
+    // Dijkstra over the horizontal path length. A cell first popped with its
+    // shortest distance either lies below the line or is dropped: a longer
+    // path only lowers the line. Non-negative f32 order like their bits.
+    let mut distance = vec![f32::INFINITY; width * height];
+    let mut heap = BinaryHeap::new();
+    for i in (0..width * height).filter(|&i| outline[i]) {
+        distance[i] = 0.0;
+        heap.push(Reverse((0.0f32.to_bits(), i)));
+    }
+    if heap.is_empty() {
+        return None;
+    }
+    let diagonal = line.cell_size * std::f32::consts::SQRT_2;
+    let (mut x0, mut y0, mut x1, mut y1) = (width, height, 0, 0);
+    while let Some(Reverse((bits, i))) = heap.pop() {
+        let d = f32::from_bits(bits);
+        if d > distance[i] {
+            continue;
+        }
+        let (x, y) = (i % width, i / width);
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x + 1);
+        y1 = y1.max(y + 1);
+        if !passable(i, d) {
+            continue; // an outline cell above the line stays but does not spread
+        }
+        for ny in y.saturating_sub(1)..(y + 2).min(height) {
+            for nx in x.saturating_sub(1)..(x + 2).min(width) {
+                let j = ny * width + nx;
+                let step = if nx != x && ny != y {
+                    diagonal
+                } else {
+                    line.cell_size
+                };
+                let next = d + step;
+                if next < distance[j] && passable(j, next) {
+                    distance[j] = next;
+                    heap.push(Reverse((next.to_bits(), j)));
+                }
+            }
+        }
+    }
+    Some((x0, y0, x1, y1))
+}
+
+/// Crops the padded `outline` grid (and returns its DEM) to the cells the
+/// flow can reach: those connected to the outline that lie below an energy
+/// line starting `crop_height` m above the outline's highest cell
+/// (`Settings::outlines_crop_height`) and falling at `crop_angle` degrees
+/// along the horizontal path from the outline (`Settings::outlines_crop_angle`).
+#[cfg(not(target_arch = "wasm32"))]
+async fn crop_outline_domain(
+    outline: &mut RasterGrid,
+    dem: Dem,
+    crop_height: f32,
+    crop_angle: f32,
+    tile_manager: &TileManager,
+) -> Result<Dem, DataProcessorError> {
+    if !(crop_height.is_finite() && crop_height >= 0.0) {
+        return Err(DataProcessorError::DemError(format!(
+            "outlines_crop_height must be a finite height >= 0, got {crop_height}"
+        )));
+    }
+    if !(crop_angle.is_finite() && (0.0..90.0).contains(&crop_angle)) {
+        return Err(DataProcessorError::DemError(format!(
+            "outlines_crop_angle must be an angle in [0, 90) degrees, got {crop_angle}"
+        )));
+    }
+    let Some((_, outline_max)) = dem.get_elevation_extrema(&outline.data) else {
+        return Ok(dem); // no outline cell with an elevation; the NaN check reports it
+    };
+    let line = EnergyLine {
+        top: outline_max + crop_height,
+        slope: crop_angle.to_radians().tan(),
+        cell_size: outline.cell_size as f32,
+    };
+    let Some((x0, y0, x1, y1)) = reachable_box(
+        &dem.data1d,
+        &outline.data,
+        outline.width,
+        outline.height,
+        line,
+    ) else {
+        return Ok(dem);
+    };
+    if (x0, y0, x1, y1) == (0, 0, outline.width, outline.height) {
+        return Ok(dem);
+    }
+    let (width, height) = (outline.width, outline.height);
+    outline.crop(x0, y0, x1, y1)?;
+    debug!(
+        "Cropped the domain from {width} x {height} to {} x {} cells (energy line from {:.1} m at {crop_angle} deg)",
+        outline.width, outline.height, line.top
+    );
+    // The tiles are cached by the first read, so this only reads the cache.
+    Ok(tile_manager.get_dem(&outline.get_bbox()).await?)
+}
+
 pub async fn create_sim_settings_and_dem_from_path(
     file_path: &str,
 ) -> Result<(SimSettings, Dem, Vec<bool>), DataProcessorError> {
@@ -1132,7 +1269,7 @@ pub async fn create_sim_settings_and_dem(
             let padding = settings
                 .outlines_padding
                 .ok_or(DataProcessorError::NoneOutlinesPadding)?;
-            let outline = load_outline(outline_path, padding)?;
+            let mut outline = load_outline(outline_path, padding)?;
             if !outline.data.iter().any(|&v| v) {
                 return Err(DataProcessorError::DemError(format!(
                     "case {}: rasterised outline is empty",
@@ -1140,7 +1277,23 @@ pub async fn create_sim_settings_and_dem(
                 )));
             }
             let tile_manager = TileManager::new("dtm_cache.zarr")?;
-            let dem = tile_manager.get_dem(&outline.get_bbox()).await?;
+            let mut dem = tile_manager.get_dem(&outline.get_bbox()).await?;
+            if settings.outlines_crop_height.is_some() || settings.outlines_crop_angle.is_some() {
+                dem = crop_outline_domain(
+                    &mut outline,
+                    dem,
+                    settings.outlines_crop_height.unwrap_or(0.0),
+                    settings.outlines_crop_angle.unwrap_or(0.0),
+                    &tile_manager,
+                )
+                .await?;
+            }
+            if dem.width != outline.width || dem.height != outline.height {
+                return Err(DataProcessorError::DemError(format!(
+                    "case {}: DEM of {} x {} cells does not match the outline grid of {} x {}",
+                    outline_path, dem.width, dem.height, outline.width, outline.height
+                )));
+            }
 
             if dem.data1d.iter().any(|v: &f32| v.is_nan()) {
                 return Err(DataProcessorError::DemError(format!(
@@ -1148,10 +1301,6 @@ pub async fn create_sim_settings_and_dem(
                     outline_path
                 )));
             }
-
-            // let (_min_elevation, max_elevation) = dem.get_elevation_extrema(&outline.data).unwrap();
-
-            // let dem = dem.mask_above_elevation(max_elevation + 20.0);
 
             (outline.data, dem)
         }
@@ -1381,12 +1530,140 @@ mod tests {
         assert!(result.is_err(), "Should return error for non-existent URL");
     }
 
+    /// 5 x 4 cells, row 0 at the south; the outline is the single cell (1, 1)
+    /// at 100 m. A 130 m ridge (x = 3) separates a 105 m valley in the east,
+    /// and a 140 m crest closes the north row.
+    fn crop_terrain() -> (Vec<f32>, Vec<bool>) {
+        #[rustfmt::skip]
+        let elevation = vec![
+             90.0,  95.0, 110.0, 130.0, 105.0,
+             95.0, 100.0, 110.0, 130.0, 105.0,
+            115.0, 118.0, 125.0, 130.0, 105.0,
+            140.0, 140.0, 140.0, 140.0, 140.0,
+        ];
+        let mut outline = vec![false; 20];
+        outline[6] = true;
+        (elevation, outline)
+    }
+
+    /// A horizontal energy line at `top` (no drop with distance) on 5 m cells.
+    fn flat_line(top: f32) -> EnergyLine {
+        EnergyLine {
+            top,
+            slope: 0.0,
+            cell_size: 5.0,
+        }
+    }
+
+    #[test]
+    fn test_reachable_box_stops_at_the_height_and_at_ridges() {
+        let (elevation, outline) = crop_terrain();
+        // 120 m: the north rows (125 m and above) and the ridge block, so the
+        // lower valley behind the ridge is cut although it is below 120 m.
+        assert_eq!(
+            reachable_box(&elevation, &outline, 5, 4, flat_line(120.0)),
+            Some((0, 0, 3, 3))
+        );
+        // 130 m: across the ridge into the valley; the 140 m row stays out.
+        assert_eq!(
+            reachable_box(&elevation, &outline, 5, 4, flat_line(130.0)),
+            Some((0, 0, 5, 3))
+        );
+        assert_eq!(
+            reachable_box(&elevation, &outline, 5, 4, flat_line(200.0)),
+            Some((0, 0, 5, 4))
+        );
+    }
+
+    #[test]
+    fn test_reachable_box_keeps_outline_cells_and_blocks_nan() {
+        let (mut elevation, mut outline) = crop_terrain();
+        // An outline cell above the height (or without elevation) stays in the
+        // box but does not spread; NaN cells block like high ones.
+        outline[17] = true; // (2, 3) at 140 m
+        elevation[2] = f32::NAN; // (2, 0)
+        assert_eq!(
+            reachable_box(&elevation, &outline, 5, 4, flat_line(120.0)),
+            Some((0, 0, 3, 4))
+        );
+        assert_eq!(
+            reachable_box(&elevation, &[false; 20], 5, 4, flat_line(120.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn test_reachable_box_energy_line_on_a_plane() {
+        // Flat plane at 0 m, outline at x = 0, line from 20 m falling 0.2 m per
+        // metre: it meets the plane after 100 m, i.e. 20 cells of 5 m.
+        let mut outline = vec![false; 30];
+        outline[0] = true;
+        let line = EnergyLine {
+            top: 20.0,
+            slope: 0.2,
+            cell_size: 5.0,
+        };
+        assert_eq!(
+            reachable_box(&[0.0; 30], &outline, 30, 1, line),
+            Some((0, 0, 21, 1))
+        );
+    }
+
+    #[test]
+    fn test_reachable_box_energy_line_counts_diagonal_steps() {
+        // Only the diagonal (k, k) is low: each step is 5 * sqrt(2) m, so the
+        // line from 20 m at 0.2 m/m reaches k = 14 (99 m), not k = 15 (106 m).
+        let n = 20;
+        let mut elevation = vec![1000.0; n * n];
+        for k in 0..n {
+            elevation[k * n + k] = 0.0;
+        }
+        let mut outline = vec![false; n * n];
+        outline[0] = true;
+        let line = EnergyLine {
+            top: 20.0,
+            slope: 0.2,
+            cell_size: 5.0,
+        };
+        assert_eq!(
+            reachable_box(&elevation, &outline, n, n, line),
+            Some((0, 0, 15, 15))
+        );
+    }
+
+    #[test]
+    fn test_reachable_box_energy_line_cuts_the_opposite_slope() {
+        // Outline at 100 m, a valley and the opposite slope. The flat line at
+        // 120 m keeps the whole slope; falling 2.5 m per cell it meets the
+        // slope between x = 7 (95 m below 102.5 m) and x = 8 (105 m above 100 m).
+        let elevation = [
+            100.0, 80.0, 60.0, 40.0, 40.0, 60.0, 80.0, 95.0, 105.0, 110.0,
+        ];
+        let mut outline = [false; 10];
+        outline[0] = true;
+        let falling = EnergyLine {
+            top: 120.0,
+            slope: 0.5,
+            cell_size: 5.0,
+        };
+        assert_eq!(
+            reachable_box(&elevation, &outline, 10, 1, flat_line(120.0)),
+            Some((0, 0, 10, 1))
+        );
+        assert_eq!(
+            reachable_box(&elevation, &outline, 10, 1, falling),
+            Some((0, 0, 8, 1))
+        );
+    }
+
     #[test_log::test]
     fn test_settings_to_json_and_from_json() {
         let settings = Settings {
             output_path: Some(String::from("avalanchers.zarr")),
             outlines_path: Some(String::from("outline.shp")),
             outlines_padding: Some(5.0),
+            outlines_crop_height: Some(20.0),
+            outlines_crop_angle: Some(15.0),
             dem_path: Some(String::from("dem.png")),
             release_areas_path: Some(String::from("release_areas.png")),
             max_steps: Some(100),

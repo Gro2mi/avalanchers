@@ -2,7 +2,7 @@
 
 Runs the AvaFrame avaWog case (data/avaframe/avaWog.png with its release
 texture) with the default flow parameters of the thesis (3D depth-averaged
-DAMPM model, Voellmy mu = 0.2, xi = 2000 m/s^2, CFL 0.9) for an increasing
+DAMPM model, Voellmy mu = 0.2, xi = 2000 m/s^2, CFL 0.8) for an increasing
 number of released particles per release cell, N_ppc = 1, 2, 4, ..., 256.
 There is no analytical reference: the largest N_ppc is run 10 times
 (--reference-runs) and the mean of these runs (peak fields and scalars) is
@@ -22,9 +22,10 @@ Checks (PASS/FAIL, exit code):
   finest run (the fields converge towards the reference),
 - the default N_ppc = 4 reaches IoU >= 0.9 with the reference.
 
-The GPU reductions are not bit-reproducible: the spread of the reference
-runs (each against the mean of the others) gives the noise floor. The
-simulation time t_sim is the time stepping alone (no GPU setup, input loading
+The spread of the reference runs (each against the mean of the others)
+gives the noise floor; on the integer-atomic grid the runs repeat bit for
+bit, so it is zero and the reference runs only add timing samples (float
+atomics are not reproducible). The simulation time t_sim is the time stepping alone (no GPU setup, input loading
 or result read-back), the median of 3 runs per N_ppc (of the reference runs
 for the largest N_ppc); a warm-up run before the sweep is not timed.
 
@@ -62,7 +63,7 @@ SETTINGS = {
     "friction_coefficient": 0.2,
     "drag_coefficient": 2000.0,
     "density": 200.0,
-    "cfl": 0.9,
+    "cfl": 0.8,
     "velocity_threshold": 0.1,
     "enable_particle_interaction": True,
     "particle_placement": "uniform-relaxed",
@@ -217,7 +218,7 @@ def analyse(results, ref, cfg):
 
 def noise_floor(runs, cfg):
     """Leave-one-out spread of the reference runs: every run against the mean
-    of the others. The GPU reductions are not bit-reproducible, so this is the
+    of the others. Float-atomic grids are not bit-reproducible, so this is the
     smallest difference the comparison can resolve."""
     diffs = [
         compare(r, mean_run(runs[:i] + runs[i + 1 :]), cfg) for i, r in enumerate(runs)
@@ -347,8 +348,12 @@ def plot_errors(rows, out_dir, noise=None):
         _ppc_axis(ax, n)
         ax.set_ylabel("difference to the reference")
         ax.grid(which="minor", alpha=0.15)
+        floor = 0.0
         if noise is not None:
             floor = max(noise["l2_pft"], noise["l2_pfv"], 1.0 - noise["iou"])
+        # bit-identical reference runs (integer-atomic grid) have no spread:
+        # no line on the log axis then
+        if floor > 0:
             ax.axhline(floor, color=ts.NEUTRAL, linestyle="--", linewidth=0.8)
             ax.set_ylim(bottom=floor / 2.0)
             ax.text(
@@ -360,8 +365,10 @@ def plot_errors(rows, out_dir, noise=None):
                 fontsize=7,
                 color=ts.NEUTRAL,
             )
-        # above the reference-spread line
-        ax.legend(loc="lower left", bbox_to_anchor=(0.0, 0.17))
+            # above the reference-spread line
+            ax.legend(loc="lower left", bbox_to_anchor=(0.0, 0.17))
+        else:
+            ax.legend(loc="lower left")
         ts.panel_label(ax, "a", loc=(0.88, 0.97))
 
         ax = axes[1]

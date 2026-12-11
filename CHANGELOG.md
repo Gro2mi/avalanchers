@@ -5,6 +5,20 @@ All notable changes to this project might be documented in this file.
 ## [Unreleased]
 
 ### Added
+- `outlines_crop_height` setting (CLI `--outlines-crop-height`): crops the domain padded around an
+  outline (`outlines_padding`) to the smallest rectangle that holds the outline and every cell
+  reachable from it through 8-connected cells at most this many metres above the outline's highest
+  cell. Cells without elevation block. The cut-off cells, mostly terrain above the release, cannot
+  be reached by the flow and only cost time, so a larger padding can be used where the flow runs
+  out. The DEM is read again from the tile cache for the cropped window, and the NaN check
+  (missing swissALTI3D coverage) applies to it, so gaps in the cut-off terrain no longer fail a
+  case. Unset (default), the whole padded domain is kept, as before.
+- `outlines_crop_angle` setting (CLI `--outlines-crop-angle`, degrees): turns the crop into an
+  energy line. The allowed height starts `outlines_crop_height` above the outline's highest cell
+  and falls by `tan(angle)` per metre of the shortest horizontal 8-connected path from the outline,
+  so opposite slopes and long valleys the flow cannot reach are cut as well. The 8-connected path
+  is up to 8 % longer than a straight line, so the line falls up to 8 % faster. Either setting
+  enables the crop; an unset one counts as 0.
 - Background saves: `PySimulation.save_in_background(path, label)` (Rust
   `Simulation::save_labeled_in_background`) reads the results from the GPU and returns, so the next
   run can start while the store is written. It returns a `PyPendingSave` with `store`, `site` and
@@ -133,6 +147,10 @@ All notable changes to this project might be documented in this file.
   changed with `update_settings` affect run again.
 
 ### Changed
+- Default `cfl` is 0.8 (was 0.9). On avaWog (`verification/run_cfl_convergence_test.py`) both
+  take about the same number of steps (1780 against 1776), and 0.8 lies slightly closer to the
+  CFL 0.05 reference (IoU 0.773 against 0.766). Also in `settings.json`, the Python defaults, the
+  frontend slider and `live_sim`. The no-new-cells stopping window is 81 steps by default (was 72).
 - Fewer and cheaper passes per step of the DAMPM global model on the integer-atomic grid, with
   bit-identical results. Benchmark 2 (1000 runs) on an RTX 2080 takes 18.0 instead of about 20 s
   (about -13 % batch time in alternating A/B runs, from the four changes below):
@@ -225,6 +243,16 @@ All notable changes to this project might be documented in this file.
   release areas nor seeds particles again.
 
 ### Fixed
+- The no-new-cells stop criterion works at every CFL number. The CPU sized its rolling window with
+  Rust's `round` (half away from zero), and the GPU computed the length again with WGSL's `round`
+  (half to even). Where `no_new_cells_travel / cfl` falls on a half (65 / 0.4 = 162.5), the GPU
+  read the running sum from a step slot, and the u32 sum underflowed. The run then ended far too
+  early (avaWog at CFL 0.4 with active tiles: step 887, still at 34 m/s) or was never ended by the
+  criterion (without active tiles: 3578 steps until rest). The CPU now passes the window length in
+  `SimInfo::no_new_cells_window` (the former `_pad0`), and the GPU no longer computes it. The
+  CFL 0.4 run now stops by the criterion after 3279 steps with active tiles or without
+  (`verification/run_cfl_convergence_test.py` no longer switches them off). The other CFL numbers
+  stop at the same step as before.
 - Repeated runs of every model on the integer-atomic grid give identical results again
   (`tests/determinism.rs`), which changes results slightly (benchmark 2: mean peak thickness
   difference 0.0016 m, reached cells -0.003 %):

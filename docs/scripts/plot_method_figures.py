@@ -585,7 +585,9 @@ def figure_arc(out_dir):
         )
         # dimension lines of the two tangential lengths, below the tangent
         dimension(ax, r0, straight, offset=-0.3 * n)
-        label(ax, 0.5 * (r0 + straight) - 0.42 * n, r"$\ell_p$", ha="right", va="top")
+        # above its own line (between it and the straight step), so it does
+        # not sit next to the dimension line of the arc's tangential part
+        label(ax, 0.5 * (r0 + straight) - 0.17 * n, r"$\ell_p$")
         dimension(ax, r0, corner, offset=-0.62 * n, color=colors["step"])
         label(
             ax,

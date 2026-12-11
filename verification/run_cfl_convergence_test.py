@@ -23,10 +23,11 @@ Checks (PASS/FAIL, exit code):
   stepping at every CFL),
 - the L2 errors of the largest CFL are larger than those of the second
   smallest CFL (the fields converge towards the reference),
-- the default CFL = 0.9 reaches IoU >= 0.9 with the reference.
+- the default CFL = 0.8 reaches IoU >= 0.9 with the reference.
 
-The GPU reductions are not bit-reproducible: the spread of the reference
-runs (each against the mean of the others) gives the noise floor. The
+The spread of the reference runs (each against the mean of the others)
+gives the noise floor; on the integer-atomic grid the runs repeat bit for
+bit, so it is zero and the reference runs only add timing samples. The
 simulation time t_sim is the time stepping alone (no GPU setup, input loading
 or result read-back), the median of 3 runs per CFL (of the reference runs for
 the smallest CFL); a warm-up run before the sweep is not timed. max_steps is
@@ -76,9 +77,9 @@ CFL_CFG = {
     "cfl": (0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 0.9),
     "quick_cfl": (0.1, 0.3, 0.9),
     "affected_threshold": 0.1,  # m, peak flow thickness of the affected area
-    "default_cfl": 0.9,  # thesis default (Table tab:flow-parameters)
+    "default_cfl": 0.8,  # thesis default (Table tab:flow-parameters)
     "min_iou_default": 0.9,
-    "footprint_cfl": (0.9, 0.4, 0.1),  # outlines drawn next to the reference
+    "footprint_cfl": (0.8, 0.4, 0.1),  # outlines drawn next to the reference
     "max_steps_at_default": 20000,  # scaled with default_cfl / CFL
     "batch_steps": 500,
     "reference_runs": 10,  # runs of the smallest CFL, averaged
@@ -233,7 +234,7 @@ def analyse(results, ref, cfg):
 
 def noise_floor(runs, cfg):
     """Leave-one-out spread of the reference runs: every run against the mean
-    of the others. The GPU reductions are not bit-reproducible, so this is the
+    of the others. Float-atomic grids are not bit-reproducible, so this is the
     smallest difference the comparison can resolve."""
     diffs = [
         compare(r, mean_run(runs[:i] + runs[i + 1 :]), cfg) for i, r in enumerate(runs)
@@ -311,14 +312,22 @@ def write_tex(rows, path):
 
 
 def _cfl_axis(ax, c):
-    """log CFL axis with every sweep value as a tick."""
+    """log CFL axis with every sweep value as a tick; a label that would
+    overlap the one before it (0.9 next to 0.8) stays empty."""
     from matplotlib.ticker import FixedFormatter, FixedLocator, NullLocator
 
+    labels, last = [], None
+    for v in sorted(c):
+        if last is not None and abs(np.log10(v / last)) < 0.08:
+            labels.append("")
+        else:
+            labels.append(f"{v:g}")
+            last = v
     ax.set_xscale("log")
-    ax.xaxis.set_major_locator(FixedLocator(c))
-    ax.xaxis.set_major_formatter(FixedFormatter([f"{v:g}" for v in c]))
+    ax.xaxis.set_major_locator(FixedLocator(sorted(c)))
+    ax.xaxis.set_major_formatter(FixedFormatter(labels))
     ax.xaxis.set_minor_locator(NullLocator())
-    ax.set_xlabel("CFL")
+    ax.set_xlabel(r"$C_{\mathrm{CFL}}$")
 
 
 def plot_errors(rows, out_dir, noise=None):
@@ -359,7 +368,7 @@ def plot_errors(rows, out_dir, noise=None):
         # first-order slope of the time integration, anchored at the largest
         # CFL (first row)
         guide = rows[0]["l2_pft"] * c / c[0]
-        ax.plot(c, guide, ":", color=ts.NEUTRAL, label=r"$\propto \mathrm{CFL}$")
+        ax.plot(c, guide, ":", color=ts.NEUTRAL, label=r"$\propto C_{\mathrm{CFL}}$")
         ax.set_yscale("log")
         _cfl_axis(ax, c_all)
         ax.set_ylabel("difference to the reference")
@@ -458,7 +467,7 @@ def plot_runtime(rows, out_dir):
             t_sim[-1] * c[-1] / c,
             ":",
             color=ts.NEUTRAL,
-            label=r"$\propto \mathrm{CFL}^{-1}$",
+            label=r"$\propto C_{\mathrm{CFL}}^{-1}$",
         )
         ax.set_yscale("log")
         _cfl_axis(ax, np.sort(c))
@@ -514,7 +523,9 @@ def plot_footprints(results, out_dir, threshold, which):
                 colors=[color],
                 linewidths=lw,
             )
-            label = rf"CFL $= {r['cfl']:g}$" + (" (reference)" if r is ref else "")
+            label = rf"$C_{{\mathrm{{CFL}}}} = {r['cfl']:g}$" + (
+                " (reference)" if r is ref else ""
+            )
             handles.append(Line2D([], [], color=color, linewidth=lw, label=label))
         ax.contour(
             x,

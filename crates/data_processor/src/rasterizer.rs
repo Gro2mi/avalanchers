@@ -243,6 +243,32 @@ impl RasterGrid {
         Ok(())
     }
 
+    /// Keeps only the cells `x0..x1` (easting) and `y0..y1` (northing, row 0
+    /// at the origin) and moves the origin to the new lower left corner.
+    pub fn crop(
+        &mut self,
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+    ) -> Result<(), RasterizerError> {
+        if x0 >= x1 || y0 >= y1 || x1 > self.width || y1 > self.height {
+            return Err(RasterizerError::RasterGridIsEmpty);
+        }
+        let new_width = x1 - x0;
+        let mut new_data = Vec::with_capacity(new_width * (y1 - y0));
+        for y in y0..y1 {
+            let start = self.get_index(x0, y);
+            new_data.extend_from_slice(&self.data[start..start + new_width]);
+        }
+        self.origin_x += x0 as f64 * self.cell_size;
+        self.origin_y += y0 as f64 * self.cell_size;
+        self.width = new_width;
+        self.height = y1 - y0;
+        self.data = new_data;
+        Ok(())
+    }
+
     pub fn print(&self) {
         println!(
             "Grid: {}x{} cells, {}x{} m, {} m² avalanche area",
@@ -572,6 +598,27 @@ mod tests {
                 false, false, false, false,
             ]
         );
+    }
+
+    #[test]
+    fn test_crop_keeps_cells_and_moves_origin() {
+        let poly = create_square_poly(2.0, 2.0, 6.0, 6.0);
+        let mut grid = RasterGrid::from_polygon(&poly, 2.0);
+        grid.add_padding(4.0).unwrap(); // 6x6 cells from (-2, -2), outline at x, y = 2..4
+
+        grid.crop(1, 2, 5, 4).unwrap();
+
+        assert_eq!((grid.width, grid.height), (4, 2));
+        assert_eq!((grid.origin_x, grid.origin_y), (0.0, 2.0));
+        assert_eq!(
+            grid.data,
+            vec![false, true, true, false, false, true, true, false]
+        );
+        let bbox = grid.get_bbox();
+        assert_eq!((bbox.min_easting, bbox.max_easting), (0, 8));
+        assert_eq!((bbox.min_northing, bbox.max_northing), (2, 6));
+        assert!(grid.crop(0, 0, 5, 1).is_err());
+        assert!(grid.crop(1, 0, 1, 1).is_err());
     }
 
     #[test]

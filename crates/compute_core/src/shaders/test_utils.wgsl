@@ -77,7 +77,10 @@ struct SimInfo {
     mass_scale: f32,
     momentum_scale: f32,
     previous_mass_scale: f32,
-    _pad0: u32,
+    // length in steps of the no-new-cells rolling window, set by the CPU
+    // (SimSettings::no_new_cells_window), which also sizes the buffer:
+    // travel / cfl on the GPU may round the other way on a tie
+    no_new_cells_window: u32,
     _pad1: u32,
 };
 

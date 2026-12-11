@@ -95,6 +95,14 @@ struct Args {
     outlines_path: Option<String>,
     #[arg(long)]
     outlines_padding: Option<f32>,
+    /// Crop the padded outline domain to the cells reachable at most this many
+    /// metres above the outline's highest cell.
+    #[arg(long, value_name = "M")]
+    outlines_crop_height: Option<f32>,
+    /// Let the crop height fall by tan(angle) per metre of horizontal path
+    /// from the outline (an energy line, in degrees).
+    #[arg(long, value_name = "DEG")]
+    outlines_crop_angle: Option<f32>,
     #[arg(long)]
     dem_path: Option<String>,
     #[arg(long)]
@@ -299,6 +307,12 @@ impl Args {
         }
         if let Some(value) = self.outlines_padding {
             settings.outlines_padding = Some(value);
+        }
+        if let Some(value) = self.outlines_crop_height {
+            settings.outlines_crop_height = Some(value);
+        }
+        if let Some(value) = self.outlines_crop_angle {
+            settings.outlines_crop_angle = Some(value);
         }
         if let Some(value) = self.dem_path.clone() {
             settings.dem_path = Some(value);
@@ -933,6 +947,8 @@ mod tests {
             enable_curvature: Some(true),
             outlines_path: None,
             outlines_padding: None,
+            outlines_crop_height: None,
+            outlines_crop_angle: None,
             dem_path: None,
             release_areas_path: None,
             output_path: None,
