@@ -255,7 +255,12 @@ pub struct SimInfo {
     pub momentum_scale: f32,
     /// [`Self::mass_scale`] of the step before (MPMDAC's mass snapshot).
     pub previous_mass_scale: f32,
-    pub _pad0: u32,
+    /// Length in steps of the no-new-cells rolling window,
+    /// [`settings::SimSettings::no_new_cells_window`]. Set once by the CPU,
+    /// which also sizes the window buffer: the GPU's own travel / cfl can
+    /// round the other way on a tie (65 / 0.4 = 162.5) and then reads the
+    /// running sum from a step slot.
+    pub no_new_cells_window: u32,
     pub _pad1: u32,
 }
 
@@ -280,7 +285,7 @@ impl Default for SimInfo {
             mass_scale: 1.0,
             momentum_scale: 1.0,
             previous_mass_scale: 1.0,
-            _pad0: 0,
+            no_new_cells_window: 0,
             _pad1: 0,
         }
     }
@@ -2362,6 +2367,7 @@ impl ComputeOrchestrator {
         let sim_info = SimInfo {
             timestep: 0,
             number_particles: number_release_particles,
+            no_new_cells_window: sim_settings.no_new_cells_window(),
             mass_scale: self.initial_mass_scale,
             previous_mass_scale: self.initial_mass_scale,
             // the release starts at rest: the smallest momentum range (the

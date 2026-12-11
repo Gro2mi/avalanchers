@@ -133,6 +133,10 @@ All notable changes to this project might be documented in this file.
   changed with `update_settings` affect run again.
 
 ### Changed
+- Default `cfl` is 0.8 (was 0.9). On avaWog (`verification/run_cfl_convergence_test.py`) both
+  take about the same number of steps (1780 against 1776), and 0.8 lies slightly closer to the
+  CFL 0.05 reference (IoU 0.773 against 0.766). Also in `settings.json`, the Python defaults, the
+  frontend slider and `live_sim`. The no-new-cells stopping window is 81 steps by default (was 72).
 - Fewer and cheaper passes per step of the DAMPM global model on the integer-atomic grid, with
   bit-identical results. Benchmark 2 (1000 runs) on an RTX 2080 takes 18.0 instead of about 20 s
   (about -13 % batch time in alternating A/B runs, from the four changes below):
@@ -225,6 +229,16 @@ All notable changes to this project might be documented in this file.
   release areas nor seeds particles again.
 
 ### Fixed
+- The no-new-cells stop criterion works at every CFL number. The CPU sized its rolling window with
+  Rust's `round` (half away from zero), and the GPU computed the length again with WGSL's `round`
+  (half to even). Where `no_new_cells_travel / cfl` falls on a half (65 / 0.4 = 162.5), the GPU
+  read the running sum from a step slot, and the u32 sum underflowed. The run then ended far too
+  early (avaWog at CFL 0.4 with active tiles: step 887, still at 34 m/s) or was never ended by the
+  criterion (without active tiles: 3578 steps until rest). The CPU now passes the window length in
+  `SimInfo::no_new_cells_window` (the former `_pad0`), and the GPU no longer computes it. The
+  CFL 0.4 run now stops by the criterion after 3279 steps with active tiles or without
+  (`verification/run_cfl_convergence_test.py` no longer switches them off). The other CFL numbers
+  stop at the same step as before.
 - Repeated runs of every model on the integer-atomic grid give identical results again
   (`tests/determinism.rs`), which changes results slightly (benchmark 2: mean peak thickness
   difference 0.0016 m, reached cells -0.003 %):

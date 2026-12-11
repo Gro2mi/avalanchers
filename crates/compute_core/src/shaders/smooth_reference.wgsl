@@ -240,14 +240,6 @@ fn gully_walls_enabled() -> bool {
     return sim_settings.reference_surface_length >= sim_settings.cell_size;
 }
 
-// length in steps of the no-new-cells rolling window: the fastest material
-// moves at most cfl cells per step, so round(travel / cfl) steps cover the same
-// front travel at any cfl; at least 10 steps. The rolling window buffer holds
-// one slot per step plus the running sum at index no_new_cells_window().
-fn no_new_cells_window() -> u32 {
-    return max(10u, u32(round(max(sim_settings.no_new_cells_travel, 0.0) / sim_settings.cfl)));
-}
-
 // max_time 0 runs without an end time; must match SimSettings::max_time_enabled
 fn max_time_enabled() -> bool {
     return sim_settings.max_time > 0.0;

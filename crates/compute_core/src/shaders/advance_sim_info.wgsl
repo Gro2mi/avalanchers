@@ -58,7 +58,7 @@ fn advance_sim_info() {
     // holds the running sum of every slot except the current step's, which the
     // grid shaders fill during this step.
     if no_new_cells_enabled() {
-        let window = no_new_cells_window();
+        let window = sim_info.no_new_cells_window;
         let sum_new_cells = new_cells_rolling_window[window]
             + new_cells_rolling_window[sim_info.timestep % window];
         if sum_new_cells < 4u {

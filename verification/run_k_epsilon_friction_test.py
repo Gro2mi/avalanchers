@@ -56,7 +56,7 @@ SETTINGS = {
     # The grid update pushes with gravity, u* = u + dt g sin(theta), and then
     # applies the friction of u*, so the steady state of the scheme has
     # a_f(u*) = g sin(theta): the stored speed lags the ODE by dt g sin(theta)
-    # (first order in dt). At the default CFL of 0.9 that is 2.5-7 % here
+    # (first order in dt). At CFL 0.9 that is 2.5-7 % here
     # (dt 0.15-0.3 s); a small CFL makes the friction law itself visible.
     "cfl": 0.1,
     "max_steps": 200000,

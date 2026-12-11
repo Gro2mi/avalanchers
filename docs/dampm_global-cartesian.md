@@ -395,7 +395,7 @@ The simulation ends at the step limit or when
 | $\alpha_c$         | k-ε share of the Coulomb work producing $k$             | 0          |
 | $L_{\text{ref}}$   | Smoothing length of the reference surface               | 0 m (off)  |
 | $N_{\text{ppc}}$   | Particles per release cell                              | 4          |
-| $C_{\text{CFL}}$   | CFL number                                              | 0.9        |
+| $C_{\text{CFL}}$   | CFL number                                              | 0.8        |
 | $v_{\text{th}}$    | Resting speed threshold                                 | 0.1 m/s    |
 | $L_w$              | Front travel of the stopping window, in cells           | 65         |
 | $\epsilon_M$       | Momentum fraction of the optional stopping condition    | 0 (off)    |

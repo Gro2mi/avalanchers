@@ -572,7 +572,11 @@ impl SimSettings {
         QUANTIZATION_I32_RANGE / (self.max_node_mass() * MAX_FLOW_VELOCITY)
     }
 
-    /// Length in steps of the no-new-cells rolling window, see sim_settings.wgsl.
+    /// Length in steps of the no-new-cells rolling window: the fastest
+    /// material moves at most cfl cells per step, so round(travel / cfl) steps
+    /// cover the same front travel at any cfl; at least 10 steps. The GPU
+    /// reads it from [`crate::SimInfo::no_new_cells_window`] and never
+    /// computes it itself.
     pub fn no_new_cells_window(&self) -> u32 {
         ((self.no_new_cells_travel.max(0.0) / self.cfl).round() as u32).max(10)
     }
@@ -807,7 +811,7 @@ impl SimSettings {
             internal_friction_angle: 40.0,
             basal_friction_angle: 25.0,
 
-            cfl: 0.9,
+            cfl: 0.8,
             cell_size: 1.0,
             velocity_threshold: 0.1,
             roughness_threshold: 0.01,
@@ -1831,7 +1835,7 @@ pub struct Settings {
     pub momentum_stop_fraction: Option<f32>,
     /// The simulation stops when fewer than 4 cells were newly reached within
     /// the steps the fastest material needs to travel this many cells,
-    /// round(travel / cfl) and at least 10 (default 65 cells, 72 steps at CFL 0.9).
+    /// round(travel / cfl) and at least 10 (default 65 cells, 81 steps at CFL 0.8).
     /// 0 or a negative value disables the criterion.
     pub no_new_cells_travel: Option<f32>,
     /// Simulated time (s) at which the run ends, with the last time step
@@ -1998,7 +2002,11 @@ mod tests {
     #[test]
     fn no_new_cells_window_covers_constant_front_travel() {
         let mut settings = SimSettings::new();
-        assert_eq!(settings.no_new_cells_window(), 72);
+        assert_eq!(settings.no_new_cells_window(), 81);
+        // 65 / 0.4 = 162.5 exactly in f32: half away from zero. The GPU reads
+        // this length from SimInfo, as its round() takes half to even.
+        settings.cfl = 0.4;
+        assert_eq!(settings.no_new_cells_window(), 163);
         settings.cfl = 0.05;
         assert_eq!(settings.no_new_cells_window(), 1300);
         settings.no_new_cells_travel = 1.0;
@@ -2079,7 +2087,7 @@ mod tests {
         assert_eq!(settings.release_thickness_override(), None);
         assert_eq!(settings.friction_coefficient, 0.2);
         assert_eq!(settings.drag_coefficient, 2000.0);
-        assert_eq!(settings.cfl, 0.9);
+        assert_eq!(settings.cfl, 0.8);
         assert_eq!(settings.cell_size, 1.0);
         assert_eq!(settings.min_slope_angle, 28.0);
         assert_eq!(settings.max_slope_angle, 60.0);
