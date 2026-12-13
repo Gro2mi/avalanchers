@@ -4,6 +4,8 @@ All notable changes to this project might be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-13
+
 ### Added
 - `outlines_crop_margin` setting (CLI `--outlines-crop-margin`, metres): the outline crop keeps at
   least this distance around the outline's bounding box. The energy line cuts the terrain above
