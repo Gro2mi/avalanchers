@@ -1193,19 +1193,59 @@ fn reachable_box(
     Some((x0, y0, x1, y1))
 }
 
+/// Cells the outline crop keeps around the outline's bounding box when
+/// `Settings::outlines_crop_margin` is unset: two more than the two border
+/// cells where particles are stopped.
+#[cfg(not(target_arch = "wasm32"))]
+const DEFAULT_CROP_MARGIN_CELLS: f32 = 5.0;
+
+/// Cell box `(x0, y0, x1, y1)` (end exclusive) of the outline cells, widened
+/// by `margin` cells on every side and clamped to the grid. `None` for an
+/// empty outline.
+#[cfg(not(target_arch = "wasm32"))]
+fn outline_margin_box(
+    outline: &[bool],
+    width: usize,
+    height: usize,
+    margin: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    let (mut x0, mut y0, mut x1, mut y1) = (width, height, 0, 0);
+    for i in (0..width * height).filter(|&i| outline[i]) {
+        let (x, y) = (i % width, i / width);
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x + 1);
+        y1 = y1.max(y + 1);
+    }
+    if x1 == 0 {
+        return None;
+    }
+    Some((
+        x0.saturating_sub(margin),
+        y0.saturating_sub(margin),
+        (x1 + margin).min(width),
+        (y1 + margin).min(height),
+    ))
+}
+
 /// Crops the padded `outline` grid (and returns its DEM) to the cells the
 /// flow can reach: those connected to the outline that lie below an energy
 /// line starting `crop_height` m above the outline's highest cell
 /// (`Settings::outlines_crop_height`) and falling at `crop_angle` degrees
 /// along the horizontal path from the outline (`Settings::outlines_crop_angle`).
+/// The crop keeps at least `crop_margin` m around the outline's bounding box
+/// (`Settings::outlines_crop_margin`), by default `DEFAULT_CROP_MARGIN_CELLS`
+/// cells.
 #[cfg(not(target_arch = "wasm32"))]
 async fn crop_outline_domain(
     outline: &mut RasterGrid,
     dem: Dem,
     crop_height: f32,
     crop_angle: f32,
+    crop_margin: Option<f32>,
     tile_manager: &TileManager,
 ) -> Result<Dem, DataProcessorError> {
+    let crop_margin = crop_margin.unwrap_or(DEFAULT_CROP_MARGIN_CELLS * outline.cell_size as f32);
     if !(crop_height.is_finite() && crop_height >= 0.0) {
         return Err(DataProcessorError::DemError(format!(
             "outlines_crop_height must be a finite height >= 0, got {crop_height}"
@@ -1216,6 +1256,11 @@ async fn crop_outline_domain(
             "outlines_crop_angle must be an angle in [0, 90) degrees, got {crop_angle}"
         )));
     }
+    if !(crop_margin.is_finite() && crop_margin >= 0.0) {
+        return Err(DataProcessorError::DemError(format!(
+            "outlines_crop_margin must be a finite distance >= 0, got {crop_margin}"
+        )));
+    }
     let Some((_, outline_max)) = dem.get_elevation_extrema(&outline.data) else {
         return Ok(dem); // no outline cell with an elevation; the NaN check reports it
     };
@@ -1224,7 +1269,7 @@ async fn crop_outline_domain(
         slope: crop_angle.to_radians().tan(),
         cell_size: outline.cell_size as f32,
     };
-    let Some((x0, y0, x1, y1)) = reachable_box(
+    let Some(reachable) = reachable_box(
         &dem.data1d,
         &outline.data,
         outline.width,
@@ -1233,6 +1278,17 @@ async fn crop_outline_domain(
     ) else {
         return Ok(dem);
     };
+    let margin_cells = (crop_margin / line.cell_size).ceil() as usize;
+    let (x0, y0, x1, y1) =
+        match outline_margin_box(&outline.data, outline.width, outline.height, margin_cells) {
+            Some((mx0, my0, mx1, my1)) => (
+                reachable.0.min(mx0),
+                reachable.1.min(my0),
+                reachable.2.max(mx1),
+                reachable.3.max(my1),
+            ),
+            None => reachable,
+        };
     if (x0, y0, x1, y1) == (0, 0, outline.width, outline.height) {
         return Ok(dem);
     }
@@ -1284,6 +1340,7 @@ pub async fn create_sim_settings_and_dem(
                     dem,
                     settings.outlines_crop_height.unwrap_or(0.0),
                     settings.outlines_crop_angle.unwrap_or(0.0),
+                    settings.outlines_crop_margin,
                     &tile_manager,
                 )
                 .await?;
@@ -1656,6 +1713,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_outline_margin_box_widens_and_clamps() {
+        // Outline cells (3, 1) and (4, 2) on a 10 x 4 grid.
+        let mut outline = vec![false; 40];
+        outline[13] = true;
+        outline[24] = true;
+        assert_eq!(outline_margin_box(&outline, 10, 4, 0), Some((3, 1, 5, 3)));
+        assert_eq!(outline_margin_box(&outline, 10, 4, 2), Some((1, 0, 7, 4)));
+        assert_eq!(outline_margin_box(&outline, 10, 4, 50), Some((0, 0, 10, 4)));
+        assert_eq!(outline_margin_box(&[false; 40], 10, 4, 2), None);
+    }
+
     #[test_log::test]
     fn test_settings_to_json_and_from_json() {
         let settings = Settings {
@@ -1664,6 +1733,7 @@ mod tests {
             outlines_padding: Some(5.0),
             outlines_crop_height: Some(20.0),
             outlines_crop_angle: Some(15.0),
+            outlines_crop_margin: Some(25.0),
             dem_path: Some(String::from("dem.png")),
             release_areas_path: Some(String::from("release_areas.png")),
             max_steps: Some(100),

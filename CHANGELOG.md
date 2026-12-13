@@ -4,6 +4,15 @@ All notable changes to this project might be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `outlines_crop_margin` setting (CLI `--outlines-crop-margin`, metres): the outline crop keeps at
+  least this distance around the outline's bounding box. The energy line cuts the terrain above
+  the release, so the crop could end right at the outline's top row; the release cells then lay
+  within the two border cells where particles are stopped, and the run counted as leaving the
+  domain whatever the friction. Only applies with the crop. Unset, the margin is 5 cells (25 m on
+  the 5 m outline grid), so crops set up with 0.4.2 can come out larger than before; set it to 0
+  for the 0.4.2 crop.
+
 ## [0.4.2] - 2026-12-11
 
 ### Added

@@ -1729,6 +1729,12 @@ pub struct Settings {
     /// straight line, so the line falls up to 8 % faster than the angle says.
     /// Either setting enables the crop; an unset one counts as 0.
     pub outlines_crop_angle: Option<f32>,
+    /// Smallest distance (m) the crop keeps around the outline's bounding
+    /// box, so terrain above the release that the energy line cuts still
+    /// leaves the release cells clear of the domain border, where particles
+    /// are stopped. Only applies with the crop; unset: 5 cells (25 m on the
+    /// 5 m outline grid).
+    pub outlines_crop_margin: Option<f32>,
     pub dem_path: Option<String>,
     pub release_areas_path: Option<String>,
     pub output_path: Option<String>,
@@ -2180,6 +2186,7 @@ mod tests {
             outlines_padding: Some(10.0),
             outlines_crop_height: Some(20.0),
             outlines_crop_angle: Some(15.0),
+            outlines_crop_margin: Some(30.0),
             max_steps: Some(42),
             sim_model: Some(SimModel::Curvilinear),
             friction_model: Some(FrictionModel::VoellmyMinShear),

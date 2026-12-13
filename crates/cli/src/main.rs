@@ -103,6 +103,10 @@ struct Args {
     /// from the outline (an energy line, in degrees).
     #[arg(long, value_name = "DEG")]
     outlines_crop_angle: Option<f32>,
+    /// Keep at least this many metres around the outline's bounding box when
+    /// cropping (default: 4 cells).
+    #[arg(long, value_name = "M")]
+    outlines_crop_margin: Option<f32>,
     #[arg(long)]
     dem_path: Option<String>,
     #[arg(long)]
@@ -313,6 +317,9 @@ impl Args {
         }
         if let Some(value) = self.outlines_crop_angle {
             settings.outlines_crop_angle = Some(value);
+        }
+        if let Some(value) = self.outlines_crop_margin {
+            settings.outlines_crop_margin = Some(value);
         }
         if let Some(value) = self.dem_path.clone() {
             settings.dem_path = Some(value);
@@ -949,6 +956,7 @@ mod tests {
             outlines_padding: None,
             outlines_crop_height: None,
             outlines_crop_angle: None,
+            outlines_crop_margin: None,
             dem_path: None,
             release_areas_path: None,
             output_path: None,
