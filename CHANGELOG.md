@@ -4,6 +4,31 @@ All notable changes to this project might be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `particle_seed` setting (CLI `--particle-seed`, default 42): seed of the random particle
+  positions in the release cells, until now fixed to 42 in the seeding shader. The default gives
+  the same particles, results and result hashes as before. Changing it seeds the particles again
+  on `restore_initial_state`. `verification/run_placement_noise_test.py` runs avaWog with ten
+  seeds to measure the run-to-run noise of the particle placement.
+- Voellmy verification test (`verification/run_voellmy_test.py`, also `voellmy` in
+  `run_all_tests.py`): a slab of uniform thickness slides down a 30° plane with the pressure term
+  off, and the speed and travel of its core are compared with the block solution
+  u(t) = u_inf tanh(A t / u_inf). It runs three combinations of xi and h (two with the same xi h)
+  and a CFL sweep. At CFL 0.8 the core is 2.6 to 4.8 % slower at 15 s, because the friction step
+  evaluates the drag at the predictor speed, which settles near u_inf - dt g sin(theta). The
+  error falls to 0.3 % at CFL 0.2.
+- `verification/run_cfl_convergence_test.py` uses CFL 0.2 as reference (was 0.05) and lists the
+  runs at CFL 0.1 and 0.05 below it (`--finer-cfl`), since the results drift rather than converge
+  for smaller steps. The table and CSV gain the size of the affected area.
+
+### Fixed
+- The no-new-cells stop criterion counted the newly reached cells with a non-atomic
+  read-modify-write in the grid physics shaders, so concurrent increments were lost. When the
+  count in the window was near the threshold of 4, runs stopped one step early at random, and
+  repeated runs on the integer grid did not always match (e.g. calibration avalanche 16894: 5 of 40
+  runs stopped at step 823 instead of 824). The count now uses `atomicAdd`. Results of runs that
+  ended through this criterion can change by the extra steps.
+
 ## [0.4.3] - 2026-12-13
 
 ### Added

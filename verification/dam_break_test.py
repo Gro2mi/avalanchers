@@ -829,7 +829,7 @@ def _thesis_dam_profiles(ts, frame, dam, samples, cfg, idx):
     axes[0].set_ylabel(r"$h$ (m)")
     axes[1].set_ylabel(r"$\Vert\mathbf{u}\Vert$ (m s$^{-1}$)")
     axes[2].set_ylabel(r"$h\,\Vert\mathbf{u}\Vert$ (m$^2$ s$^{-1}$)")
-    axes[2].set_xlabel(r"along-slope distance from the dam front $s$ (m)")
+    axes[2].set_xlabel(r"along-slope distance from the dam front (m)")
     for label, ax in zip("abc", axes):
         ax.set_ylim(bottom=0.0)
         ts.panel_label(ax, label, loc=(0.015, 0.93))
@@ -840,7 +840,7 @@ def _thesis_dam_profiles(ts, frame, dam, samples, cfg, idx):
         color=ts.NEUTRAL,
         linestyle=":",
         linewidth=0.9,
-        label=r"error domain start $s_\mathrm{m}(t)$",
+        label=r"error domain start $x_\mathrm{m}(t)$",
     )
     extra = ts.style_handles() + [initial, mid]
     fig.legend(
@@ -957,7 +957,7 @@ def _thesis_dam_map(ts, dem, header, frame, dam, samples, cfg, i_t):
     ax.set_ylim(q_lo, q_hi)
     ax.set_aspect("equal")
     ax.grid(False)
-    ax.set_xlabel(r"along-slope distance from the dam front $s$ (m)")
+    ax.set_xlabel(r"along-slope distance from the dam front (m)")
     ax.set_ylabel(r"cross-slope distance (m)")
     ax.set_title(rf"$t = {_time_label(t)}$ s")
     fig.colorbar(im, ax=ax, shrink=0.85, pad=0.01, label=r"$h$ (m)")

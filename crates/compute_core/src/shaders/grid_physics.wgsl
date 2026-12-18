@@ -8,7 +8,7 @@
 @group(0) @binding(6) var<storage, read_write> grad_h_buffer: array<vec2f>;
 @group(0) @binding(7) var<storage, read_write> peak_flow_thickness: array<f32>;
 @group(0) @binding(8) var<storage, read_write> atomic_values: AtomicValues;
-@group(0) @binding(9) var<storage, read_write> new_cells_rolling_window: array<u32>;
+@group(0) @binding(9) var<storage, read_write> new_cells_rolling_window: array<atomic<u32>>; // atomic: many cells count into one slot per step
 @group(0) @binding(10) var<storage, read_write> velocity_buffer: array<vec2f>;
 
 @compute @workgroup_size(WG_SIZE_2D, WG_SIZE_2D, 1)
@@ -23,7 +23,7 @@ fn grid_physics(@builtin(global_invocation_id) id: vec3u) {
     let use_particle_interaction: bool = (sim_settings.flags & (1u << 1u)) != 0u;
     if !use_particle_interaction {
         if no_new_cells_enabled() {
-            new_cells_rolling_window[sim_info.timestep % sim_info.no_new_cells_window] = new_cells_rolling_window[sim_info.timestep % sim_info.no_new_cells_window] + 1u; // update new cell count for diagnostics
+            atomicAdd(&new_cells_rolling_window[sim_info.timestep % sim_info.no_new_cells_window], 1u); // update new cell count for diagnostics
         }
         return;
     }
@@ -48,7 +48,7 @@ fn grid_physics(@builtin(global_invocation_id) id: vec3u) {
     if h > sim_settings.peak_flow_thickness_threshold && h > peak_flow_thickness[idx] {
         // new cell reached
         if no_new_cells_enabled() {
-            new_cells_rolling_window[sim_info.timestep % sim_info.no_new_cells_window] = new_cells_rolling_window[sim_info.timestep % sim_info.no_new_cells_window] + 1u; // update new cell count for diagnostics
+            atomicAdd(&new_cells_rolling_window[sim_info.timestep % sim_info.no_new_cells_window], 1u); // update new cell count for diagnostics
         }
         
         peak_flow_thickness[idx] = h;
@@ -313,6 +313,8 @@ struct SimSettings {
     k_epsilon_contact_production: f32,
     // simulated time (s) at which the run ends; 0 disables it
     max_time: f32,
+    // seed of the random particle positions (SimSettings::particle_seed)
+    particle_seed: u32,
 };
 
 @group(0) @binding(0) var<uniform> sim_settings: SimSettings;

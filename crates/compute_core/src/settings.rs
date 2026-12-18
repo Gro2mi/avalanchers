@@ -269,6 +269,11 @@ pub struct SimSettings {
     /// shortened to land on it. 0 disables the criterion.
     #[serde(default)]
     pub max_time: f32,
+    /// Seed of the random particle positions in the release cells; the
+    /// positions are a hash of the cell index and this seed, so runs with the
+    /// same seed start from the same particles.
+    #[serde(default = "default_particle_seed")]
+    pub particle_seed: u32,
 }
 
 /// Hashes only the fields the selected simulation, friction and constitutive
@@ -309,6 +314,10 @@ impl Hash for SimSettings {
         // only when set, so the hashes of runs without an end time stay as they were
         if self.max_time_enabled() {
             hash_f32(self.max_time, state);
+        }
+        // only when changed, so the hashes of runs with the default seed stay as they were
+        if self.particle_seed != DEFAULT_PARTICLE_SEED {
+            self.particle_seed.hash(state);
         }
 
         // Basal friction model
@@ -440,6 +449,15 @@ pub const DEFAULT_FLIGHT_TERMINAL_VELOCITY: f32 = 40.0;
 /// A run stops once fewer than this many cells were newly reached within the
 /// no-new-cells window; the `4u` in update_sim_info.wgsl must match.
 pub const NO_NEW_CELLS_MIN_CELLS: u32 = 4;
+
+/// Default seed of the random particle positions
+/// ([`SimSettings::particle_seed`]), the value the seeding shader always used
+/// before the seed became a setting.
+pub const DEFAULT_PARTICLE_SEED: u32 = 42;
+
+fn default_particle_seed() -> u32 {
+    DEFAULT_PARTICLE_SEED
+}
 
 fn default_flight_terminal_velocity() -> f32 {
     DEFAULT_FLIGHT_TERMINAL_VELOCITY
@@ -855,6 +873,7 @@ impl SimSettings {
             k_epsilon_c_mu: DEFAULT_K_EPSILON_C_MU,
             k_epsilon_contact_production: 0.0,
             max_time: 0.0,
+            particle_seed: DEFAULT_PARTICLE_SEED,
         }
     }
 
@@ -1029,6 +1048,9 @@ impl SimSettings {
         }
         if let Some(val) = patch.max_time {
             settings.max_time = val;
+        }
+        if let Some(val) = patch.particle_seed {
+            settings.particle_seed = val;
         }
         if let Some(val) = patch.enable_curvature {
             if val {
@@ -1971,6 +1993,11 @@ pub struct Settings {
     /// `relaxed`, `uniform-random` or `uniform-relaxed` (defaults to
     /// `uniform-relaxed`), see [`ParticlePlacement`].
     pub particle_placement: Option<ParticlePlacement>,
+    /// Seed of the random particle positions in the release cells (defaults
+    /// to [`DEFAULT_PARTICLE_SEED`]). Runs with the same seed start from the
+    /// same particles; another seed places them differently, which shows the
+    /// run-to-run noise of the particle placement.
+    pub particle_seed: Option<u32>,
     /// Center the mass of the biggest connected mass blob instead of the
     /// whole grid (defaults to false).
     pub center_of_mass_biggest_blob: Option<bool>,
@@ -2059,6 +2086,23 @@ mod tests {
         json.as_object_mut().unwrap().remove("max_time");
         let old: SimSettings = serde_json::from_value(json).unwrap();
         assert_eq!(old.max_time, 0.0);
+    }
+
+    #[test]
+    fn particle_seed_is_patched_and_hashed_only_when_changed() {
+        let settings = SimSettings::new();
+        assert_eq!(settings.particle_seed, DEFAULT_PARTICLE_SEED);
+        let patched = Settings::loads(r#"{"particle_seed": 3}"#).unwrap();
+        let mut seeded = settings;
+        seeded.apply_patch(&patched);
+        assert_eq!(seeded.particle_seed, 3);
+        assert_ne!(seeded.calculate_hash(), settings.calculate_hash());
+        // serialized SimSettings written before particle_seed existed
+        let mut json: serde_json::Value = serde_json::to_value(SimSettings::new()).unwrap();
+        json.as_object_mut().unwrap().remove("particle_seed");
+        let old: SimSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(old.particle_seed, DEFAULT_PARTICLE_SEED);
+        assert_eq!(old.calculate_hash(), settings.calculate_hash());
     }
 
     #[test]
@@ -2250,6 +2294,7 @@ mod tests {
             enable_curvature: Some(false),
             enable_particle_interaction: Some(false),
             particle_placement: Some(ParticlePlacement::UniformRandom),
+            particle_seed: Some(7),
             enable_earth_pressure_coefficient: Some(false),
             enable_entrainment: Some(false),
             entrainment_area_path: None,
@@ -2307,6 +2352,7 @@ mod tests {
         assert_eq!(sim_settings.k_epsilon_contact_production, 0.25);
         assert_eq!(sim_settings.internal_friction_angle, 30.0);
         assert_eq!(sim_settings.basal_friction_angle, 45.0);
+        assert_eq!(sim_settings.particle_seed, 7);
         assert_eq!(
             sim_settings.flags,
             SimFlags::new(false, false, false, false, false, false).mask

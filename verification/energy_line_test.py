@@ -691,7 +691,7 @@ def thesis_energy_profile(ava_profile_mass, dem, cfg, g, mu):
     inset.set_ylim(z_window.min() - z_pad, z_window.max() + z_pad)
     inset.tick_params(labelsize=7)
     inset.set_title(
-        r"runout: $\Delta s = {:+.2f}$ m, $\Delta\alpha = {:+.3f}^\circ$".format(
+        r"runout: ${:+.2f}$ m, $\Delta\alpha = {:+.3f}^\circ$".format(
             info["result"]["runOutSError"], info["result"]["runOutAngleError"]
         ),
         fontsize=7,
@@ -711,7 +711,7 @@ def thesis_energy_profile(ava_profile_mass, dem, cfg, g, mu):
         label=r"simulation $\Vert\mathbf{u}\Vert^2/2g$",
     )
     ax.plot(s, predicted, color=blue, linestyle="--", label=r"$\alpha$ line $-$ path")
-    ax.set_xlabel(r"path length $s$ (m)")
+    ax.set_xlabel(r"path length (m)")
     ax.set_ylabel(r"$\Vert\mathbf{u}\Vert^2/2g$ (m)")
     ax.set_ylim(bottom=0.0)
     ax.legend(loc="upper right")

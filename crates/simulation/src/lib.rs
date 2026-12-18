@@ -1592,6 +1592,7 @@ impl Simulation {
             || old.release_max_elevation != new.release_max_elevation
             || old.roughness_threshold != new.roughness_threshold
             || old.released_particles_per_cell != new.released_particles_per_cell
+            || old.particle_seed != new.particle_seed
             || (self.forest_enabled()
                 && old.forest_release_max_cover != new.forest_release_max_cover)
             || initial.release != self.release_config()
@@ -1647,7 +1648,7 @@ impl Simulation {
     ///
     /// - model, grid, reference surface or `integer_atomics`: full
     ///   preparation,
-    /// - release thresholds, particles per cell, release configuration,
+    /// - release thresholds, particles per cell, particle seed, release configuration,
     ///   a `release_thickness` set on a release with its own thickness or
     ///   a switch between `release_thickness` and `release_swe`: release
     ///   areas and particle seeding,

@@ -190,21 +190,21 @@ def error_figure(
         1, 2, figsize=size(1.0, 0.36), sharey=True, layout="constrained"
     )
     blue = VARIABLE_COLORS["h"]
-    axes[0].plot(times, errors["h_l2rel"], color=blue, label=r"$h$, $L_2$")
+    axes[0].plot(times, errors["h_l2rel"], color=blue, label=r"$h$, $e_2$")
     axes[0].plot(
-        times, errors["h_lmaxrel"], color=blue, linestyle="--", label=r"$h$, $L_{\max}$"
+        times, errors["h_lmaxrel"], color=blue, linestyle="--", label=r"$h$, $e_{\max}$"
     )
     axes[0].set_title(r"flow thickness $h$")
     green = COMPONENT_COLORS["norm"]
     axes[1].plot(
-        times, errors["vh_l2rel"], color=green, label=rf"${momentum_symbol}$, $L_2$"
+        times, errors["vh_l2rel"], color=green, label=rf"${momentum_symbol}$, $e_2$"
     )
     axes[1].plot(
         times,
         errors["vh_lmaxrel"],
         color=green,
         linestyle="--",
-        label=rf"${momentum_symbol}$, $L_{{\max}}$",
+        label=rf"${momentum_symbol}$, $e_{{\max}}$",
     )
     if with_z:
         # h u_z nearly coincides with the 3D norm: markers keep both visible
@@ -217,7 +217,7 @@ def error_figure(
             marker="o",
             markersize=3,
             markerfacecolor="none",
-            label=r"$h\,u_z$, $L_2$",
+            label=r"$h\,u_z$, $e_2$",
         )
         axes[1].plot(
             times,
@@ -227,7 +227,7 @@ def error_figure(
             marker="s",
             markersize=3,
             markerfacecolor="none",
-            label=r"$h\,u_z$, $L_{\max}$",
+            label=r"$h\,u_z$, $e_{\max}$",
         )
     axes[1].set_title(momentum_title)
     axes[0].set_ylabel("relative error")

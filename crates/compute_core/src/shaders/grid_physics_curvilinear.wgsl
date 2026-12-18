@@ -6,7 +6,7 @@
 @group(0) @binding(5) var<storage, read_write> atomic_values: AtomicValues;
 @group(0) @binding(6) var<storage> grid_momentum_atomic: array<i32>; // no_atomic_float
 // atomic_float @group(0) @binding(6) var<storage> grid_momentum_atomic: array<f32>; // Combined u, v
-@group(0) @binding(7) var<storage, read_write> new_cells_rolling_window: array<u32>;
+@group(0) @binding(7) var<storage, read_write> new_cells_rolling_window: array<atomic<u32>>; // atomic: many cells count into one slot per step
 @group(0) @binding(8) var<storage, read_write> sim_info: SimInfo;
 @group(0) @binding(9) var<storage, read_write> grid_velocity: array<vec2f>;
 @group(0) @binding(10) var<storage, read_write> grid_peak_velocity: array<f32>;
@@ -91,7 +91,7 @@ fn grid_physics_curvilinear(@builtin(global_invocation_id) id: vec3u) {
     if current_peak_flow_thickness < h {
         // only if previously cell was empty, we count it as a new cell for diagnostics
         if no_new_cells_enabled() && current_peak_flow_thickness < 1e-5 {
-            new_cells_rolling_window[sim_info.timestep % sim_info.no_new_cells_window] = new_cells_rolling_window[sim_info.timestep % sim_info.no_new_cells_window] + 1u; // update new cell count for diagnostics
+            atomicAdd(&new_cells_rolling_window[sim_info.timestep % sim_info.no_new_cells_window], 1u); // update new cell count for diagnostics
         }
         peak_flow_thickness[idx] = h;
     }
@@ -630,6 +630,8 @@ struct SimSettings {
     k_epsilon_contact_production: f32,
     // simulated time (s) at which the run ends; 0 disables it
     max_time: f32,
+    // seed of the random particle positions (SimSettings::particle_seed)
+    particle_seed: u32,
 };
 
 @group(0) @binding(0) var<uniform> sim_settings: SimSettings;

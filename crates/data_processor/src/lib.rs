@@ -1794,6 +1794,7 @@ mod tests {
             enable_timestep_data: Some(true),
             enable_particle_interaction: Some(true),
             particle_placement: Some(ParticlePlacement::UniformRelaxed),
+            particle_seed: None,
             integer_atomics: Some(true),
             enable_earth_pressure_coefficient: Some(true),
             enable_center_of_mass: Some(true),

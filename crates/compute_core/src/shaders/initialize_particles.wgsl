@@ -32,11 +32,11 @@ fn initialize_particles(@builtin(global_invocation_id) cell: vec3<u32>) {
         return;
     }
 
-    // TODO: pass timestamp as seed
-    let seed = 42u;
+    // the positions depend only on the cell and the seed (particle_seed), so
+    // runs with the same seed start from the same particles
     var rng_seed = pcg_hash((cell.x * 73856093u) ^
     (cell.y * 19349663u) ^
-    seed);
+    sim_settings.particle_seed);
     // a thickness is measured normal to the slope, SWE per horizontal area
     var factor = 1.0 / cos(radians(slope_angle_buffer[idx]));
     if !is_nan(sim_settings.release_swe) {
@@ -170,6 +170,8 @@ struct SimSettings {
     k_epsilon_contact_production: f32,
     // simulated time (s) at which the run ends; 0 disables it
     max_time: f32,
+    // seed of the random particle positions (SimSettings::particle_seed)
+    particle_seed: u32,
 };
 
 @group(0) @binding(0) var<uniform> sim_settings: SimSettings;

@@ -1,7 +1,7 @@
 """Run avalanchers verification tests and write a markdown report.
 
-Runs the energy line, curvature, dam break, rotation, similarity solution and
-(3D model only) double bump tests
+Runs the energy line, curvature, Voellmy, dam break, rotation, similarity
+solution and (3D model only) double bump tests
 (see the sibling ``run_<test>.py`` scripts) IN-PROCESS with a switchable
 simulation model, collects each test's console tables, summary plots and
 animated GIFs, and writes everything into one markdown document:
@@ -15,7 +15,8 @@ runs. The analytic reference solutions (alpha line, Faccanoni-Mangeney,
 Hutter 1993) apply to the depth-averaged models (curvilinear,
 terrain-following, dampm-global-cartesian) with Coulomb friction - for other
 models the tests still run and produce plots/tables, but treat them as
-model-comparison runs, not analytic validation. The curvature-specific
+model-comparison runs, not analytic validation. The Voellmy test always uses
+the Voellmy law (``--friction-model`` does not apply to it). The curvature-specific
 benchmark is explicitly skipped for other models or friction laws.
 ``--friction-model`` / ``--mu`` optionally override the friction (defaults:
 Coulomb with each test's documented angle).
@@ -76,6 +77,7 @@ DEFAULT_PARTICLES_PER_CELL = 64
 TEST_NAMES = [
     "energy_line",
     "curvature",
+    "voellmy",
     "similarity_solution",
     "dam_break",
     "rotation",
@@ -100,6 +102,7 @@ ANALYTIC_MODELS = (
 TEST_TITLES = {
     "energy_line": "Energy Line",
     "curvature": "Curvature",
+    "voellmy": "Voellmy",
     "similarity_solution": "Similarity Solution",
     "dam_break": "Dam Break",
     "rotation": "Rotation",
@@ -122,6 +125,13 @@ TEST_DESCRIPTIONS = {
         "the curvature load (no internal pressure); the curvature load must shorten "
         "the runout on the concave bed and match the corrected energy line better "
         "than the uncorrected alpha line."
+    ),
+    "voellmy": (
+        "Uniform slab on a 30 deg plane with the Voellmy law (mu = 0.2) and the pressure "
+        "term off: the core of the slab must follow the block solution "
+        "u(t) = u_inf tanh(a t / u_inf) with a = g (sin - mu cos) and "
+        "u_inf = sqrt(xi h (sin - mu cos)), for three combinations of xi and h (two with the "
+        "same xi h) and over a sweep of the CFL number."
     ),
     "similarity_solution": (
         "Parabolic heap spreading on a 35 deg plane with 25 deg Coulomb bed friction, "
@@ -155,6 +165,16 @@ TEST_DESCRIPTIONS = {
 # plot files embedded in the report, in order, per test: (glob relative to
 # <test>/pics, caption)
 REPORT_PLOTS = {
+    "voellmy": [
+        (
+            "thesis/voellmy_speed.png",
+            (
+                "Mass-weighted speed of the core of the slab against the block solution (a) and "
+                "its relative error (b) for three combinations of xi and h; errors of the speed "
+                "and the travel over the CFL number (c)."
+            ),
+        ),
+    ],
     "energy_line": [
         (
             "thesis/energyline_profile.png",
@@ -392,6 +412,15 @@ def run_curvature_test(test_dir, args):
     return _capture(mod, ["--out-dir", str(test_dir)])
 
 
+def run_voellmy_test(test_dir, args):
+    import run_voellmy_test as mod
+
+    _patch_common(mod.SETTINGS, args)
+    # the analytical solution holds for the Voellmy law only
+    mod.SETTINGS["friction_model"] = "voellmy"
+    return _capture(mod, ["--out-dir", str(test_dir)])
+
+
 def run_dam_break_test(test_dir, args):
     import run_dam_break_test as mod
 
@@ -446,6 +475,7 @@ def run_double_bump_test(test_dir, args):
 RUNNERS = {
     "energy_line": run_energy_line_test,
     "curvature": run_curvature_test,
+    "voellmy": run_voellmy_test,
     "dam_break": run_dam_break_test,
     "rotation": run_rotation_test,
     "similarity_solution": run_similarity_solution_test,
@@ -500,6 +530,11 @@ def _assessment(name, ret, args):
     """Regression guardrails, not a claim of physical model certification."""
     if name == "double_bump":
         return _double_bump_assessment(ret)
+    if name == "voellmy":
+        failures = [check for check, ok in ret["checks"] if not ok]
+        return ("failed" if failures else "passed"), [
+            f"Failed: {check}." for check in failures
+        ]
     if args.sim_model not in ANALYTIC_MODELS or args.friction_model not in (
         None,
         "coulomb",
@@ -670,6 +705,14 @@ def _headline(test, ret, args=None):
                 f"runout sim/analytic {result['simulated_runout']:.1f}/{result['horizontal_runout']:.1f} m, "
                 f"energy RMSE {result['energy_rmse']:.3f} m, "
                 f"runout reduction {ret['runout_reduction']:.1f} m"
+            )
+        if test == "voellmy":
+            worst = max(ret["cases"], key=lambda r: abs(r["speed_error_max"]))
+            fine = ret["sweep"][-1]
+            return (
+                f"largest core speed error {100 * worst['speed_error_max']:.1f} % "
+                f"(xi {worst['xi']:.0f}, h {worst['h']:g} m, CFL {worst['cfl']:g}), "
+                f"{100 * fine['speed_error_max']:.1f} % at CFL {fine['cfl']:g}"
             )
         if test in ("dam_break", "similarity_solution"):
             samples, errors = ret
@@ -927,13 +970,13 @@ def _error_table_rows(rows):
 def _error_table_header(with_z, momentum=r"h\mathbf{u}"):
     head = [
         r"$t$ (s)",
-        r"$h$, $L_2$",
-        r"$h$, $L_{\max}$",
-        rf"${momentum}$, $L_2$",
-        rf"${momentum}$, $L_{{\max}}$",
+        r"$h$, $e_2$",
+        r"$h$, $e_{\max}$",
+        rf"${momentum}$, $e_2$",
+        rf"${momentum}$, $e_{{\max}}$",
     ]
     if with_z:
-        head += [r"$hu_z$, $L_2$", r"$hu_z$, $L_{\max}$"]
+        head += [r"$hu_z$, $e_2$", r"$hu_z$, $e_{\max}$"]
     return head
 
 
@@ -1051,11 +1094,46 @@ def write_latex_tables(run_dir, entries, args):
             "rrrrrr",
             [
                 r"rotation ($^\circ$)",
-                r"$s_\mathrm{end}$ (m)",
-                r"$\Delta s$ (m)",
+                r"$s_{\mathrm{2D}}$ (m)",
+                r"$\Delta s_{\mathrm{2D}}$ (m)",
                 r"runout angle ($^\circ$)",
                 r"$\Delta$ ($^\circ$)",
                 "IoU",
+            ],
+            rows,
+        )
+
+    if ok("voellmy"):
+        ret = entries["voellmy"]["ret"]
+        rows = [
+            [
+                f"{r['cfl']:g}",
+                f"{r['xi']:.0f}",
+                f"{r['h']:g}",
+                f"{r['u_inf']:.2f}",
+                f"{r['speed_end']:.2f}",
+                f"{100 * r['speed_error_end']:+.1f}",
+                f"{100 * r['speed_error_max']:.1f}",
+                f"{100 * r['travel_error_end']:+.1f}",
+            ]
+            for r in ret["cases"] + ret["sweep"][1:]
+        ]
+        tables["voellmy.tex"] = _latex_table(
+            f"Voellmy test of the {model} model: CFL number, drag coefficient, slab thickness, "
+            "terminal speed of the block solution, core speed at the end, its relative error, "
+            r"the largest relative error once the speed exceeds $u_\infty/2$ and the relative "
+            "error of the travel at the end.",
+            f"tab:voellmy_{tag}",
+            "rrrrrrrr",
+            [
+                r"$C_{\mathrm{CFL}}$",
+                r"$\xi$ (m\,s$^{-2}$)",
+                r"$h$ (m)",
+                r"$u_\infty$ (m\,s$^{-1}$)",
+                r"$u_{\mathrm{end}}$ (m\,s$^{-1}$)",
+                r"error (\%)",
+                r"largest (\%)",
+                r"travel (\%)",
             ],
             rows,
         )
@@ -1219,7 +1297,10 @@ def write_report(run_dir, test_dirs, entries, args, elapsed, timestamp):
             "Regression guardrails (not a physical model certification): final flow thickness "
             "relative L2 <= 0.15 and momentum relative L2 <= 0.25 at t >= 20 s (10 s in quick "
             "mode); energy line runout error <= 2 %, velocity-height RMSE <= 3 m; rotation "
-            "runout difference <= 2 % and IoU >= 0.74; curvature: each slider runout error "
+            "runout difference <= 2 % and IoU >= 0.74; Voellmy: core speed above u_inf/2 and "
+            "travel within 7 % of the block solution at the test CFL, within 1.5 % at the "
+            "smallest CFL of the sweep, equal xi h within 1 % and the speed error at least "
+            "halved over the sweep; curvature: each slider runout error "
             "<= 2 %, energy-height RMSE <= 3 m, final RMS speed <= 0.1 m/s, the curvature load "
             "must shorten the runout and halve the energy error of the uncorrected alpha line; "
             f"double bump (3D only): >= {100 * DOUBLE_BUMP_MIN_TAKEOFF:.0f} % of the first take-offs "
