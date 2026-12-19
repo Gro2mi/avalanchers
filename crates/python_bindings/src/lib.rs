@@ -16,12 +16,13 @@
 
 use compute_core::{
     SimInfo, TimestepData,
+    buffers::MemberParameters,
     evaluation::{ChamferDistance, MassMovementEvaluation},
     list_devices,
     settings::{Settings, SimModel},
 };
 use data_processor::{settings_from_json_file, settings_to_json_file};
-use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2, ToPyArray};
+use numpy::{PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray2, ToPyArray};
 use pollster::FutureExt;
 use pyo3::{
     IntoPyObjectExt,
@@ -31,7 +32,8 @@ use pyo3::{
 };
 use pythonize::depythonize;
 use simulation::{
-    LogLevel, PendingInputs, PendingSave, SavedInputs, SavedRun, Simulation, init_logging,
+    LogLevel, PendingInputs, PendingSave, RunSummary, SavedInputs, SavedRun, Simulation,
+    init_logging,
 };
 
 // A helper trait to make error conversion less verbose
@@ -645,6 +647,240 @@ impl PyPendingSave {
     }
 }
 
+/// One member of an ensemble run, see :meth:`PySimulation.set_ensemble`.
+///
+/// Returned by :meth:`PySimulation.member`; reads the member's results from
+/// its simulation with the getters of a single run. A member ends as the
+/// single run with its friction parameters would, so its results can be
+/// analyzed, evaluated and saved like one.
+#[pyclass]
+pub struct PyEnsembleMember {
+    sim: Py<PySimulation>,
+    index: u32,
+}
+
+impl PyEnsembleMember {
+    /// ``(height, width)`` array of a grid of this member.
+    fn grid<'py>(&self, py: Python<'py>, data: Vec<f32>) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let sim = self.sim.borrow(py);
+        sim.get_layer_f32(py, data)
+    }
+}
+
+#[pymethods]
+impl PyEnsembleMember {
+    /// Index of the member in its ensemble.
+    #[getter]
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+
+    /// Friction coefficient mu of the member (the setting where it has none).
+    #[getter]
+    pub fn friction_coefficient(&self, py: Python<'_>) -> PyResult<f32> {
+        let sim = self.sim.borrow(py);
+        let settings = sim.inner.member_settings(self.index).map_runtime_err()?;
+        Ok(settings.friction_coefficient)
+    }
+
+    /// Drag coefficient xi of the member in m/s² (the setting where it has
+    /// none).
+    #[getter]
+    pub fn drag_coefficient(&self, py: Python<'_>) -> PyResult<f32> {
+        let sim = self.sim.borrow(py);
+        let settings = sim.inner.member_settings(self.index).map_runtime_err()?;
+        Ok(settings.drag_coefficient)
+    }
+
+    /// Diagnostic state of the member's run (timestep, simulated time, stop
+    /// ``flags``, center-of-mass travel, ...).
+    #[getter]
+    pub fn sim_info(&self, py: Python<'_>) -> PyResult<PySimInfo> {
+        let sim = self.sim.borrow(py);
+        let inner = &sim.inner;
+        let index = self.index;
+        let sim_info = py
+            .detach(|| inner.fetch_member_sim_info(index).block_on())
+            .map_runtime_err()?;
+        Ok(PySimInfo { inner: sim_info })
+    }
+
+    /// ``(height, width)`` float32 array of the member's peak flow thickness
+    /// in m.
+    #[getter]
+    pub fn peak_flow_thickness<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let data = {
+            let sim = self.sim.borrow(py);
+            let inner = &sim.inner;
+            let index = self.index;
+            py.detach(|| inner.fetch_member_peak_flow_thickness(index).block_on())
+                .map_runtime_err()?
+        };
+        self.grid(py, data)
+    }
+
+    /// ``(height, width)`` float32 array of the member's peak velocity in m/s.
+    #[getter]
+    pub fn peak_velocity<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let data = {
+            let sim = self.sim.borrow(py);
+            let inner = &sim.inner;
+            let index = self.index;
+            py.detach(|| inner.fetch_member_peak_velocity(index).block_on())
+                .map_runtime_err()?
+        };
+        self.grid(py, data)
+    }
+
+    /// ``(n, 2)`` float32 array of the member's particle x/y positions in m.
+    #[getter]
+    pub fn particles_position_xy<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let positions = {
+            let sim = self.sim.borrow(py);
+            let inner = &sim.inner;
+            let index = self.index;
+            py.detach(|| inner.fetch_member_particles_position(index).block_on())
+                .map_runtime_err()?
+        };
+        let flat: Vec<f32> = positions.iter().flatten().copied().collect();
+        flat.to_pyarray(py).reshape([positions.len(), 2])
+    }
+
+    /// float32 array of the member's particle masses in kg.
+    #[getter]
+    pub fn particles_mass<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f32>>> {
+        let sim = self.sim.borrow(py);
+        let inner = &sim.inner;
+        let index = self.index;
+        let mass = py
+            .detach(|| inner.fetch_member_particles_mass(index).block_on())
+            .map_runtime_err()?;
+        Ok(mass.to_pyarray(py))
+    }
+
+    /// Evaluate the member like :meth:`PySimulation.evaluate` a single run.
+    #[pyo3(signature = (
+        min_peak_flow_thickness=None,
+        min_peak_velocity=0.0,
+        min_peak_flow_pressure=0.0,
+    ))]
+    pub fn evaluate(
+        &self,
+        py: Python<'_>,
+        min_peak_flow_thickness: Option<f32>,
+        min_peak_velocity: f32,
+        min_peak_flow_pressure: f32,
+    ) -> PyResult<PyEvaluation> {
+        let mut sim = self.sim.borrow_mut(py);
+        let inner = &mut sim.inner;
+        let min_peak_flow_thickness =
+            min_peak_flow_thickness.unwrap_or(inner.settings.peak_flow_thickness_threshold);
+        let min_peak_velocity = min_peak_velocity.max(pressure_threshold_velocity(
+            min_peak_flow_pressure,
+            inner.settings.density,
+        )?);
+        let index = self.index;
+        let metrics = py
+            .detach(|| {
+                inner
+                    .evaluate_member(index, min_peak_flow_thickness, min_peak_velocity)
+                    .block_on()
+            })
+            .map_runtime_err()?;
+        Ok(PyEvaluation { metrics })
+    }
+
+    /// Release volume and center-of-mass travel of the member, as
+    /// :meth:`PySimulation.run_summary` of a single run.
+    pub fn run_summary<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let summary = {
+            let sim = self.sim.borrow(py);
+            let inner = &sim.inner;
+            let index = self.index;
+            py.detach(|| inner.member_run_summary(index).block_on())
+                .map_runtime_err()?
+        };
+        run_summary_dict(py, summary)
+    }
+
+    /// Save the member's results as a run of its scenario, with its friction
+    /// parameters in the run's settings; see :meth:`PySimulation.save`.
+    #[pyo3(signature = (path=None, label=None))]
+    pub fn save<'py>(
+        &self,
+        py: Python<'py>,
+        path: Option<String>,
+        label: Option<String>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let label = label.unwrap_or_default();
+        let saved = {
+            let mut sim = self.sim.borrow_mut(py);
+            let inner = &mut sim.inner;
+            let index = self.index;
+            py.detach(|| match path {
+                Some(path) => inner
+                    .save_member_with_path_labeled(index, &path, &label)
+                    .block_on(),
+                None => inner.save_member_labeled(index, &label).block_on(),
+            })
+            .map_runtime_err()?
+        };
+        saved_run_dict(py, saved)
+    }
+
+    /// Like :meth:`save`, but written on a background thread; see
+    /// :meth:`PySimulation.save_in_background`.
+    #[pyo3(signature = (path=None, label=None))]
+    pub fn save_in_background(
+        &self,
+        py: Python<'_>,
+        path: Option<String>,
+        label: Option<String>,
+    ) -> PyResult<PyPendingSave> {
+        let label = label.unwrap_or_default();
+        let mut sim = self.sim.borrow_mut(py);
+        let inner = &mut sim.inner;
+        let index = self.index;
+        let pending = py
+            .detach(|| match path {
+                Some(path) => inner
+                    .save_member_with_path_labeled_in_background(index, &path, &label)
+                    .block_on(),
+                None => inner
+                    .save_member_labeled_in_background(index, &label)
+                    .block_on(),
+            })
+            .map_runtime_err()?;
+        Ok(PyPendingSave {
+            inner: std::sync::Mutex::new(Pending::Run(pending)),
+        })
+    }
+
+    pub fn __repr__(&self, py: Python<'_>) -> String {
+        match (self.friction_coefficient(py), self.drag_coefficient(py)) {
+            (Ok(mu), Ok(xi)) => format!(
+                "EnsembleMember(index={}, friction_coefficient={mu}, drag_coefficient={xi})",
+                self.index
+            ),
+            _ => format!("EnsembleMember(index={})", self.index),
+        }
+    }
+}
+
+/// The dict :meth:`PySimulation.run_summary` returns.
+fn run_summary_dict(py: Python<'_>, summary: RunSummary) -> PyResult<Bound<'_, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("release_volume_m3", summary.release_volume_m3)?;
+    dict.set_item("travel_length_2d", summary.travel_length_2d)?;
+    dict.set_item("travel_length_3d", summary.travel_length_3d)?;
+    dict.set_item("travel_vertical_drop", summary.travel_vertical_drop)?;
+    dict.set_item("travel_angle", summary.travel_angle)?;
+    Ok(dict)
+}
+
 #[pymethods]
 impl PySimulation {
     /// Create a simulation instance, optionally pinned to a GPU.
@@ -1041,6 +1277,137 @@ impl PySimulation {
         self.inner.has_initial_state()
     }
 
+    /// Make the following runs an ensemble: one member per value, each a
+    /// run of the ``dampm-global-cartesian`` model with its own friction
+    /// coefficient mu and drag coefficient xi (m/s²).
+    ///
+    /// The members share the DEM, the terrain analysis and the seeded
+    /// release, and run in the same GPU dispatches, each with its own grid,
+    /// particles, time step and stop criteria: a member ends as a single run
+    /// with its parameters would (bit for bit with ``integer_atomics``). Read
+    /// the results per member with :meth:`member` or all at once with the
+    /// ``ensemble_*`` properties; the single-run getters (``peak_*``,
+    /// :meth:`evaluate`, :meth:`save`, ...) raise for an ensemble.
+    ///
+    /// Takes effect with the next run; keep a stored initial state and
+    /// restore it between ensembles::
+    ///
+    ///     sim.store_initial_state()
+    ///     sim.set_ensemble(friction_coefficient=mus, drag_coefficient=xis)
+    ///     sim.restore_initial_state()
+    ///     sim.run()
+    ///     iou = [sim.member(k).evaluate()["iou"] for k in range(sim.ensemble_size)]
+    ///
+    /// Not available with entrainment, the forest model, the weak-form
+    /// pressure, the biggest-blob center of mass or ``enable_timestep_data``.
+    ///
+    /// Args:
+    ///     friction_coefficient: mu per member, or ``None`` to keep the
+    ///         setting. NaN keeps the setting for that member.
+    ///     drag_coefficient: xi per member, or ``None``. Given both, they
+    ///         need the same length. Both ``None`` returns to single runs.
+    #[pyo3(signature = (friction_coefficient=None, drag_coefficient=None))]
+    pub fn set_ensemble(
+        &mut self,
+        friction_coefficient: Option<Vec<f32>>,
+        drag_coefficient: Option<Vec<f32>>,
+    ) -> PyResult<()> {
+        let members = match (&friction_coefficient, &drag_coefficient) {
+            (None, None) => Vec::new(),
+            (mu, xi) => {
+                if let (Some(mu), Some(xi)) = (mu, xi)
+                    && mu.len() != xi.len()
+                {
+                    return Err(PyValueError::new_err(format!(
+                        "friction_coefficient has {} members, drag_coefficient {}",
+                        mu.len(),
+                        xi.len()
+                    )));
+                }
+                let len = mu.as_ref().or(xi.as_ref()).map_or(0, Vec::len);
+                if len == 0 {
+                    return Err(PyValueError::new_err(
+                        "An ensemble needs at least one member; pass None to return to single runs",
+                    ));
+                }
+                let value = |values: &Option<Vec<f32>>, i: usize| {
+                    values.as_ref().map_or(f32::NAN, |values| values[i])
+                };
+                (0..len)
+                    .map(|i| MemberParameters {
+                        friction_coefficient: value(mu, i),
+                        drag_coefficient: value(xi, i),
+                    })
+                    .collect()
+            }
+        };
+        self.inner.set_ensemble(members).map_runtime_err()
+    }
+
+    /// Number of ensemble members of the runs, 1 for a single run.
+    #[getter]
+    pub fn ensemble_size(&self) -> u32 {
+        self.inner.ensemble_size()
+    }
+
+    /// Member ``index`` of the ensemble run (``0`` is the single run).
+    ///
+    /// Returns:
+    ///     PyEnsembleMember: getters for the member's results.
+    pub fn member(slf: Bound<'_, Self>, index: u32) -> PyResult<PyEnsembleMember> {
+        let members = slf.borrow().inner.ensemble_size();
+        if index >= members {
+            return Err(PyErr::new::<pyo3::exceptions::PyIndexError, _>(format!(
+                "Ensemble member {index} does not exist; the ensemble has {members} members"
+            )));
+        }
+        Ok(PyEnsembleMember {
+            sim: slf.unbind(),
+            index,
+        })
+    }
+
+    /// Diagnostic state of every ensemble member, in member order.
+    #[getter]
+    pub fn ensemble_sim_info(&self, py: Python<'_>) -> PyResult<Vec<PySimInfo>> {
+        let inner = &self.inner;
+        let members = py
+            .detach(|| inner.fetch_ensemble_sim_info().block_on())
+            .map_runtime_err()?;
+        Ok(members
+            .into_iter()
+            .map(|inner| PySimInfo { inner })
+            .collect())
+    }
+
+    /// ``(members, height, width)`` float32 array of the peak flow thickness
+    /// of every ensemble member in m.
+    #[getter]
+    pub fn ensemble_peak_flow_thickness<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyArray3<f32>>> {
+        let inner = &self.inner;
+        let data = py
+            .detach(|| inner.fetch_ensemble_peak_flow_thickness().block_on())
+            .map_runtime_err()?;
+        self.ensemble_grids(py, data)
+    }
+
+    /// ``(members, height, width)`` float32 array of the peak velocity of
+    /// every ensemble member in m/s.
+    #[getter]
+    pub fn ensemble_peak_velocity<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyArray3<f32>>> {
+        let inner = &self.inner;
+        let data = py
+            .detach(|| inner.fetch_ensemble_peak_velocity().block_on())
+            .map_runtime_err()?;
+        self.ensemble_grids(py, data)
+    }
+
     /// Save the current results to disk.
     ///
     /// The outline (region of interest) is stored with the scenario when the
@@ -1200,6 +1567,13 @@ impl PySimulation {
     /// simulated time, particle count, stop ``flags``, ...).
     #[getter]
     pub fn sim_info(&mut self) -> PyResult<PySimInfo> {
+        let members = self.inner.ensemble_size();
+        if members > 1 {
+            return Err(PyErr::new::<PyRuntimeError, _>(format!(
+                "The run is an ensemble of {members} members: read ensemble_sim_info or \
+                 member(k).sim_info"
+            )));
+        }
         let sim_info = self.inner.fetch_sim_info().block_on().map_runtime_err()?;
         Ok(PySimInfo { inner: sim_info })
     }
@@ -1262,13 +1636,7 @@ impl PySimulation {
     ///     (degrees) of the center of mass, accumulated during the simulation.
     pub fn run_summary<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let summary = self.inner.run_summary().block_on().map_runtime_err()?;
-        let dict = PyDict::new(py);
-        dict.set_item("release_volume_m3", summary.release_volume_m3)?;
-        dict.set_item("travel_length_2d", summary.travel_length_2d)?;
-        dict.set_item("travel_length_3d", summary.travel_length_3d)?;
-        dict.set_item("travel_vertical_drop", summary.travel_vertical_drop)?;
-        dict.set_item("travel_angle", summary.travel_angle)?;
-        Ok(dict)
+        run_summary_dict(py, summary)
     }
 
     /// Write a grid to an ESRI ASCII file georeferenced by the DEM.
@@ -1425,6 +1793,23 @@ impl PySimulation {
         ];
         Ok(bounds.to_pyarray(py))
     }
+    /// ``(members, height, width)`` array of the grids of every member.
+    fn ensemble_grids<'py>(
+        &self,
+        py: Python<'py>,
+        data: Vec<f32>,
+    ) -> PyResult<Bound<'py, PyArray3<f32>>> {
+        let h = self.inner.dem.height;
+        let w = self.inner.dem.width;
+        let members = self.inner.ensemble_size() as usize;
+        data.to_pyarray(py).reshape([members, h, w]).map_err(|_| {
+            PyErr::new::<PyValueError, _>(format!(
+                "Data size {} does not match {members} members of {h}x{w} cells",
+                data.len()
+            ))
+        })
+    }
+
     /// Generic helper to get a 2D array from a GPU-backed buffer
     fn get_layer_u32<'py>(
         &self,
@@ -2141,6 +2526,7 @@ fn _avalanchers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     init_logging();
 
     m.add_class::<PySimulation>()?;
+    m.add_class::<PyEnsembleMember>()?;
     m.add_class::<PyPendingSave>()?;
     m.add_class::<PySettings>()?;
     m.add_class::<PyEvaluation>()?;

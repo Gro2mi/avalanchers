@@ -63,7 +63,7 @@ fn transfer_p2g_with_affine(p_idx: u32, affine_matrix: mat2x2f) {
             let node_coords = base_node + vec2u(i, j);
             let distance = calculate_distance_to_node(grid_pos, node_coords);
             let weight = calculate_weight(distance);
-            let idx = xy_to_idx(node_coords);
+            let idx = node_index(node_coords);
             let affine_velocity = p_velocity - affine_matrix * distance;
 
             

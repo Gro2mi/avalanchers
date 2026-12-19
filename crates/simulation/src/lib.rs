@@ -37,7 +37,7 @@
 use anyhow::{Result, bail};
 use compute_core::{
     ComputeOrchestrator, GpuCache, ParticleState, SimInfo, SimInfoFlags, TextureRgba, TimestepData,
-    buffers::{AtomicValues, BufferName, CenterOfMassResult, TextureName},
+    buffers::{AtomicValues, BufferName, CenterOfMassResult, MemberParameters, TextureName},
     dem::{Bounds, Dem, StableHasher},
     evaluation::MassMovementEvaluation,
     settings::{
@@ -1783,10 +1783,15 @@ impl Simulation {
             self.state = SimulationState::Running;
         }
 
-        let remaining_steps = self
-            .settings
-            .max_steps
-            .saturating_sub(self.sim_info.timestep);
+        // the members step together until they stop, so the steps taken
+        // are the largest member timestep
+        let steps_taken = if self.ensemble_size() > 1 {
+            let members = self.orchestrator.get_ensemble_sim_info().await?;
+            members.iter().map(|info| info.timestep).max().unwrap_or(0)
+        } else {
+            self.sim_info.timestep
+        };
+        let remaining_steps = self.settings.max_steps.saturating_sub(steps_taken);
         if remaining_steps == 0 {
             self.state = SimulationState::Finished;
             return Ok(self.sim_info);
@@ -1816,12 +1821,18 @@ impl Simulation {
             _ => bail!("Unsupported simulation model: {}", self.settings.sim_model),
         };
 
-        if self.sim_info.timestep >= self.settings.max_steps
-            || self
-                .sim_info
-                .parsed_flags()
-                .contains(SimInfoFlags::SIM_STOPPED)
-        {
+        let stopped = |info: &SimInfo| {
+            info.timestep >= self.settings.max_steps
+                || info.parsed_flags().contains(SimInfoFlags::SIM_STOPPED)
+        };
+        // an ensemble runs until its last member stops
+        let finished = if self.ensemble_size() > 1 {
+            let members = self.orchestrator.get_ensemble_sim_info().await?;
+            steps_taken + steps >= self.settings.max_steps || members.iter().all(stopped)
+        } else {
+            stopped(&self.sim_info)
+        };
+        if finished {
             self.state = SimulationState::Finished;
         }
 
@@ -1914,6 +1925,7 @@ impl Simulation {
         min_peak_flow_thickness: f32,
         min_peak_velocity: f32,
     ) -> Result<MassMovementEvaluation> {
+        self.require_single_run("the evaluation")?;
         if self.state < SimulationState::Finished {
             bail!("Simulation must be finished before evaluation");
         }
@@ -2010,19 +2022,54 @@ impl Simulation {
     }
 
     /// Gathers everything the result stores keep of the finished run.
-    async fn collect_run(&mut self, label: &str) -> Result<RunRecord> {
+    /// What a save writes of the finished run, or of ensemble member
+    /// `member` (whose settings then hold its friction parameters).
+    async fn collect_run(&mut self, member: Option<u32>, label: &str) -> Result<RunRecord> {
         if self.state < SimulationState::Finished {
             bail!("Run the simulation before saving results");
         }
-        let sim_info = self.sim_info;
-        let release_volume_m3 = self.get_total_volume().await?;
-        let peak_flow_velocity = self.fetch_peak_velocity().await?.clone();
-        let peak_flow_thickness = self.fetch_peak_flow_thickness().await?.to_vec();
+        let (
+            sim_info,
+            release_volume_m3,
+            peak_flow_velocity,
+            peak_flow_thickness,
+            records,
+            settings,
+        ) = match member {
+            None => {
+                self.require_single_run("the saved results")?;
+                (
+                    self.sim_info,
+                    self.get_total_volume().await?,
+                    self.fetch_peak_velocity().await?.clone(),
+                    self.fetch_peak_flow_thickness().await?.to_vec(),
+                    self.fetch_center_of_mass().await?.clone(),
+                    self.settings,
+                )
+            }
+            Some(member) => {
+                let summary = self.member_run_summary(member).await?;
+                // without the center of mass the records stay unwritten
+                let records = if self.orchestrator.enable_center_of_mass {
+                    self.fetch_member_center_of_mass(member).await?
+                } else {
+                    vec![CenterOfMassResult::default(); self.settings.max_steps as usize + 1]
+                };
+                (
+                    self.fetch_member_sim_info(member).await?,
+                    summary.release_volume_m3,
+                    self.fetch_member_peak_velocity(member).await?,
+                    self.fetch_member_peak_flow_thickness(member).await?,
+                    records,
+                    self.member_settings(member)?,
+                )
+            }
+        };
 
         let origin_x = self.dem.bounds.xmin;
         let origin_y = self.dem.bounds.ymin;
         let (center_of_mass_x, center_of_mass_y, time) =
-            trajectory_positions(self.fetch_center_of_mass().await?, origin_x, origin_y);
+            trajectory_positions(&records, origin_x, origin_y);
 
         let created_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2045,8 +2092,28 @@ impl Simulation {
             stop_flags: sim_info.flags,
             created_at,
             label: label.to_string(),
-            settings: self.settings,
+            settings,
         })
+    }
+
+    /// The settings of ensemble member `member`: the simulation's, with the
+    /// member's friction parameters where it has them.
+    pub fn member_settings(&self, member: u32) -> Result<SimSettings> {
+        let mut settings = self.settings;
+        if let Some(parameters) = self.ensemble().get(member as usize) {
+            if !parameters.friction_coefficient.is_nan() {
+                settings.friction_coefficient = parameters.friction_coefficient;
+            }
+            if !parameters.drag_coefficient.is_nan() {
+                settings.drag_coefficient = parameters.drag_coefficient;
+            }
+        } else if member >= self.ensemble_size() {
+            bail!(
+                "Ensemble member {member} does not exist; the ensemble has {} members",
+                self.ensemble_size()
+            );
+        }
+        Ok(settings)
     }
 
     /// Builds an in-memory Zarr store of the current results.
@@ -2055,7 +2122,7 @@ impl Simulation {
     /// responsible for persisting the returned entries.
     #[cfg(target_arch = "wasm32")]
     pub async fn export_zarr_entries(&mut self) -> Result<Vec<ZarrEntry>> {
-        let run = self.collect_run("").await?;
+        let run = self.collect_run(None, "").await?;
         let release_areas = self.fetch_release_areas().await?.to_vec();
         Ok(data_processor::zarr_writer::build_result_store(
             &self.site_name(),
@@ -2086,7 +2153,32 @@ impl Simulation {
     /// `run_label` column of each run indexes into it.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn save_labeled(&mut self, label: &str) -> Result<SavedRun> {
-        let gathered = self.gather_save(label).await?;
+        self.save_run(None, label).await
+    }
+
+    /// Native only: [`Self::save_labeled`] of ensemble member `member`, as
+    /// a run of its scenario with the member's friction parameters.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn save_member_labeled(&mut self, member: u32, label: &str) -> Result<SavedRun> {
+        self.save_run(Some(member), label).await
+    }
+
+    /// Native only: [`Self::save_member_labeled`] to the store at `path`,
+    /// see [`Self::save_with_path`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn save_member_with_path_labeled(
+        &mut self,
+        member: u32,
+        path: &str,
+        label: &str,
+    ) -> Result<SavedRun> {
+        self.use_output_path(path);
+        self.save_member_labeled(member, label).await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn save_run(&mut self, member: Option<u32>, label: &str) -> Result<SavedRun> {
+        let gathered = self.gather_save(member, label).await?;
         let run_id = gathered.output.add_run(
             &gathered.site,
             &gathered.scenario,
@@ -2116,7 +2208,40 @@ impl Simulation {
     /// does dropping the simulation.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn save_labeled_in_background(&mut self, label: &str) -> Result<PendingSave> {
-        let gathered = self.gather_save(label).await?;
+        self.save_run_in_background(None, label).await
+    }
+
+    /// Native only: [`Self::save_labeled_in_background`] of ensemble member
+    /// `member` (see [`Self::save_member_labeled`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn save_member_labeled_in_background(
+        &mut self,
+        member: u32,
+        label: &str,
+    ) -> Result<PendingSave> {
+        self.save_run_in_background(Some(member), label).await
+    }
+
+    /// Native only: [`Self::save_member_labeled_in_background`] to the store
+    /// at `path`, see [`Self::save_with_path`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn save_member_with_path_labeled_in_background(
+        &mut self,
+        member: u32,
+        path: &str,
+        label: &str,
+    ) -> Result<PendingSave> {
+        self.use_output_path(path);
+        self.save_member_labeled_in_background(member, label).await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn save_run_in_background(
+        &mut self,
+        member: Option<u32>,
+        label: &str,
+    ) -> Result<PendingSave> {
+        let gathered = self.gather_save(member, label).await?;
         let run = data_processor::background_writer::RunToSave {
             output: gathered.output,
             site: gathered.site.clone(),
@@ -2218,8 +2343,8 @@ impl Simulation {
 
     /// Reads what a save writes from the GPU and opens the store.
     #[cfg(not(target_arch = "wasm32"))]
-    async fn gather_save(&mut self, label: &str) -> Result<GatheredSave> {
-        let run = self.collect_run(label).await?;
+    async fn gather_save(&mut self, member: Option<u32>, label: &str) -> Result<GatheredSave> {
+        let run = self.collect_run(member, label).await?;
         let release_area = self.fetch_release_areas().await?.to_vec();
         timer_checkpoint("Peak data fetched");
 
@@ -2321,6 +2446,7 @@ impl Simulation {
     /// without the grid or per-step trajectory readbacks of a save. Trajectory
     /// metrics come from the already-read final simulation info.
     pub async fn run_summary(&mut self) -> Result<RunSummary> {
+        self.require_single_run("the run summary")?;
         if self.state < SimulationState::Finished {
             bail!("Run the simulation before summarizing it");
         }
@@ -2331,6 +2457,231 @@ impl Simulation {
             travel_length_3d: self.sim_info.travel_length_3d,
             travel_vertical_drop: self.sim_info.travel_vertical_drop,
             travel_angle: self.sim_info.travel_angle,
+        })
+    }
+
+    /// Makes the following runs an ensemble: one member per entry of
+    /// `members`, each a run of the DAMPM global model with its friction
+    /// coefficient mu and drag coefficient xi (NaN keeps the setting; a
+    /// friction map cell overrides both). The members share the DEM, the
+    /// terrain analysis and the seeded release and run in the same GPU
+    /// dispatches, each with its own grid, particles, time step and stop
+    /// criteria, so a member ends as a single run with its parameters would.
+    /// An empty list returns to single runs.
+    ///
+    /// The results of an ensemble are read per member (`*_member` and
+    /// `fetch_ensemble_*` methods); the single-run getters refuse them.
+    /// Changing the members keeps a stored initial state: restore it with
+    /// [`Self::restore_initial_state`] and run.
+    pub fn set_ensemble(&mut self, members: Vec<MemberParameters>) -> Result<()> {
+        if let Some(bad) = members.iter().find(|member| {
+            let mu = member.friction_coefficient;
+            !mu.is_nan() && !(mu.is_finite() && mu >= 0.0)
+        }) {
+            bail!(
+                "Friction coefficients must not be negative or infinite, got {}",
+                bad.friction_coefficient
+            );
+        }
+        if let Some(bad) = members.iter().find(|member| {
+            let xi = member.drag_coefficient;
+            !xi.is_nan() && !(xi.is_finite() && xi > 0.0)
+        }) {
+            bail!(
+                "Drag coefficients must be positive and finite, got {}",
+                bad.drag_coefficient
+            );
+        }
+        compute_core::check_ensemble_settings(&self.settings, members.len())?;
+        self.orchestrator.set_ensemble(members)?;
+        self.gpu_cache.reset_simulation_result();
+        Ok(())
+    }
+
+    /// Members of the ensemble, 1 for a single run (see [`Self::set_ensemble`]).
+    pub fn ensemble_size(&self) -> u32 {
+        self.orchestrator.ensemble_size()
+    }
+
+    /// Friction parameters of the ensemble members; empty for a single run.
+    pub fn ensemble(&self) -> &[MemberParameters] {
+        self.orchestrator.ensemble()
+    }
+
+    /// Errors with a pointer to the member getters when the run was an
+    /// ensemble, whose results `what` cannot hold.
+    fn require_single_run(&self, what: &str) -> Result<()> {
+        let members = self.ensemble_size();
+        if members > 1 {
+            bail!(
+                "The run is an ensemble of {members} members: read {what} per member \
+                 (member(k) in Python, the *_member methods in Rust)"
+            );
+        }
+        Ok(())
+    }
+
+    /// Errors unless the finished run has an ensemble member `member`.
+    fn require_member(&self, member: u32) -> Result<()> {
+        if self.state < SimulationState::Finished {
+            bail!("Run the simulation before reading its results");
+        }
+        if member >= self.ensemble_size() {
+            bail!(
+                "Ensemble member {member} does not exist; the ensemble has {} members",
+                self.ensemble_size()
+            );
+        }
+        Ok(())
+    }
+
+    fn grid_cells(&self) -> usize {
+        self.dem.width * self.dem.height
+    }
+
+    /// Run info of every ensemble member, in member order (one entry for a
+    /// single run).
+    pub async fn fetch_ensemble_sim_info(&self) -> Result<Vec<SimInfo>> {
+        self.orchestrator.get_ensemble_sim_info().await
+    }
+
+    /// Run info of ensemble member `member`.
+    pub async fn fetch_member_sim_info(&self, member: u32) -> Result<SimInfo> {
+        self.require_member(member)?;
+        self.fetch_ensemble_sim_info()
+            .await?
+            .get(member as usize)
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("SimInfo of ensemble member {member} not found"))
+    }
+
+    /// Per-cell peak flow thickness of ensemble member `member`, as
+    /// [`Self::fetch_peak_flow_thickness`] of a single run.
+    pub async fn fetch_member_peak_flow_thickness(&self, member: u32) -> Result<Vec<f32>> {
+        self.require_member(member)?;
+        self.orchestrator
+            .read_member_buffer(BufferName::GridPeakFlowThickness, member, self.grid_cells())
+            .await
+    }
+
+    /// Per-cell peak velocity of ensemble member `member`.
+    pub async fn fetch_member_peak_velocity(&self, member: u32) -> Result<Vec<f32>> {
+        self.require_member(member)?;
+        self.orchestrator
+            .read_member_buffer(BufferName::GridPeakVelocity, member, self.grid_cells())
+            .await
+    }
+
+    /// Peak flow thickness of all members, member after member (each
+    /// `height * width` cells).
+    pub async fn fetch_ensemble_peak_flow_thickness(&self) -> Result<Vec<f32>> {
+        self.fetch_ensemble_grid(BufferName::GridPeakFlowThickness)
+            .await
+    }
+
+    /// Peak velocity of all members, member after member.
+    pub async fn fetch_ensemble_peak_velocity(&self) -> Result<Vec<f32>> {
+        self.fetch_ensemble_grid(BufferName::GridPeakVelocity).await
+    }
+
+    async fn fetch_ensemble_grid(&self, name: BufferName) -> Result<Vec<f32>> {
+        if self.state < SimulationState::Finished {
+            bail!("Run the simulation before reading its results");
+        }
+        let mut values: Vec<f32> = self.orchestrator.read_buffer(name).await?;
+        values.truncate(self.ensemble_size() as usize * self.grid_cells());
+        Ok(values)
+    }
+
+    /// Particle xy positions of ensemble member `member`.
+    pub async fn fetch_member_particles_position(&self, member: u32) -> Result<Vec<[f32; 2]>> {
+        self.require_member(member)?;
+        self.orchestrator
+            .read_member_buffer(
+                BufferName::ParticlesPosition,
+                member,
+                self.number_particles as usize,
+            )
+            .await
+    }
+
+    /// Particle masses of ensemble member `member`.
+    pub async fn fetch_member_particles_mass(&self, member: u32) -> Result<Vec<f32>> {
+        self.require_member(member)?;
+        self.orchestrator
+            .read_member_buffer(
+                BufferName::ParticlesMass,
+                member,
+                self.number_particles as usize,
+            )
+            .await
+    }
+
+    /// Particle states of ensemble member `member` (see [`ParticleState`]).
+    pub async fn fetch_member_particles_state(&self, member: u32) -> Result<Vec<u32>> {
+        self.require_member(member)?;
+        self.orchestrator
+            .read_member_buffer(
+                BufferName::ParticlesState,
+                member,
+                self.number_particles as usize,
+            )
+            .await
+    }
+
+    /// Center-of-mass record per step of ensemble member `member`, as
+    /// [`Self::fetch_center_of_mass`] of a single run; needs
+    /// `enable_center_of_mass`.
+    pub async fn fetch_member_center_of_mass(
+        &self,
+        member: u32,
+    ) -> Result<Vec<CenterOfMassResult>> {
+        self.require_member(member)?;
+        if !self.orchestrator.enable_center_of_mass {
+            bail!("The run recorded no center of mass; set enable_center_of_mass to record it");
+        }
+        self.orchestrator
+            .read_member_buffer(
+                BufferName::CenterOfMass,
+                member,
+                self.settings.max_steps as usize + 1,
+            )
+            .await
+    }
+
+    /// [`Self::evaluate`] of ensemble member `member`.
+    pub async fn evaluate_member(
+        &mut self,
+        member: u32,
+        min_peak_flow_thickness: f32,
+        min_peak_velocity: f32,
+    ) -> Result<MassMovementEvaluation> {
+        self.require_member(member)?;
+        if !self.roi_uploaded {
+            bail!("Region of interest must be uploaded before evaluation");
+        }
+        self.orchestrator
+            .evaluate_member(
+                &self.settings,
+                member,
+                min_peak_flow_thickness,
+                min_peak_velocity,
+            )
+            .await
+    }
+
+    /// [`Self::run_summary`] of ensemble member `member`: its particle
+    /// volume and center-of-mass travel.
+    pub async fn member_run_summary(&self, member: u32) -> Result<RunSummary> {
+        let sim_info = self.fetch_member_sim_info(member).await?;
+        let mass = self.fetch_member_particles_mass(member).await?;
+        let mass_total: f64 = mass.iter().map(|&m| f64::from(m)).sum();
+        Ok(RunSummary {
+            release_volume_m3: mass_total as f32 / self.settings.density,
+            travel_length_2d: sim_info.travel_length_2d,
+            travel_length_3d: sim_info.travel_length_3d,
+            travel_vertical_drop: sim_info.travel_vertical_drop,
+            travel_angle: sim_info.travel_angle,
         })
     }
 
@@ -2916,6 +3267,7 @@ impl Simulation {
     /// Per-cell maximum flow thickness over the whole run; requires
     /// [`SimulationState::Finished`].
     pub async fn fetch_peak_flow_thickness(&mut self) -> Result<&[f32]> {
+        self.require_single_run("the peak flow thickness")?;
         if self.state < SimulationState::Finished {
             bail!("Simulation must be finished before reading peak flow thickness buffer");
         }
@@ -3100,6 +3452,7 @@ impl Simulation {
     /// Per-cell maximum flow velocity over the whole run; requires
     /// [`SimulationState::Finished`].
     pub async fn fetch_peak_velocity(&mut self) -> Result<&Vec<f32>> {
+        self.require_single_run("the peak velocity")?;
         if self.state < SimulationState::Finished {
             bail!("Simulation must be finished before reading peak velocity");
         }
@@ -3145,6 +3498,7 @@ impl Simulation {
 
     /// Particle xy positions, flattened as `[x0, y0, x1, y1, ...]`.
     pub async fn fetch_particles_position(&mut self) -> Result<&Vec<[f32; 2]>> {
+        self.require_single_run("the particle positions")?;
         if self.state < SimulationState::ParticlesInitialized {
             bail!("Simulation must be initialized before reading particles");
         }
@@ -3161,6 +3515,7 @@ impl Simulation {
 
     /// Particle horizontal velocities, stored as `[vx, vy]` pairs.
     pub async fn fetch_particles_velocity(&mut self) -> Result<&Vec<[f32; 2]>> {
+        self.require_single_run("the particle velocities")?;
         if self.state < SimulationState::ParticlesInitialized {
             bail!("Simulation must be initialized before reading particles");
         }
@@ -3179,6 +3534,7 @@ impl Simulation {
     /// tangent to the bed; MPMDAC still returns a synthetic zero component. The
     /// terrain-following model has no vertical velocity, asking for it is an error.
     pub async fn fetch_particles_velocity_z(&mut self) -> Result<&Vec<f32>> {
+        self.require_single_run("the particle velocities")?;
         if self.state < SimulationState::ParticlesInitialized {
             bail!("Simulation must be initialized before reading particles");
         }
@@ -3206,6 +3562,7 @@ impl Simulation {
 
     /// Per-particle mass.
     pub async fn fetch_particles_mass(&mut self) -> Result<&Vec<f32>> {
+        self.require_single_run("the particle masses")?;
         if self.state < SimulationState::ParticlesInitialized {
             bail!("Simulation must be initialized before reading particles");
         }
@@ -3224,6 +3581,7 @@ impl Simulation {
     /// p2g deposit of the most recently completed step, i.e. the mass field
     /// the grid physics pass consumed.
     pub async fn fetch_grid_mass(&mut self) -> Result<&Vec<f32>> {
+        self.require_single_run("the grid mass")?;
         if self.state < SimulationState::ParticlesInitialized {
             bail!("Simulation must be initialized before reading grid buffers");
         }
@@ -3254,6 +3612,7 @@ impl Simulation {
 
     /// Per-cell deposited momentum in kg m/s on every GPU, as `u, v` pairs.
     pub async fn fetch_grid_momentum(&mut self) -> Result<&Vec<f32>> {
+        self.require_single_run("the grid momentum")?;
         if self.state < SimulationState::ParticlesInitialized {
             bail!("Simulation must be initialized before reading grid buffers");
         }
@@ -3285,6 +3644,7 @@ impl Simulation {
     /// Per-cell deposited vertical momentum in kg m/s of the DAMPM global
     /// model; zero for every other model (reset_grid clears it each step).
     pub async fn fetch_grid_momentum_z(&mut self) -> Result<&Vec<f32>> {
+        self.require_single_run("the grid momentum")?;
         if self.state < SimulationState::ParticlesInitialized {
             bail!("Simulation must be initialized before reading grid buffers");
         }
@@ -3315,6 +3675,7 @@ impl Simulation {
 
     /// Per-particle elevation values.
     pub async fn fetch_particles_elevation(&mut self) -> Result<&Vec<f32>> {
+        self.require_single_run("the particle elevations")?;
         if self.state < SimulationState::ParticlesInitialized {
             bail!("Simulation must be initialized before reading particles");
         }
@@ -3332,6 +3693,7 @@ impl Simulation {
     /// Decoded per-particle [`ParticleState`] (moving/stopped flags and the
     /// timestep at which each particle stopped).
     pub async fn fetch_particles_state(&mut self) -> Result<&Vec<ParticleState>> {
+        self.require_single_run("the particle states")?;
         if self.state < SimulationState::ParticlesInitialized {
             bail!("Simulation must be initialized before reading particles");
         }
@@ -3361,6 +3723,7 @@ impl Simulation {
     /// Raw center-of-mass record per step (`com_x`, `com_y`, elevation, total
     /// mass); requires simulation to be finished.
     pub async fn fetch_center_of_mass(&mut self) -> Result<&Vec<CenterOfMassResult>> {
+        self.require_single_run("the center of mass")?;
         if self.state < SimulationState::Finished {
             bail!("Simulation must be finished before reading center of mass");
         }
@@ -3681,6 +4044,15 @@ mod tests {
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
         );
+        // the record stride of an ensemble member (center_of_mass_record)
+        orchestrator.add_buffer_with_data(
+            BufferName::SimSettings,
+            &[SimSettings {
+                max_steps: records.len() as u32,
+                ..SimSettings::new()
+            }],
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
         // Exercise the same accumulator as the production center-of-mass
         // dispatch, with synthetic records instead of a terrain reduction.
         // Like production, every record gets its own dispatch: looping over
@@ -3695,8 +4067,8 @@ mod tests {
             r#"
 @compute @workgroup_size(1)
 fn test_trajectory() {
-    update_trajectory(sim_info.timestep);
-    sim_info.timestep += 1u;
+    update_trajectory(sim_info[0].timestep);
+    sim_info[0].timestep += 1u;
 }
 "#
         );
@@ -3723,6 +4095,14 @@ fn test_trajectory() {
                 label: Some("Trajectory accumulator parity"),
                 layout: &pipeline.get_bind_group_layout(0),
                 entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: orchestrator
+                            .resources
+                            .get_buffer(&BufferName::SimSettings)
+                            .unwrap()
+                            .as_entire_binding(),
+                    },
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: orchestrator
@@ -4072,7 +4452,7 @@ fn test_trajectory() {
         let allocations = sim.orchestrator.resources.buffer_sizes();
         let summary = block_on(sim.run_summary()).expect("Failed to summarize run");
         assert_eq!(sim.orchestrator.resources.buffer_sizes(), allocations);
-        let run = block_on(sim.collect_run("GPU parity")).expect("Failed to collect run");
+        let run = block_on(sim.collect_run(None, "GPU parity")).expect("Failed to collect run");
         assert!(sim.gpu_cache.center_of_mass.is_some());
         let records = block_on(sim.fetch_center_of_mass()).unwrap().clone();
         let expected = trajectory_summary_cpu(&records, sim.dem.bounds.xmin, sim.dem.bounds.ymin);
@@ -6504,6 +6884,209 @@ fn test_trajectory() {
             runs.push((thickness, velocity));
         }
         Some(runs)
+    }
+
+    /// What an ensemble member must share bit for bit with the single run
+    /// of its parameters: the run info, the peak fields, the particle
+    /// positions and the evaluation against the outline. The positions are
+    /// sorted: the particle sort ranks the particles of a bin in the order
+    /// their threads run, so the order differs from run to run (the grid
+    /// sums do not depend on it).
+    #[derive(Debug, PartialEq)]
+    struct RunOutcome {
+        sim_info: Vec<u32>,
+        thickness: Vec<u32>,
+        velocity: Vec<u32>,
+        positions: Vec<[u32; 2]>,
+        evaluation: String,
+    }
+
+    fn bits(values: &[f32]) -> Vec<u32> {
+        values.iter().map(|v| v.to_bits()).collect()
+    }
+
+    fn sorted_position_bits(positions: &[[f32; 2]]) -> Vec<[u32; 2]> {
+        let mut bits: Vec<[u32; 2]> = positions.iter().map(|p| p.map(f32::to_bits)).collect();
+        bits.sort_unstable();
+        bits
+    }
+
+    fn sim_info_bits(info: &SimInfo) -> Vec<u32> {
+        let mut bits = vec![info.timestep, info.number_particles, info.flags];
+        bits.extend(
+            [
+                info.dt,
+                info.elapsed_time,
+                info.max_velocity,
+                info.max_flow_thickness,
+                info.grid_elapsed_time,
+                info.travel_length_2d,
+                info.travel_length_3d,
+                info.travel_vertical_drop,
+                info.travel_angle,
+                info.mass_scale,
+                info.momentum_scale,
+            ]
+            .map(f32::to_bits),
+        );
+        bits
+    }
+
+    fn single_run_outcome(sim: &mut Simulation) -> RunOutcome {
+        let info = block_on(sim.fetch_sim_info()).unwrap();
+        RunOutcome {
+            sim_info: sim_info_bits(&info),
+            thickness: bits(block_on(sim.fetch_peak_flow_thickness()).unwrap()),
+            velocity: bits(block_on(sim.fetch_peak_velocity()).unwrap()),
+            positions: sorted_position_bits(block_on(sim.fetch_particles_position()).unwrap()),
+            evaluation: format!("{:?}", block_on(sim.evaluate(0.5, 0.0)).unwrap()),
+        }
+    }
+
+    fn member_outcome(sim: &mut Simulation, member: u32) -> RunOutcome {
+        let info = block_on(sim.fetch_member_sim_info(member)).unwrap();
+        RunOutcome {
+            sim_info: sim_info_bits(&info),
+            thickness: bits(&block_on(sim.fetch_member_peak_flow_thickness(member)).unwrap()),
+            velocity: bits(&block_on(sim.fetch_member_peak_velocity(member)).unwrap()),
+            positions: sorted_position_bits(
+                &block_on(sim.fetch_member_particles_position(member)).unwrap(),
+            ),
+            evaluation: format!(
+                "{:?}",
+                block_on(sim.evaluate_member(member, 0.5, 0.0)).unwrap()
+            ),
+        }
+    }
+
+    /// Runs three members with different mu and xi as single runs and as one
+    /// ensemble on a 96 x 96 DEM of 30 degrees (DAMPM global model, integer
+    /// grid), and asserts every member matches its single run bit for bit.
+    /// The member with mu 0.7 holds the slab on the slope, so with the stop
+    /// criteria it stops long before the others. Returns the member steps.
+    fn run_ensemble_case(
+        stop_criteria: bool,
+        active_tiles: bool,
+        particle_sort: bool,
+        center_of_mass: bool,
+    ) -> Vec<u32> {
+        let size = 96;
+        let mut sim = setup_simple_sim(30.0, 5.0);
+        sim.settings.sim_model = SimModel::GlobalCartesian.as_int();
+        sim.settings.friction_coefficient = 0.2;
+        sim.settings.max_time = 6.0;
+        sim.settings.max_steps = 100_000;
+        if !stop_criteria {
+            sim.settings.velocity_threshold = 0.0;
+            sim.settings.no_new_cells_travel = 0.0;
+        }
+        sim.update_settings(&Settings {
+            enable_active_tiles: Some(active_tiles),
+            integer_atomics: Some(true),
+            enable_center_of_mass: Some(center_of_mass),
+            particle_sort_interval: (!particle_sort).then_some(0),
+            ..Default::default()
+        })
+        .unwrap();
+        sim.set_dem(&create_slope(size, size, 5.0, 30.0), size, size, 5.0)
+            .expect("Failed to set DEM");
+        let mut release = vec![0.0; size * size];
+        let mut roi = vec![false; size * size];
+        for y in size / 2 - 6..size / 2 + 6 {
+            for x in 8..20 {
+                release[y * size + x] = 3.0;
+            }
+            for x in 8..60 {
+                roi[y * size + x] = true;
+            }
+        }
+        sim.set_release_areas(&release)
+            .expect("Failed to set release");
+        sim.set_roi(&roi).expect("Failed to set the outline");
+        block_on(sim.store_initial_state()).expect("Failed to store the initial state");
+
+        let default_drag = sim.settings.drag_coefficient;
+        let members = vec![
+            MemberParameters {
+                friction_coefficient: 0.2,
+                drag_coefficient: f32::NAN,
+            },
+            MemberParameters {
+                friction_coefficient: 0.3,
+                drag_coefficient: 500.0,
+            },
+            MemberParameters {
+                friction_coefficient: 0.7,
+                drag_coefficient: f32::NAN,
+            },
+        ];
+        let singles: Vec<RunOutcome> = members
+            .iter()
+            .map(|member| {
+                sim.settings.friction_coefficient = member.friction_coefficient;
+                sim.settings.drag_coefficient = if member.drag_coefficient.is_nan() {
+                    default_drag
+                } else {
+                    member.drag_coefficient
+                };
+                block_on(sim.restore_initial_state()).expect("Failed to restore");
+                block_on(sim.run()).expect("Failed to run");
+                single_run_outcome(&mut sim)
+            })
+            .collect();
+
+        // the ensemble, whose NaN drag falls back to the settings
+        sim.settings.friction_coefficient = 0.5;
+        sim.settings.drag_coefficient = default_drag;
+        sim.set_ensemble(members.clone()).unwrap();
+        assert_eq!(sim.ensemble_size(), 3);
+        block_on(sim.restore_initial_state()).expect("Failed to restore");
+        block_on(sim.run()).expect("Failed to run the ensemble");
+        let what = format!(
+            "stop criteria {stop_criteria}, active tiles {active_tiles}, particle sort \
+             {particle_sort}, center of mass {center_of_mass}"
+        );
+        for (member, single) in singles.iter().enumerate() {
+            let outcome = member_outcome(&mut sim, member as u32);
+            assert!(
+                outcome.thickness.iter().filter(|&&h| h != 0).count() > 50,
+                "{what}: member {member} reached too few cells"
+            );
+            assert_eq!(&outcome, single, "{what}: member {member}");
+        }
+        assert!(block_on(sim.fetch_peak_flow_thickness()).is_err());
+        assert!(block_on(sim.evaluate(0.5, 0.0)).is_err());
+        assert!(block_on(sim.fetch_member_sim_info(3)).is_err());
+        let steps = block_on(sim.fetch_ensemble_sim_info())
+            .unwrap()
+            .iter()
+            .map(|info| info.timestep)
+            .collect();
+
+        // back to a single run, which repeats the first member
+        sim.settings.friction_coefficient = 0.2;
+        sim.set_ensemble(Vec::new()).unwrap();
+        block_on(sim.restore_initial_state()).expect("Failed to restore");
+        block_on(sim.run()).expect("Failed to run");
+        assert_eq!(
+            single_run_outcome(&mut sim),
+            singles[0],
+            "{what}: single run"
+        );
+        steps
+    }
+
+    #[test_log::test]
+    fn test_ensemble_members_match_single_runs() {
+        // active tiles with the center of mass, and their fused step end
+        for center_of_mass in [true, false] {
+            let steps = run_ensemble_case(true, true, true, center_of_mass);
+            // the slab of mu 0.7 stays on the slope and stops early
+            assert!(steps[2] < steps[0] / 2, "{steps:?}");
+        }
+        // the whole grid and the direct P2G, until max_time
+        let steps = run_ensemble_case(false, false, false, true);
+        assert_ne!(steps[0], steps[1], "the members keep their own time step");
     }
 
     /// Asserts `left` and `right` agree within `1e-3` of the larger field

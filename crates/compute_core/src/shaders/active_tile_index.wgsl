@@ -1,9 +1,16 @@
 // Active tiles: the grid passes of the DAMPM global model run only on the
 // WG_SIZE_2D x WG_SIZE_2D tiles that hold particles
-// (or held them in the last step), one workgroup per entry of active_tiles,
-// dispatched indirectly with the tile count that active_tiles.wgsl builds.
-// Pure library module: the importing shader declares active_tiles and imports
-// constants.wgsl and sim_settings.wgsl.
+// (or held them in the last step), one workgroup per entry of a member's
+// tile list, dispatched indirectly with the counts that active_tiles.wgsl
+// builds. The ActiveTiles buffer holds the indirect dispatch arguments in its
+// first ACTIVE_TILE_LISTS words (x = the largest tile count of the ensemble
+// members, y = 1, z = the number of members), then one list per member: its
+// tile count followed by number_of_tiles() slots for its tiles.
+// Pure library module: the importing shader imports constants.wgsl,
+// sim_settings.wgsl and sim_info.wgsl (member).
+
+// words of the indirect dispatch arguments ahead of the tile lists
+const ACTIVE_TILE_LISTS: u32 = 3u;
 
 // tiles per grid row
 fn active_tiles_per_row() -> u32 {
@@ -22,8 +29,8 @@ fn tile_coordinates(tile: u32) -> vec2u {
     return vec2u(tile % per_row, tile / per_row);
 }
 
-// grid cell of invocation `local` in the workgroup of active tile entry
-// `workgroup`; cells beyond the grid edge belong to partial edge tiles
-fn active_tile_cell(workgroup: u32, local: vec2u) -> vec2u {
-    return tile_coordinates(active_tiles[workgroup]) * WG_SIZE_2D + local;
+// word of this invocation's member's tile count in ActiveTiles; its tiles
+// follow it
+fn active_tile_list() -> u32 {
+    return ACTIVE_TILE_LISTS + member * (number_of_tiles() + 1u);
 }

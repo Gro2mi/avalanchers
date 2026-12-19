@@ -26,7 +26,6 @@ import csv
 import pathlib
 
 import numpy as np
-
 from run_ppc_convergence_test import OUT_DIR as PPC_OUT_DIR
 from run_ppc_convergence_test import SETTINGS, iou, rel_l2, run
 
@@ -111,19 +110,19 @@ def main(argv=None):
     s3d = np.array([r["travel_length_3d"] for r in rows])
     lines = [
         f"seeds: {len(rows)} (N_ppc = {CFG['ppc']}, CFL {settings['cfl']})",
-        f"fixed seed repeats bit for bit: {all(repeat_identical)} "
-        f"({sum(repeat_identical)}/{len(repeat_identical)})",
+        (f"fixed seed repeats bit for bit: {all(repeat_identical)} "
+        f"({sum(repeat_identical)}/{len(repeat_identical)})"),
         "against the first seed (median, max over the other seeds):",
-        f"  L2 h_max  {np.median([r['l2_pft'] for r in others]):.4f}, "
-        f"{max(r['l2_pft'] for r in others):.4f}",
-        f"  L2 v_max  {np.median([r['l2_pfv'] for r in others]):.4f}, "
-        f"{max(r['l2_pfv'] for r in others):.4f}",
-        f"  IoU       {np.median([r['iou'] for r in others]):.4f}, "
-        f"min {min(r['iou'] for r in others):.4f}",
-        f"travel angle: mean {alpha.mean():.3f} deg, std {alpha.std(ddof=1):.4f} deg, "
-        f"range {alpha.max() - alpha.min():.4f} deg",
-        f"travel length s_3D: mean {s3d.mean():.1f} m, std {s3d.std(ddof=1):.2f} m, "
-        f"range {s3d.max() - s3d.min():.2f} m",
+        (f"  L2 h_max  {np.median([r['l2_pft'] for r in others]):.4f}, "
+        f"{max(r['l2_pft'] for r in others):.4f}"),
+        (f"  L2 v_max  {np.median([r['l2_pfv'] for r in others]):.4f}, "
+        f"{max(r['l2_pfv'] for r in others):.4f}"),
+        (f"  IoU       {np.median([r['iou'] for r in others]):.4f}, "
+        f"min {min(r['iou'] for r in others):.4f}"),
+        (f"travel angle: mean {alpha.mean():.3f} deg, std {alpha.std(ddof=1):.4f} deg, "
+        f"range {alpha.max() - alpha.min():.4f} deg"),
+        (f"travel length s_3D: mean {s3d.mean():.1f} m, std {s3d.std(ddof=1):.2f} m, "
+        f"range {s3d.max() - s3d.min():.2f} m"),
     ]
     print()
     print("\n".join(lines))

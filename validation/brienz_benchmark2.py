@@ -10,37 +10,35 @@ AvaFrame com1DFA, 7.8 h for RAMMS::AVALANCHE).
 
 Setup, data source and the differences to the paper are described in ``brienz_benchmark_common.py``.
 
-Batched ensemble (default): a single run of 7700 particles leaves the GPU mostly idle, as every time
-step pays a fixed dispatch overhead. ``--batch-size`` runs (default 25) are therefore simulated side
-by side as tiles of one grid: copies of the DEM and the release, separated by gutters of missing DEM
-data, which stop any particle that reaches them, so the tiles cannot interact. Each tile gets its own
-mu and xi through the friction map of the DAMPM global model (``PySimulation.set_friction_map``).
-The tiles of a batch share the time step (the smallest CFL step of all of them, so every tile is
-integrated at least as finely as on its own) and the end at ``max_time``. Their peak fields agree
-with single runs to within the effect of that smaller step.
+Ensembles (default): a single run of 7700 particles leaves the GPU mostly idle, as every time step
+pays a fixed dispatch overhead. ``--ensemble-size`` runs (default 250) are therefore integrated as
+the members of one ensemble (``PySimulation.set_ensemble``): they share the DEM, its terrain
+analysis and the seeded release, and run in the same GPU dispatches with the member index in the
+workgroup z coordinate. Each member has its own grid, particles, mu and xi, time step and stop
+criteria, so its results are those of a single run with its parameters, bit for bit on the integer
+grid (``--check-sequential N`` reruns N members one at a time and asserts it). Its run info (time
+steps, stop flags, center-of-mass travel with ``--center-of-mass``) is written per run to runs.csv.
 
-Within a batch, the grid passes run only on the 16x16 tiles that hold particles
-(``enable_active_tiles``; ``--no-active-tiles`` runs them on the whole grid, for comparison).
+The grid passes run only on the 16x16 tiles that hold particles (``enable_active_tiles``;
+``--no-active-tiles`` runs them on the whole grid, for comparison).
 
 ``--sequential`` runs one simulation after the other instead, optionally spread over ``--workers``
 processes that share the GPU.
 
 Usage:
-    python validation/brienz_benchmark2.py                       # 1000 runs, 25 per batch
-    python validation/brienz_benchmark2.py --batch-size 50
+    python validation/brienz_benchmark2.py                       # 1000 runs, 250 per ensemble
+    python validation/brienz_benchmark2.py --ensemble-size 500 --center-of-mass
     python validation/brienz_benchmark2.py --sequential --workers 2
-    python validation/brienz_benchmark2.py --n-mu 4 --n-xi 3 --repeat 1   # quick check
+    python validation/brienz_benchmark2.py --n-mu 4 --n-xi 3 --repeat 1 --check-sequential 3
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
-import math
 import multiprocessing as mp
 import os
 import time
-from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -48,6 +46,7 @@ from brienz_benchmark_common import (
     DEFAULT_DATA_DIR,
     END_TIME,
     REPO_ROOT,
+    SIM_MAX_TIME,
     WARNING_FLAGS_MASK,
     WARNING_FLAGS_NOTE,
     adapter_description,
@@ -63,11 +62,9 @@ from brienz_benchmark_common import (
 )
 
 RESOLUTION = 5  # m
-# simulation steps of the profiled batches (--profile)
+# simulation steps of the profiled ensembles (--profile)
 pass_steps = [0]
-# Missing DEM data between the tiles, in cells: wider than the 3-cell transfer stencil, so no node
-# of one tile ever receives mass from another
-DEFAULT_GUTTER = 8
+DEFAULT_ENSEMBLE_SIZE = 250
 
 # Paper, Sec. 3.3.3 / Fig. 10, Benchmark 2 (1000 simulations, 5 m, 32 CPU threads)
 PAPER_RUNTIMES_S = {
@@ -102,169 +99,109 @@ def write_rows(out_dir: Path, rows: list[dict]) -> None:
         writer.writerows(rows)
 
 
-# --- batched ensemble -------------------------------------------------------------------------
+# --- ensembles -------------------------------------------------------------------------------
 
 
-@dataclass
-class TiledBatch:
-    """One simulation holding ``len(tiles)`` copies of the terrain and release side by side."""
-
-    sim: object
-    tiles: list[tuple[slice, slice]]
-    friction_coefficient: np.ndarray
-    drag_coefficient: np.ndarray
-
-
-def tile_layout(
-    count: int, shape: tuple[int, int], gutter: int
-) -> tuple[tuple[int, int], list[tuple[slice, slice]]]:
-    """Arranges ``count`` tiles of ``shape`` in a near-square grid with ``gutter`` cells around each."""
-    ny, nx = shape
-    cols = max(1, round(math.sqrt(count * ny / nx)))
-    rows = math.ceil(count / cols)
-    tiles = []
-    for k in range(count):
-        row, col = divmod(k, cols)
-        y0 = gutter + row * (ny + gutter)
-        x0 = gutter + col * (nx + gutter)
-        tiles.append((slice(y0, y0 + ny), slice(x0, x0 + nx)))
-    return (rows * (ny + gutter) + gutter, cols * (nx + gutter) + gutter), tiles
+def run_ensemble_to_end_time(sim) -> list:
+    """Runs the ensemble until ``max_time`` ends every member and returns their final infos."""
+    sim.run()
+    infos = sim.ensemble_sim_info
+    early = [k for k, info in enumerate(infos) if not info.flags & SIM_MAX_TIME]
+    if early:
+        raise RuntimeError(f"members {early} ended before max_time: {infos[early[0]]}")
+    return infos
 
 
-def build_batch(
-    avalanchers,
-    settings: dict,
-    dem: np.ndarray,
-    release: np.ndarray,
-    cell_size: float,
-    count: int,
-    gutter: int,
-    gpu,
-) -> TiledBatch:
-    (height, width), tiles = tile_layout(count, dem.shape, gutter)
-    big_dem = np.full((height, width), np.nan, dtype=np.float32)
-    big_release = np.zeros((height, width), dtype=np.float32)
-    for tile in tiles:
-        big_dem[tile] = dem
-        big_release[tile] = release
-    friction_coefficient = np.full((height, width), np.nan, dtype=np.float32)
-    drag_coefficient = np.full((height, width), np.nan, dtype=np.float32)
-
-    sim = avalanchers.PySimulation.new(gpu)
-    sim.create(
-        {
-            key: value
-            for key, value in settings.items()
-            if key not in ("dem_path", "release_areas_path")
-        }
-    )
-    sim.set_dem_with_bounds(
-        big_dem, cell_size, 0.0, width * cell_size, 0.0, height * cell_size, 1.0
-    )
-    sim.set_release_areas(big_release)
-    # a map must exist before the initial state is stored, which sizes its texture
-    sim.set_friction_map(friction_coefficient, drag_coefficient)
-    sim.store_initial_state()
-    return TiledBatch(sim, tiles, friction_coefficient, drag_coefficient)
-
-
-def edge_cells(dem: np.ndarray, width: int = 2) -> np.ndarray:
-    """Cells with DEM data within ``width`` cells of missing data or the grid border.
-
-    Flow recorded there reached the edge of the terrain, which the run flags with
-    PARTICLE_OUT_OF_DEM_DATA (0x8) for the whole batch. The nodes right next to missing data
-    have no bed normal and record no peaks, so a band of two cells matches that flag.
-    """
-    invalid = np.pad(~np.isfinite(dem), width, constant_values=True)
-    near_invalid = np.zeros(dem.shape, dtype=bool)
-    ny, nx = dem.shape
-    for dy in range(2 * width + 1):
-        for dx in range(2 * width + 1):
-            near_invalid |= invalid[dy : dy + ny, dx : dx + nx]
-    return np.isfinite(dem) & near_invalid
-
-
-def run_batched(
+def run_ensembles(
     grid,
     data_dir: Path,
     out_dir: Path,
-    batch_size: int,
-    gutter: int,
+    ensemble_size: int,
     gpu,
     active_tiles: bool = True,
+    center_of_mass: bool = False,
 ) -> tuple[float, list]:
-    """Runs the ensemble in tiled batches; returns the wall-clock time (s) and the per-run rows."""
+    """Runs the ensemble in ensembles of ``ensemble_size`` members; returns the wall-clock time (s)
+    and the per-run rows."""
     import avalanchers
 
     out_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.perf_counter()
     settings = base_settings(data_dir, RESOLUTION, active_tiles)
-    # one prepared run gives the terrain and the rasterized release polygon of a tile
-    template = avalanchers.PySimulation.new(gpu)
-    template.create(settings)
-    template.prepare()
-    dem = template.dem.copy()
-    release = (template.release_areas > 0).astype(np.float32)
-    cell_size = template.cell_size
-    del template
-    edges = edge_cells(dem)
-    pft_out, pv_out = open_outputs(out_dir, len(grid), dem.shape)
+    settings["enable_center_of_mass"] = center_of_mass
+    sim = avalanchers.PySimulation.new(gpu)
+    sim.create(settings)
+    # terrain analysis, release and particle seeding once for every member
+    sim.store_initial_state()
+    pft_out, pv_out = open_outputs(out_dir, len(grid), sim.dem.shape)
 
-    batches: dict[int, TiledBatch] = {}
     rows = []
-    jobs = list(enumerate(grid))
-    for batch_index, start in enumerate(range(0, len(jobs), batch_size)):
-        members = jobs[start : start + batch_size]
+    for ensemble, start in enumerate(range(0, len(grid), ensemble_size)):
+        members = grid[start : start + ensemble_size]
         t0 = time.perf_counter()
-        batch = batches.get(len(members))
-        if batch is None:
-            batch = build_batch(
-                avalanchers,
-                settings,
-                dem,
-                release,
-                cell_size,
-                len(members),
-                gutter,
-                gpu,
-            )
-            batches[len(members)] = batch
-        for tile, (_, (mu, xi)) in zip(batch.tiles, members):
-            batch.friction_coefficient[tile] = mu
-            batch.drag_coefficient[tile] = xi
-        sim = batch.sim
-        sim.set_friction_map(batch.friction_coefficient, batch.drag_coefficient)
+        sim.set_ensemble(
+            friction_coefficient=[mu for mu, _ in members],
+            drag_coefficient=[xi for _, xi in members],
+        )
         sim.restore_initial_state()
-        info = run_to_end_time(sim)
+        infos = run_ensemble_to_end_time(sim)
         collect_pass_times(sim)
-        pass_steps[0] += info.timestep
-        pft = sim.peak_flow_thickness
-        pv = sim.peak_velocity
-        for tile, (index, _) in zip(batch.tiles, members):
-            pft_out[index] = pft[tile]
-            pv_out[index] = pv[tile]
+        pass_steps[0] += max(info.timestep for info in infos)
+        pft_out[start : start + len(members)] = sim.ensemble_peak_flow_thickness
+        pv_out[start : start + len(members)] = sim.ensemble_peak_velocity
         wall = time.perf_counter() - t0
-        for tile, (index, (mu, xi)) in zip(batch.tiles, members):
-            rows.append(
-                {
-                    "index": index,
-                    "mu": mu,
-                    "xi": xi,
-                    "batch": batch_index,
-                    "timesteps": info.timestep,
-                    "simulated_time_s": round(info.elapsed_time, 4),
-                    "number_particles": info.number_particles // len(members),
-                    "flags": hex(info.flags),
-                    # per tile: the batch's warning flags are shared by all of its tiles
-                    "reached_dem_edge": bool((pft[tile][edges] > 0.0).any()),
-                    "wall_batch_s": round(wall, 4),
-                    "wall_per_run_s": round(wall / len(members), 4),
-                }
-            )
+        for k, ((mu, xi), info) in enumerate(zip(members, infos)):
+            row = {
+                "index": start + k,
+                "mu": mu,
+                "xi": xi,
+                "ensemble": ensemble,
+                "timesteps": info.timestep,
+                "simulated_time_s": round(info.elapsed_time, 4),
+                "number_particles": info.number_particles,
+                "flags": hex(info.flags),
+                "reached_dem_edge": bool(info.flags & WARNING_FLAGS_MASK),
+            }
+            if center_of_mass:
+                row["travel_length_2d_m"] = round(info.travel_length_2d, 3)
+                row["travel_length_3d_m"] = round(info.travel_length_3d, 3)
+                row["travel_angle_deg"] = round(info.travel_angle, 3)
+            row["wall_ensemble_s"] = round(wall, 4)
+            row["wall_per_run_s"] = round(wall / len(members), 4)
+            rows.append(row)
     pft_out.flush()
     pv_out.flush()
     write_rows(out_dir, rows)
     return time.perf_counter() - t_start, rows
+
+
+def check_sequential(
+    grid, data_dir: Path, out_dir: Path, count: int, gpu, active_tiles: bool
+) -> None:
+    """Reruns ``count`` runs spread over the grid one at a time and asserts that their peak fields
+    equal the ones the ensembles wrote, bit for bit (the integer grid repeats exactly)."""
+    import avalanchers
+
+    pft = np.load(out_dir / "peak_flow_thickness.npy", mmap_mode="r")
+    pv = np.load(out_dir / "peak_velocity.npy", mmap_mode="r")
+    sim = avalanchers.PySimulation.new(gpu)
+    sim.create(base_settings(data_dir, RESOLUTION, active_tiles))
+    sim.store_initial_state()
+    indices = np.unique(np.linspace(0, len(grid) - 1, count).round().astype(int))
+    for index in indices:
+        mu, xi = grid[index]
+        sim.update_settings({"friction_coefficient": mu, "drag_coefficient": xi})
+        sim.restore_initial_state()
+        run_to_end_time(sim)
+        np.testing.assert_array_equal(
+            sim.peak_flow_thickness, pft[index], f"run {index}: peak flow thickness"
+        )
+        np.testing.assert_array_equal(
+            sim.peak_velocity, pv[index], f"run {index}: peak velocity"
+        )
+    print(
+        f"{len(indices)} runs rerun one at a time match their ensemble members bit for bit"
+    )
 
 
 # --- sequential runs --------------------------------------------------------------------------
@@ -363,21 +300,27 @@ def main() -> None:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument(
-        "--batch-size",
+        "--ensemble-size",
         type=int,
-        default=25,
-        help="runs simulated side by side (default 25)",
+        default=DEFAULT_ENSEMBLE_SIZE,
+        help=f"runs integrated together as one ensemble (default {DEFAULT_ENSEMBLE_SIZE})",
     )
     parser.add_argument(
-        "--gutter",
+        "--center-of-mass",
+        action="store_true",
+        help="record the center-of-mass travel of every run in runs.csv (two passes per step)",
+    )
+    parser.add_argument(
+        "--check-sequential",
         type=int,
-        default=DEFAULT_GUTTER,
-        help=f"cells of missing data between the tiles of a batch (default {DEFAULT_GUTTER})",
+        default=0,
+        metavar="N",
+        help="rerun N runs one at a time and assert they equal their ensemble members",
     )
     parser.add_argument(
         "--sequential",
         action="store_true",
-        help="one simulation at a time instead of batches",
+        help="one simulation at a time instead of ensembles",
     )
     parser.add_argument(
         "--workers",
@@ -424,8 +367,10 @@ def main() -> None:
         os.environ["BRIENZ_PROFILE"] = "1"
     if not args.sequential and (args.workers != 1 or args.zarr):
         parser.error("--workers and --zarr need --sequential")
-    if args.batch_size < 1 or args.gutter < 4:
-        parser.error("--batch-size must be at least 1 and --gutter at least 4")
+    if args.sequential and (args.center_of_mass or args.check_sequential):
+        parser.error("--center-of-mass and --check-sequential need ensembles")
+    if args.ensemble_size < 1:
+        parser.error("--ensemble-size must be at least 1")
 
     import avalanchers
 
@@ -437,7 +382,7 @@ def main() -> None:
     if args.sequential:
         mode = f"sequential, {args.workers} worker(s), output: {'zarr' if args.zarr else 'npy'}"
     else:
-        mode = f"batches of {min(args.batch_size, len(grid))} tiles, output: npy"
+        mode = f"ensembles of {min(args.ensemble_size, len(grid))} members, output: npy"
     print(
         f"Ensemble: {len(grid)} runs ({args.n_mu} mu x {args.n_xi} xi), {END_TIME:.0f} s each, {mode}"
     )
@@ -463,14 +408,14 @@ def main() -> None:
                 not args.no_active_tiles,
             )
         else:
-            wall, rows = run_batched(
+            wall, rows = run_ensembles(
                 grid,
                 args.data_dir,
                 args.out_dir,
-                args.batch_size,
-                args.gutter,
+                args.ensemble_size,
                 args.gpu,
                 not args.no_active_tiles,
+                args.center_of_mass,
             )
         wall_times.append(wall)
         print(
@@ -503,6 +448,15 @@ def main() -> None:
         print(f"Extrapolated to 1000 runs: {format_duration(best * scale)}")
     print_comparison("1000 runs", best * scale, PAPER_RUNTIMES_S)
     print_pass_times(pass_steps[0])
+    if args.check_sequential:
+        check_sequential(
+            grid,
+            args.data_dir,
+            args.out_dir,
+            args.check_sequential,
+            args.gpu,
+            not args.no_active_tiles,
+        )
     print(f"Results in {args.out_dir}")
 
 

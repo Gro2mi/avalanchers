@@ -1,5 +1,13 @@
 // Simulation state shared between the passes: the SimInfo buffer with its
 // status flags and the atomic accumulators. Must mirror the Rust layouts.
+// Both buffers hold one entry per ensemble member (ensemble.wgsl), bound as
+// array<SimInfo> and array<AtomicValues> and read at [member].
+
+// Ensemble member of this invocation: the entry points of the ensemble passes
+// set it from the workgroup z coordinate before anything else; every other
+// pass works on member 0. A private variable counts as non-uniform, so no
+// branch ahead of a barrier may depend on it.
+var<private> member: u32 = 0u;
 
 struct SimInfo {
     timestep: u32,
@@ -26,7 +34,10 @@ struct SimInfo {
     // (SimSettings::no_new_cells_window), which also sizes the buffer:
     // travel / cfl on the GPU may round the other way on a tie
     no_new_cells_window: u32,
-    _pad1: u32,
+    // particles per ensemble member: member k's particles start at
+    // k * particle_stride in every particle buffer (ensemble.wgsl); set by the
+    // CPU, equal in all members
+    particle_stride: u32,
 };
 
 const SIM_INFO_OUT_OF_BOUNDS: u32 = 1u << 0u;

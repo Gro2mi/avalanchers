@@ -5,6 +5,16 @@ All notable changes to this project might be documented in this file.
 ## [Unreleased]
 
 ### Added
+- Ensembles (DAMPM global model): `set_ensemble(friction_coefficient=[...], drag_coefficient=[...])`
+  runs K members with their own mu and xi on one DEM, in the same GPU dispatches, with the member
+  index as the workgroup z coordinate. Each member has its own grid, particles, time step, stop
+  criteria and center-of-mass travel, and ends as the single run with its parameters would, bit
+  for bit with integer atomics. Read a member's results with `sim.member(k)` (`sim_info`,
+  `peak_*`, `particles_*`, `evaluate`, `run_summary`, `save`) or all members with
+  `ensemble_sim_info` and `ensemble_peak_*` as (K, height, width) arrays; the single-run getters
+  raise for K > 1. Not available with entrainment, the forest model, the weak-form pressure, the
+  biggest-blob center of mass or `enable_timestep_data`. See
+  [docs/model_conventions.md](docs/model_conventions.md#ensembles).
 - `particle_seed` setting (CLI `--particle-seed`, default 42): seed of the random particle
   positions in the release cells, until now fixed to 42 in the seeding shader. The default gives
   the same particles, results and result hashes as before. Changing it seeds the particles again
@@ -20,6 +30,16 @@ All notable changes to this project might be documented in this file.
 - `verification/run_cfl_convergence_test.py` uses CFL 0.2 as reference (was 0.05) and lists the
   runs at CFL 0.1 and 0.05 below it (`--finer-cfl`), since the results drift rather than converge
   for smaller steps. The table and CSV gain the size of the affected area.
+
+### Changed
+- `validation/brienz_benchmark2.py` runs its parameter grid as ensembles (`--ensemble-size`,
+  default 250) instead of DEM copies side by side; `--batch-size` and `--gutter` are gone.
+  `runs.csv` has one row per run with its own time steps, flags and DEM-edge stop, the travel
+  length with `--center-of-mass`, and `--check-sequential N` reruns N members alone and checks
+  that their peak fields match.
+- The tiled grid physics and the grid-to-particle pass that marks the tiles bind 16 storage
+  buffers (one more, for the per-member friction parameters). GPUs that allow only 15 per stage
+  run these passes on the whole grid.
 
 ### Fixed
 - The no-new-cells stop criterion counted the newly reached cells with a non-atomic

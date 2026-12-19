@@ -366,3 +366,96 @@ def test_gpu_pass_times():
     assert all(ms >= 0.0 and count > 0 for ms, count in times.values())
     sim.reset_gpu_pass_times()
     assert sim.gpu_pass_times == {}
+
+
+def test_ensemble_members_match_single_runs():
+    mus = [0.6, 0.3, 0.15]
+    xis = [300.0, 1000.0, float("nan")]
+    sim, shape = friction_map_simulation()
+    # only the integer grid repeats bit for bit
+    sim.update_settings({"integer_atomics": True, "enable_center_of_mass": True})
+    sim.store_initial_state()
+    singles = []
+    for mu, xi in zip(mus, xis):
+        drag = 300.0 if np.isnan(xi) else xi
+        sim.update_settings({"friction_coefficient": mu, "drag_coefficient": drag})
+        sim.restore_initial_state()
+        sim.run()
+        singles.append(
+            (
+                sim.peak_flow_thickness.copy(),
+                sim.peak_velocity.copy(),
+                sim.sim_info["timestep"],
+                sim.run_summary(),
+                len(sim.particles_mass),
+            )
+        )
+
+    # the NaN drag of the last member keeps the setting
+    sim.update_settings({"friction_coefficient": 0.6, "drag_coefficient": 300.0})
+    sim.set_ensemble(friction_coefficient=mus, drag_coefficient=xis)
+    assert sim.ensemble_size == 3
+    sim.restore_initial_state()
+    sim.run()
+    thickness = sim.ensemble_peak_flow_thickness
+    velocity = sim.ensemble_peak_velocity
+    assert thickness.shape == (3, *shape)
+    assert [info["timestep"] for info in sim.ensemble_sim_info] == [
+        steps for _, _, steps, _, _ in singles
+    ]
+    for k, (h, v, steps, summary, particles) in enumerate(singles):
+        member = sim.member(k)
+        assert member.index == k
+        assert member.friction_coefficient == pytest.approx(mus[k])
+        np.testing.assert_array_equal(member.peak_flow_thickness, h)
+        np.testing.assert_array_equal(member.peak_velocity, v)
+        np.testing.assert_array_equal(thickness[k], h)
+        np.testing.assert_array_equal(velocity[k], v)
+        assert member.sim_info["timestep"] == steps
+        assert member.run_summary() == summary
+        assert member.particles_position_xy.shape == (particles, 2)
+        assert member.particles_mass.shape == (particles,)
+    assert sim.member(2).drag_coefficient == 300.0
+    assert (thickness[2] > 0.01).sum() > (thickness[0] > 0.01).sum()
+
+    # the single-run getters refuse an ensemble
+    for getter in ("peak_flow_thickness", "sim_info", "particles_mass"):
+        with pytest.raises(RuntimeError, match="ensemble"):
+            getattr(sim, getter)
+    with pytest.raises(RuntimeError, match="ensemble"):
+        sim.run_summary()
+    with pytest.raises(IndexError):
+        sim.member(3)
+
+    # another ensemble size reuses the stored state, then single runs again
+    sim.set_ensemble(friction_coefficient=[mus[0]])
+    sim.restore_initial_state()
+    sim.run()
+    np.testing.assert_array_equal(sim.member(0).peak_flow_thickness, singles[0][0])
+    sim.set_ensemble()
+    assert sim.ensemble_size == 1
+    sim.restore_initial_state()
+    sim.run()
+    np.testing.assert_array_equal(sim.peak_flow_thickness, singles[0][0])
+
+
+def test_ensemble_rejects_what_it_does_not_support():
+    sim, _ = friction_map_simulation()
+    with pytest.raises(ValueError, match="members"):
+        sim.set_ensemble(friction_coefficient=[0.2, 0.3], drag_coefficient=[500.0])
+    with pytest.raises(RuntimeError, match="positive"):
+        sim.set_ensemble(drag_coefficient=[0.0, 500.0])
+    with pytest.raises(RuntimeError, match="entrainment"):
+        sim.update_settings({"enable_entrainment": True})
+        sim.set_ensemble(friction_coefficient=[0.2, 0.3])
+    sim.update_settings({"enable_entrainment": False})
+    # a member's friction parameters only apply to the global model
+    sim.set_ensemble(friction_coefficient=[0.2])
+    sim.update_settings({"sim_model": "dampm-terrain-following"})
+    with pytest.raises(RuntimeError, match="DAMPM global"):
+        sim.prepare()
+        sim.run()
+    with pytest.raises(RuntimeError, match="DAMPM global"):
+        sim.set_ensemble(friction_coefficient=[0.2])
+    sim.set_ensemble()
+    sim.run()

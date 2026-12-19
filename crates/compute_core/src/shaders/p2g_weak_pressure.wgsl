@@ -9,7 +9,7 @@
 // force of a particle on its own stencil vanish, so a lone particle no longer
 // pushes itself across the grid; a thin front node is still pushed by the
 // full pressure of the particles behind it.
-@group(0) @binding(1) var<storage, read_write> sim_info: SimInfo;
+@group(0) @binding(1) var<storage, read_write> sim_info: array<SimInfo>;
 @group(0) @binding(2) var<storage> particles_position: array<vec2<f32>>;
 @group(0) @binding(3) var<storage> particles_mass: array<f32>;
 @group(0) @binding(4) var<storage> grid_mass: array<u32>; // no_atomic_float
@@ -32,14 +32,14 @@ fn p2g_weak_pressure(@builtin(global_invocation_id) id: vec3u) {
 // holds the bed normal, and flying particles are skipped like in p2g_3d.
 @compute @workgroup_size(WG_SIZE_1D, 1, 1)
 fn p2g_weak_pressure_3d(@builtin(global_invocation_id) id: vec3u) {
-    if id.x < sim_info.number_particles && (particles_state[id.x] & PARTICLE_FLYING) != 0u {
+    if id.x < sim_info[member].number_particles && (particles_state[id.x] & PARTICLE_FLYING) != 0u {
         return;
     }
     add_weak_pressure(id.x, true);
 }
 
 fn add_weak_pressure(particle: u32, bed_normal_texture: bool) {
-    if particle >= sim_info.number_particles || (sim_info.flags & SIM_INFO_STOPPED) != 0u {
+    if particle >= sim_info[member].number_particles || (sim_info[member].flags & SIM_INFO_STOPPED) != 0u {
         return;
     }
     // the border guard of p2g_2d / p2g_3d: only particles that deposited mass push
@@ -236,6 +236,14 @@ fn no_new_cells_enabled() -> bool {
 // BEGIN sim_info.wgsl
 // Simulation state shared between the passes: the SimInfo buffer with its
 // status flags and the atomic accumulators. Must mirror the Rust layouts.
+// Both buffers hold one entry per ensemble member (ensemble.wgsl), bound as
+// array<SimInfo> and array<AtomicValues> and read at [member].
+
+// Ensemble member of this invocation: the entry points of the ensemble passes
+// set it from the workgroup z coordinate before anything else; every other
+// pass works on member 0. A private variable counts as non-uniform, so no
+// branch ahead of a barrier may depend on it.
+var<private> member: u32 = 0u;
 
 struct SimInfo {
     timestep: u32,
@@ -262,7 +270,10 @@ struct SimInfo {
     // (SimSettings::no_new_cells_window), which also sizes the buffer:
     // travel / cfl on the GPU may round the other way on a tie
     no_new_cells_window: u32,
-    _pad1: u32,
+    // particles per ensemble member: member k's particles start at
+    // k * particle_stride in every particle buffer (ensemble.wgsl); set by the
+    // CPU, equal in all members
+    particle_stride: u32,
 };
 
 const SIM_INFO_OUT_OF_BOUNDS: u32 = 1u << 0u;
@@ -519,10 +530,10 @@ fn reference_node_mass() -> f32 {
 }
 // largest node mass (kg) and momentum component (kg m/s) the integers hold
 fn max_node_mass() -> f32 {
-    return sim_info.mass_scale * reference_node_mass();
+    return sim_info[member].mass_scale * reference_node_mass();
 }
 fn max_node_momentum() -> f32 {
-    return sim_info.momentum_scale * reference_node_mass() * MAX_FLOW_VELOCITY;
+    return sim_info[member].momentum_scale * reference_node_mass() * MAX_FLOW_VELOCITY;
 }
 // integer units per kg
 fn mass_factor() -> f32 {
@@ -533,7 +544,7 @@ fn inv_mass_factor() -> f32 {
 }
 // kg per unit of the last step's grid mass (MPMDAC's grid_mass_previous)
 fn previous_inv_mass_factor() -> f32 {
-    return sim_info.previous_mass_scale * reference_node_mass() / QUANTIZATION_U32_RANGE;
+    return sim_info[member].previous_mass_scale * reference_node_mass() / QUANTIZATION_U32_RANGE;
 }
 // integer units per kg m/s
 fn momentum_factor() -> f32 {

@@ -84,7 +84,29 @@ pub struct ChamferParams {
 pub struct EvaluationParams {
     pub min_peak_flow_thickness: f32,
     pub min_peak_velocity: f32,
-    pub _padding: [f32; 2],
+    /// Ensemble member whose peak fields are evaluated; 0 for a single run.
+    pub member: u32,
+    pub _padding: u32,
+}
+
+/// GPU layout mirror of the MemberParameters struct in member_parameters.wgsl:
+/// the friction parameters of one ensemble member. A NaN value uses the
+/// setting ([`SimSettings::friction_coefficient`],
+/// [`SimSettings::drag_coefficient`]); a friction map cell overrides both.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct MemberParameters {
+    pub friction_coefficient: f32,
+    pub drag_coefficient: f32,
+}
+
+impl Default for MemberParameters {
+    fn default() -> Self {
+        Self {
+            friction_coefficient: f32::NAN,
+            drag_coefficient: f32::NAN,
+        }
+    }
 }
 
 /// GPU layout mirror of the RelaxParams struct in relax_particles.wgsl
@@ -218,8 +240,9 @@ pub enum BufferName {
     /// entrainment state per node as vec2f: x = remaining erodible snow depth
     /// (m, bed-normal), lowered by entrainment; y = mass entrained at the node
     /// in the current step divided by the node mass, which the entrainment
-    /// mass pass adds to the particles. One buffer for both keeps the grid
-    /// physics within 14 storage buffers.
+    /// mass pass adds to the particles. One buffer for both saves a storage
+    /// buffer binding of the grid physics, which with the active tiles needs
+    /// all 16 the device requests.
     EntrainmentState,
 
     /// unified evaluation metrics buffer written by the evaluation shaders
@@ -258,14 +281,17 @@ pub enum BufferName {
     SortedParticleIndex,
     /// scratch copy of the particles in sorted order (reorder_particles.wgsl)
     ParticlesReorder,
-    /// per 16x16-cell tile: holds particles this step (first half), held
-    /// them in the last step (second half), see active_tiles.wgsl
+    /// per 16x16-cell tile and ensemble member: holds particles this step
+    /// (first half), held them in the last step (second half), see
+    /// active_tiles.wgsl
     TileFlags,
-    /// indices of the active tiles of the step
+    /// the indirect dispatch arguments of the active-tile passes (x = the
+    /// longest tile list, y = 1, z = ensemble members), then per member its
+    /// tile count and the indices of its active tiles (active_tile_index.wgsl)
     ActiveTiles,
-    /// indirect dispatch arguments of the active-tile passes: x = number of
-    /// active tiles, y = z = 1
-    ActiveTileArgs,
+    /// mu and xi per ensemble member ([`MemberParameters`]); NaN falls back
+    /// to the settings
+    MemberParameters,
     /// resolved timestamp queries of the pass profiler
     GpuTimestamps,
 
@@ -334,7 +360,7 @@ impl BufferName {
             BufferName::ParticlesReorder => "particles_reorder",
             BufferName::TileFlags => "tile_flags",
             BufferName::ActiveTiles => "active_tiles",
-            BufferName::ActiveTileArgs => "active_tile_args",
+            BufferName::MemberParameters => "member_parameters",
             BufferName::GpuTimestamps => "gpu_timestamps",
             BufferName::ParticlesPositionRelax => "particles_position_relax",
         }
@@ -411,7 +437,7 @@ impl std::str::FromStr for BufferName {
             "particles_reorder" => Ok(BufferName::ParticlesReorder),
             "tile_flags" => Ok(BufferName::TileFlags),
             "active_tiles" => Ok(BufferName::ActiveTiles),
-            "active_tile_args" => Ok(BufferName::ActiveTileArgs),
+            "member_parameters" => Ok(BufferName::MemberParameters),
             "gpu_timestamps" => Ok(BufferName::GpuTimestamps),
             "particles_position_relax" => Ok(BufferName::ParticlesPositionRelax),
             _ => Err(format!("Unknown buffer name: {}", name)),
@@ -588,6 +614,11 @@ impl GpuResources {
         self.buffers.get_mut(&name)
     }
 
+    /// Makes `buffer` the buffer `name`, replacing any buffer of that name.
+    pub fn insert_buffer(&mut self, name: BufferName, buffer: Buffer) {
+        self.buffers.insert(name, buffer);
+    }
+
     /// Returns the currently allocated buffers and their GPU allocation sizes.
     pub fn buffer_sizes(&self) -> Vec<(String, u64)> {
         self.buffers
@@ -602,10 +633,49 @@ impl GpuResources {
         queue: &Queue,
         buffer_name: BufferName,
     ) -> Result<Vec<T>> {
+        let size = self
+            .get_buffer(&buffer_name)
+            .ok_or_else(|| anyhow!("Buffer '{}' not found", buffer_name))?
+            .size();
+        self.read_buffer_range(device, queue, buffer_name, 0, size)
+            .await
+    }
+
+    /// Reads `size` bytes of the buffer from byte `offset` on, e.g. the slice
+    /// of one ensemble member. Both must be multiples of 4
+    /// (wgpu::COPY_BUFFER_ALIGNMENT).
+    pub async fn read_buffer_range<T: bytemuck::Pod + Send + Sync>(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        buffer_name: BufferName,
+        offset: u64,
+        size: u64,
+    ) -> Result<Vec<T>> {
         let src_buffer = self
             .get_buffer(&buffer_name)
             .ok_or_else(|| anyhow!("Buffer '{}' not found", buffer_name))?;
-        let size = src_buffer.size();
+        if offset
+            .checked_add(size)
+            .is_none_or(|end| end > src_buffer.size())
+        {
+            return Err(anyhow!(
+                "Bytes {offset}..{} lie beyond buffer '{buffer_name}' ({} bytes)",
+                offset.saturating_add(size),
+                src_buffer.size()
+            ));
+        }
+        if !offset.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+            || !size.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+        {
+            return Err(anyhow!(
+                "Reads of buffer '{buffer_name}' must be aligned to {} bytes",
+                wgpu::COPY_BUFFER_ALIGNMENT
+            ));
+        }
+        if size == 0 {
+            return Ok(Vec::new());
+        }
         let staging_buffer = device.create_buffer(&BufferDescriptor {
             label: Some("Staging Buffer"),
             size,
@@ -617,7 +687,7 @@ impl GpuResources {
             label: Some(&format!("Copy {} Buffer Encoder", buffer_name)),
         });
 
-        encoder.copy_buffer_to_buffer(src_buffer, 0, &staging_buffer, 0, size);
+        encoder.copy_buffer_to_buffer(src_buffer, offset, &staging_buffer, 0, size);
 
         queue.submit(Some(encoder.finish()));
 
@@ -1056,6 +1126,13 @@ pub fn create_buffers_and_texture_descriptions(
         BufferName::SimInfo,
         &[SimInfo::default()],
         BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+    );
+    // a single run: NaN uses the settings (resized by the ensemble preparation)
+    gpu_resources.add_buffer_with_data(
+        device,
+        BufferName::MemberParameters,
+        &[MemberParameters::default()],
+        BufferUsages::STORAGE | BufferUsages::COPY_DST,
     );
     gpu_resources.add_buffer(
         device,

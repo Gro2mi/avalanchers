@@ -18,7 +18,7 @@ struct TimestepData {
 };
 
 // @group(0) @binding(0) var<uniform> sim_settings: sim_settings;
-@group(0) @binding(1) var<storage, read_write> sim_info: SimInfo;
+@group(0) @binding(1) var<storage, read_write> sim_info: array<SimInfo>;
 @group(0) @binding(2) var dem_texture: texture_2d<f32>;
 @group(0) @binding(3) var normals_texture: texture_2d<f32>;
 @group(0) @binding(4) var tex_sampler: sampler;
@@ -29,7 +29,7 @@ struct TimestepData {
 @group(0) @binding(9) var<storage, read_write> particles_mass: array<f32>;
 @group(0) @binding(10) var<storage, read_write> particles_state: array<u32>;
 
-@group(0) @binding(11) var<storage, read_write> atomic_values: AtomicValues;
+@group(0) @binding(11) var<storage, read_write> atomic_values: array<AtomicValues>;
 
 @group(0) @binding(12) var<storage, read_write> grid_peak_velocity_buffer: array<atomic<u32>>; // trajectory texture
 @group(0) @binding(13) var<storage, read_write> out_timestep_data: array<TimestepDataArray>; // trajectory data, fixed size 3
@@ -51,10 +51,10 @@ fn compute_particles(
     let particleId = pId.x;
     let localId = lId.x;
 
-    if particleId >= sim_info.number_particles {
+    if particleId >= sim_info[member].number_particles {
         return;
     }
-    if (sim_info.flags & SIM_INFO_STOPPED) != 0u {
+    if (sim_info[member].flags & SIM_INFO_STOPPED) != 0u {
         return;
     }
     var state = particles_state[particleId];
@@ -68,12 +68,12 @@ fn compute_particles(
     let normal = get_normal(uv);
 
     if is_nan(normal.x) {
-        state = sim_info.timestep;
+        state = sim_info[member].timestep;
         state |= PARTICLE_STOPPED;
         state |= PARTICLE_OUT_OF_DEM_DATA;
         particles_state[particleId] = state;
-        atomicAdd(&atomic_values.stopped_particles, 1u);
-        sim_info.flags |= SIM_INFO_PARTICLE_OUT_OF_DEM_DATA;
+        atomicAdd(&atomic_values[member].stopped_particles, 1u);
+        sim_info[member].flags |= SIM_INFO_PARTICLE_OUT_OF_DEM_DATA;
         return;
     }
 
@@ -138,7 +138,7 @@ fn compute_particles(
         // accel_lateral = (accel_lateral - dot(accel_lateral, normal) * normal);
     }
     // var dt = sim_settings.cfl * sim_settings.cell_size / (sim_info.max_velocity + sim_settings.velocity_threshold);
-    var dt = sim_info.dt;
+    var dt = sim_info[member].dt;
 
     // --- update velocity with driving accelerations ---
     velocity = velocity + (acceleration_tangential + accel_lateral) * dt;
@@ -158,7 +158,7 @@ fn compute_particles(
     let velocity_length = length(velocity);
     if velocity_length < acceleration_friction_magnitude * dt {
         dt = velocity_length / max(acceleration_friction_magnitude, 1e-6);
-        state = sim_info.timestep;
+        state = sim_info[member].timestep;
         state |= PARTICLE_STOPPED;
     }
     if velocity_length > sim_settings.velocity_threshold {
@@ -180,7 +180,7 @@ fn compute_particles(
     // randomize the height within the interpolated_h range for viz
     position.z = elevation + interpolated_h * rand1(&rng_seed)*1;
 
-    if particleId == sim_info.number_particles / 2u {
+    if particleId == sim_info[member].number_particles / 2u {
         var current: TimestepData;
         current.position = position;
         current.velocity = velocity;
@@ -192,7 +192,7 @@ fn compute_particles(
         current.elevation = elevation;
         current.uv = new_uv;
         current.g_eff = length(accel_lateral);
-        update_output_data(0u, sim_info.timestep - 1, current);
+        update_output_data(0u, sim_info[member].timestep - 1, current);
 
         // out_debug[2] = f32(p.position.x);
     }
@@ -200,8 +200,8 @@ fn compute_particles(
     // --- update output ---
     let v_mag = length(velocity);
 
-    if is_finite(v_mag) && bitcast<u32>(v_mag) > atomicLoad(&atomic_values.peak_velocity) {
-        atomicMax(&atomic_values.peak_velocity, bitcast<u32>(v_mag));
+    if is_finite(v_mag) && bitcast<u32>(v_mag) > atomicLoad(&atomic_values[member].peak_velocity) {
+        atomicMax(&atomic_values[member].peak_velocity, bitcast<u32>(v_mag));
     }
 
     let cell_index = uv_to_idx(new_uv);
@@ -211,62 +211,62 @@ fn compute_particles(
             atomicMax(&grid_peak_velocity_buffer[cell_index], bitcast<u32>(v_mag)); 
         }
    
-    if particleId == sim_info.number_particles / 2u {
+    if particleId == sim_info[member].number_particles / 2u {
         // atomicMax(&atomicBuffer.counter, step_count);
         out_debug[0] = f32(position.x);
         out_debug[1] = f32(position.y);
         out_debug[2] = f32(new_uv.x);
         out_debug[3] = f32(new_uv.y);
-        out_debug[5] = f32(sim_info.timestep);
-        out_debug[6] = f32(sim_info.number_particles);
+        out_debug[5] = f32(sim_info[member].timestep);
+        out_debug[6] = f32(sim_info[member].number_particles);
         out_debug[7] = f32(sim_settings.released_particles_per_cell);
         out_debug[8] = f32(sim_settings.grid_shape.x);
         out_debug[9] = f32(sim_settings.grid_shape.y);
         out_debug[10] = f32(sim_settings.world_size.x);
         out_debug[11] = f32(sim_settings.world_size.y);
         out_debug[12] = f32(sim_settings.friction_coefficient);
-        out_debug[13] = bitcast<f32>(atomicLoad(&atomic_values.peak_flow_thickness));
+        out_debug[13] = bitcast<f32>(atomicLoad(&atomic_values[member].peak_flow_thickness));
         out_debug[14] = f32(uv_to_cell(new_uv).x);
         out_debug[15] = f32(uv_to_cell(new_uv).y);
         out_debug[16] = f32(uv_to_idx(new_uv));
     }
 
     if is_nan(position.x) {
-        state = sim_info.timestep;
+        state = sim_info[member].timestep;
         state |= PARTICLE_STOPPED;
         state |= PARTICLE_IS_NAN;
         position.z = elevation;
         particles_state[particleId] = state;
-        atomicAdd(&atomic_values.stopped_particles, 1u);
-        sim_info.flags |= SIM_INFO_IS_NAN;
-        sim_info.flags |= SIM_INFO_PARTICLE_OUT_OF_DEM_DATA;
+        atomicAdd(&atomic_values[member].stopped_particles, 1u);
+        sim_info[member].flags |= SIM_INFO_IS_NAN;
+        sim_info[member].flags |= SIM_INFO_PARTICLE_OUT_OF_DEM_DATA;
         return;
     }
     if is_nan(velocity.x) {
-        state = sim_info.timestep;
+        state = sim_info[member].timestep;
         state |= PARTICLE_STOPPED;
         state |= PARTICLE_IS_NAN;
         position.z = elevation;
         particles_state[particleId] = state;
-        atomicAdd(&atomic_values.stopped_particles, 1u);
-        sim_info.flags |= SIM_INFO_IS_NAN;
+        atomicAdd(&atomic_values[member].stopped_particles, 1u);
+        sim_info[member].flags |= SIM_INFO_IS_NAN;
         return;
     }
 
     if length(velocity) > MAX_PARTICLE_SPEED {
-        state = sim_info.timestep | PARTICLE_STOPPED | PARTICLE_UNPHYSICAL_SPEED;
+        state = sim_info[member].timestep | PARTICLE_STOPPED | PARTICLE_UNPHYSICAL_SPEED;
         position.z = elevation;
-        atomicAdd(&atomic_values.stopped_particles, 1u);
+        atomicAdd(&atomic_values[member].stopped_particles, 1u);
         update_particle(particleId, position, vec3f(0.0), state);
-        sim_info.flags |= SIM_INFO_UNPHYSICAL_SPEED;
+        sim_info[member].flags |= SIM_INFO_UNPHYSICAL_SPEED;
         return;
     }
     // stop criterion friction
     if (state & PARTICLE_STOPPED) != 0u || length(velocity) < sim_settings.velocity_threshold {
-        state = sim_info.timestep;
+        state = sim_info[member].timestep;
         state |= PARTICLE_STOPPED;
         position.z = elevation;
-        atomicAdd(&atomic_values.stopped_particles, 1u);
+        atomicAdd(&atomic_values[member].stopped_particles, 1u);
         update_particle(particleId, position, velocity, state);
         return;
     }
@@ -275,13 +275,13 @@ fn compute_particles(
         || position.x > sim_settings.world_size.x - 2.1 * sim_settings.cell_size
         || position.y < 2.1 * sim_settings.cell_size 
         || position.y > sim_settings.world_size.y - 2.1 * sim_settings.cell_size {//|| elevation < sim_info.elevation_threshold {
-        state = sim_info.timestep;
+        state = sim_info[member].timestep;
         state |= PARTICLE_STOPPED;
         state |= PARTICLE_OUT_OF_BOUNDS;
         position.z = elevation;
-        atomicAdd(&atomic_values.stopped_particles, 1u);
+        atomicAdd(&atomic_values[member].stopped_particles, 1u);
         update_particle(particleId, position, velocity, state);
-        sim_info.flags |= SIM_INFO_OUT_OF_BOUNDS;
+        sim_info[member].flags |= SIM_INFO_OUT_OF_BOUNDS;
         return;
     }
     update_particle(particleId, position, velocity, state);
@@ -528,10 +528,15 @@ fn settings_friction_parameters() -> FrictionParameters {
 // The friction map value of a cell (x = mu, y = xi) where it is set, the
 // settings elsewhere: a NaN channel falls back to its setting.
 fn friction_parameters_from_map(map_value: vec2f) -> FrictionParameters {
-    let settings = settings_friction_parameters();
+    return friction_parameters_or(map_value, settings_friction_parameters());
+}
+
+// `value` (x = mu, y = xi) where it is set, `fallback` elsewhere: a NaN
+// channel falls back to the channel of `fallback`.
+fn friction_parameters_or(value: vec2f, fallback: FrictionParameters) -> FrictionParameters {
     return FrictionParameters(
-        select(map_value.x, settings.friction_coefficient, is_nan(map_value.x)),
-        select(map_value.y, settings.drag_coefficient, is_nan(map_value.y)),
+        select(value.x, fallback.friction_coefficient, is_nan(value.x)),
+        select(value.y, fallback.drag_coefficient, is_nan(value.y)),
     );
 }
 
@@ -785,6 +790,14 @@ fn no_new_cells_enabled() -> bool {
 // BEGIN sim_info.wgsl
 // Simulation state shared between the passes: the SimInfo buffer with its
 // status flags and the atomic accumulators. Must mirror the Rust layouts.
+// Both buffers hold one entry per ensemble member (ensemble.wgsl), bound as
+// array<SimInfo> and array<AtomicValues> and read at [member].
+
+// Ensemble member of this invocation: the entry points of the ensemble passes
+// set it from the workgroup z coordinate before anything else; every other
+// pass works on member 0. A private variable counts as non-uniform, so no
+// branch ahead of a barrier may depend on it.
+var<private> member: u32 = 0u;
 
 struct SimInfo {
     timestep: u32,
@@ -811,7 +824,10 @@ struct SimInfo {
     // (SimSettings::no_new_cells_window), which also sizes the buffer:
     // travel / cfl on the GPU may round the other way on a tie
     no_new_cells_window: u32,
-    _pad1: u32,
+    // particles per ensemble member: member k's particles start at
+    // k * particle_stride in every particle buffer (ensemble.wgsl); set by the
+    // CPU, equal in all members
+    particle_stride: u32,
 };
 
 const SIM_INFO_OUT_OF_BOUNDS: u32 = 1u << 0u;
@@ -1073,10 +1089,10 @@ fn reference_node_mass() -> f32 {
 }
 // largest node mass (kg) and momentum component (kg m/s) the integers hold
 fn max_node_mass() -> f32 {
-    return sim_info.mass_scale * reference_node_mass();
+    return sim_info[member].mass_scale * reference_node_mass();
 }
 fn max_node_momentum() -> f32 {
-    return sim_info.momentum_scale * reference_node_mass() * MAX_FLOW_VELOCITY;
+    return sim_info[member].momentum_scale * reference_node_mass() * MAX_FLOW_VELOCITY;
 }
 // integer units per kg
 fn mass_factor() -> f32 {
@@ -1087,7 +1103,7 @@ fn inv_mass_factor() -> f32 {
 }
 // kg per unit of the last step's grid mass (MPMDAC's grid_mass_previous)
 fn previous_inv_mass_factor() -> f32 {
-    return sim_info.previous_mass_scale * reference_node_mass() / QUANTIZATION_U32_RANGE;
+    return sim_info[member].previous_mass_scale * reference_node_mass() / QUANTIZATION_U32_RANGE;
 }
 // integer units per kg m/s
 fn momentum_factor() -> f32 {

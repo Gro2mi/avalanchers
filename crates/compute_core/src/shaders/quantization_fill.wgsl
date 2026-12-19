@@ -7,12 +7,12 @@ fn record_quantization_fill(mass_units: u32, momentum_units: vec3<i32>) {
     if mass_units == 0u && all(momentum_units == vec3i(0)) {
         return;
     }
-    if mass_units > atomicLoad(&atomic_values.max_mass_units) {
-        atomicMax(&atomic_values.max_mass_units, mass_units);
+    if mass_units > atomicLoad(&atomic_values[member].max_mass_units) {
+        atomicMax(&atomic_values[member].max_mass_units, mass_units);
     }
     // i32 -> u32 keeps the bits, so abs(i32 min) still reads as 2^31
     let momentum = u32(max(max(abs(momentum_units.x), abs(momentum_units.y)), abs(momentum_units.z)));
-    if momentum > atomicLoad(&atomic_values.max_momentum_units) {
-        atomicMax(&atomic_values.max_momentum_units, momentum);
+    if momentum > atomicLoad(&atomic_values[member].max_momentum_units) {
+        atomicMax(&atomic_values[member].max_momentum_units, momentum);
     }
 }

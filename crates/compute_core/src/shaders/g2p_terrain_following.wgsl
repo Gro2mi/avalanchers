@@ -17,7 +17,7 @@ struct TimestepData {
     _pad2: vec2f,
 };
 
-@group(0) @binding(1) var<storage, read_write> sim_info: SimInfo;
+@group(0) @binding(1) var<storage, read_write> sim_info: array<SimInfo>;
 // xyz = unit bed normal, w = profile curvature (analyze_terrain.wgsl)
 @group(0) @binding(2) var terrain_geometry_texture: texture_2d<f32>;
 @group(0) @binding(3) var tex_sampler: sampler;
@@ -25,7 +25,7 @@ struct TimestepData {
 @group(0) @binding(5) var<storage, read_write> particles_velocity: array<vec2<f32>>;
 @group(0) @binding(6) var<storage, read_write> particles_state: array<u32>;
 @group(0) @binding(7) var<storage, read> grid_velocity: array<vec2<f32>>;
-@group(0) @binding(8) var<storage, read_write> atomic_values: AtomicValues;
+@group(0) @binding(8) var<storage, read_write> atomic_values: array<AtomicValues>;
 @group(0) @binding(9) var<storage, read_write> out_timestep_data: array<TimestepDataArray>; // trajectory data, fixed size 3
 @group(0) @binding(10) var<storage, read_write> out_debug: array<f32>;
 @group(0) @binding(11) var<storage, read_write> particles_affine_matrix: array<mat2x2<f32>>;
@@ -39,9 +39,12 @@ struct TimestepData {
 @group(0) @binding(17) var<storage, read_write> particles_affine_z: array<vec2f>;
 // friction map of the 3D model (see grid_physics_terrain_following.wgsl)
 @group(0) @binding(18) var friction_map_texture: texture_2d<f32>;
+// 3D model: mu and xi of every ensemble member (member_parameters.wgsl), for
+// the landing friction
+@group(0) @binding(19) var<storage> member_parameters: array<MemberParameters>;
 // g2p_3d_mark only: the active tiles of the next step (active_tiles.wgsl)
-@group(0) @binding(19) var<storage, read_write> tile_flags: array<atomic<u32>>;
-@group(0) @binding(20) var<storage, read_write> active_tile_args: array<atomic<u32>, 3>;
+@group(0) @binding(20) var<storage, read_write> tile_flags: array<atomic<u32>>;
+@group(0) @binding(21) var<storage, read_write> active_tiles: array<atomic<u32>>;
 
 override WG_SIZE_1D: u32 = 1u;
 
@@ -93,39 +96,43 @@ fn g2p_terrain_following(@builtin(global_invocation_id) pId: vec3<u32>) {
     // The gather uses particle-minus-node offsets; C uses node-minus-particle.
     particles_affine_matrix[particleId] = update.affine_matrix * -1.0;
 
-    if particleId == sim_info.number_particles / 2u {
+    if particleId == sim_info[member].number_particles / 2u {
         record_output(position, new_velocity, normal_new, uv);
     }
     stop_if_invalid(particleId, position, surface_velocity.x);
 }
 
 // 3D APIC: the velocity is carried as a vector tangent to the bed and rotated
-// into the tangent plane at the new position.
+// into the tangent plane at the new position. The particles of the ensemble
+// member pId.z gather from the member's grid.
 @compute @workgroup_size(WG_SIZE_1D, 1, 1)
 fn g2p_3d(@builtin(global_invocation_id) pId: vec3<u32>) {
+    member = pId.z;
     g2p_3d_particle(pId.x);
 }
 
 // g2p_3d, then the mark_active_tiles of the next step on the new positions
 // (active_tiles.wgsl). The indirect dispatches of this step have read the
-// active tile count, so the next build_active_tiles counts from zero again.
+// active tile counts, so the next build_active_tiles counts from zero again.
+// The particles of a stopped member mark no tiles.
 @compute @workgroup_size(WG_SIZE_1D, 1, 1)
 fn g2p_3d_mark(@builtin(global_invocation_id) pId: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    member = pId.z;
     clear_tile_set(li);
     workgroupBarrier();
-    if pId.x == 0u {
-        atomicStore(&active_tile_args[0], 0u);
-    }
+    restart_tile_lists(pId.x);
     g2p_3d_particle(pId.x);
-    if pId.x < sim_info.number_particles {
-        mark_particle_tiles(particles_position[pId.x]);
+    if pId.x < sim_info[member].number_particles && !member_stopped() {
+        mark_particle_tiles(particles_position[particle_index(pId.x)]);
     }
 }
 
-fn g2p_3d_particle(particleId: u32) {
-    if invocation_is_idle(particleId) {
+// particle `local` of this invocation's member
+fn g2p_3d_particle(local: u32) {
+    if invocation_is_idle(local) {
         return;
     }
+    let particleId = particle_index(local);
     // read once; the paths below write it at most once more
     let state = particles_state[particleId];
     if (state & PARTICLE_STOPPED) != 0u {
@@ -162,7 +169,7 @@ fn g2p_3d_particle(particleId: u32) {
             let node_coords = base_node + vec2u(i, j);
             let distance = calculate_distance_to_node(grid_pos, node_coords);
             let weight = calculate_weight(distance);
-            let idx = xy_to_idx(node_coords);
+            let idx = node_index(node_coords);
             let grid_vel = grid_velocity[idx];
             let grid_vel_z = grid_velocity_z[idx];
             interpolated_velocity_xy += weight * grid_vel;
@@ -214,7 +221,7 @@ fn g2p_3d_particle(particleId: u32) {
     particles_affine_matrix[particleId] = affine_matrix * -1.0;
     particles_affine_z[particleId] = affine_z * -1.0;
 
-    if particleId == sim_info.number_particles / 2u {
+    if particleId == sim_info[member].number_particles / 2u {
         record_output(position, new_velocity, normal_new, uv);
     }
     if stop_if_invalid(particleId, position, new_velocity.x) {
@@ -264,7 +271,7 @@ struct FlightMotion {
 // explicit, drag implicit (stable at any dt); the trapezoidal position is the
 // exact parabola without drag.
 fn flight_motion(position: vec3f, velocity: vec3f) -> FlightMotion {
-    let dt = sim_info.dt;
+    let dt = sim_info[member].dt;
     var new_velocity = velocity + vec3f(0.0, 0.0, -g * dt);
     let terminal_velocity = sim_settings.flight_terminal_velocity;
     if terminal_velocity > 0.0 {
@@ -307,11 +314,11 @@ fn fly_step(particleId: u32, state: u32, flight: FlightMotion, uv: vec2f) {
     particles_velocity_z[particleId] = new_velocity.z;
 
     let speed = length(new_velocity);
-    if is_finite(speed) && bitcast<u32>(speed) > atomicLoad(&atomic_values.expected_max_velocity) {
-        atomicMax(&atomic_values.expected_max_velocity, bitcast<u32>(speed));
+    if is_finite(speed) && bitcast<u32>(speed) > atomicLoad(&atomic_values[member].expected_max_velocity) {
+        atomicMax(&atomic_values[member].expected_max_velocity, bitcast<u32>(speed));
     }
 
-    if particleId == sim_info.number_particles / 2u {
+    if particleId == sim_info[member].number_particles / 2u {
         record_output(position, new_velocity, normal_new, uv);
     }
     if stop_if_invalid(particleId, position, new_velocity.x) {
@@ -346,17 +353,17 @@ fn landing_velocity(velocity: vec3f, normal: vec3f, friction_coefficient: f32) -
 }
 
 // Coulomb coefficient of the basal friction model at the landing position:
-// mu0 for mu(I), the friction coefficient (of the friction map, if any) for
-// the others
+// mu0 for mu(I), the member's friction coefficient (of the friction map, if
+// any) for the others
 fn landing_friction_coefficient(position: vec2f) -> f32 {
     if sim_settings.friction_model == 5u {
         return sim_settings.mu0;
     }
+    var map_value = vec2f(0.0);
     if friction_map_enabled() {
-        let cell = vec2<i32>(position_to_cell(position));
-        return friction_parameters_from_map(textureLoad(friction_map_texture, cell, 0).xy).friction_coefficient;
+        map_value = textureLoad(friction_map_texture, vec2<i32>(position_to_cell(position)), 0).xy;
     }
-    return sim_settings.friction_coefficient;
+    return member_friction_parameters_at(map_value).friction_coefficient;
 }
 
 fn clear_z(particleId: u32) {
@@ -367,16 +374,16 @@ fn clear_z(particleId: u32) {
 // beyond the particle count or the run stopped; stopped particles are checked
 // on the state the entry points read once
 fn invocation_is_idle(particleId: u32) -> bool {
-    return particleId >= sim_info.number_particles
-        || (sim_info.flags & SIM_INFO_STOPPED) != 0u;
+    return particleId >= sim_info[member].number_particles
+        || (sim_info[member].flags & SIM_INFO_STOPPED) != 0u;
 }
 
 // Stopped particles keep depositing mass, but no stale momentum.
 fn stop_particle(particleId: u32, state_flags: u32) {
-    particles_state[particleId] = sim_info.timestep | PARTICLE_STOPPED | state_flags;
+    particles_state[particleId] = sim_info[member].timestep | PARTICLE_STOPPED | state_flags;
     particles_velocity[particleId] = vec2f(0.0);
     particles_affine_matrix[particleId] = mat2x2<f32>(vec2f(0.0), vec2f(0.0));
-    atomicAdd(&atomic_values.stopped_particles, 1u);
+    atomicAdd(&atomic_values[member].stopped_particles, 1u);
 }
 
 // Stops a particle above MAX_PARTICLE_SPEED and flags the run; returns
@@ -386,22 +393,22 @@ fn stop_if_too_fast(particleId: u32, speed: f32) -> bool {
         return false;
     }
     stop_particle(particleId, PARTICLE_UNPHYSICAL_SPEED);
-    sim_info.flags |= SIM_INFO_UNPHYSICAL_SPEED;
+    sim_info[member].flags |= SIM_INFO_UNPHYSICAL_SPEED;
     return true;
 }
 
 fn stop_outside_dem(particleId: u32) {
     stop_particle(particleId, PARTICLE_OUT_OF_DEM_DATA);
-    sim_info.flags |= SIM_INFO_PARTICLE_OUT_OF_DEM_DATA;
+    sim_info[member].flags |= SIM_INFO_PARTICLE_OUT_OF_DEM_DATA;
 }
 
 // Writes and returns the particle state after this step's rest update, from
 // the state read at the start of the step.
 fn update_rest_state(particleId: u32, state: u32, speed: f32) -> u32 {
-    let new_state = next_rest_state(state, speed, sim_info.timestep);
+    let new_state = next_rest_state(state, speed, sim_info[member].timestep);
     particles_state[particleId] = new_state;
     if is_resting(new_state) {
-        atomicAdd(&atomic_values.resting_particles, 1u);
+        atomicAdd(&atomic_values[member].resting_particles, 1u);
     }
     return new_state;
 }
@@ -412,7 +419,7 @@ fn is_resting(state: u32) -> bool {
 
 // Curvature-corrected arc step, snapped onto the DEM.
 fn advance_on_bed(particleId: u32, position_xy: vec2f, uv: vec2f, normal: vec3f, v_prev: vec3f, velocity: vec3f) -> vec3f {
-    let dt = sim_info.dt;
+    let dt = sim_info[member].dt;
     let v_step = arc_step_velocity(v_prev, velocity);
     let kappa = normal.z * get_bed_curvature(uv, v_step);
     var position = arc_step(vec3f(position_xy, particles_elevation[particleId]), v_step, normal, kappa, dt);
@@ -428,7 +435,7 @@ fn record_output(position: vec3f, velocity: vec3f, normal: vec3f, uv: vec2f) {
     current.position = position;
     current.velocity = velocity;
     current.uv = uv;
-    current.dt = sim_info.dt;
+    current.dt = sim_info[member].dt;
     current.acceleration_tangential = vec3f(0.0);
     current.acceleration_friction_magnitude = 0.0;
     current.elevation = position.z;
@@ -437,14 +444,14 @@ fn record_output(position: vec3f, velocity: vec3f, normal: vec3f, uv: vec2f) {
     current.acceleration_normal = vec3f(0.0);
     current._pad1 = 0.0;
     current._pad2 = vec2f(0.0);
-    update_output_data(0u, sim_info.timestep - 1, current);
+    update_output_data(0u, sim_info[member].timestep - 1, current);
 
     out_debug[0] = f32(position.x);
     out_debug[1] = f32(position.y);
     out_debug[2] = f32(uv.x);
     out_debug[3] = f32(uv.y);
-    out_debug[5] = f32(sim_info.timestep);
-    out_debug[6] = f32(sim_info.number_particles);
+    out_debug[5] = f32(sim_info[member].timestep);
+    out_debug[6] = f32(sim_info[member].number_particles);
     out_debug[7] = f32(sim_settings.released_particles_per_cell);
     out_debug[8] = f32(sim_settings.grid_shape.x);
     out_debug[9] = f32(sim_settings.grid_shape.y);
@@ -457,13 +464,13 @@ fn record_output(position: vec3f, velocity: vec3f, normal: vec3f, uv: vec2f) {
 fn stop_if_invalid(particleId: u32, position: vec3f, velocity_x: f32) -> bool {
     if is_nan(position.x) {
         stop_particle(particleId, PARTICLE_IS_NAN | PARTICLE_OUT_OF_DEM_DATA);
-        sim_info.flags |= SIM_INFO_IS_NAN;
-        sim_info.flags |= SIM_INFO_PARTICLE_OUT_OF_DEM_DATA;
+        sim_info[member].flags |= SIM_INFO_IS_NAN;
+        sim_info[member].flags |= SIM_INFO_PARTICLE_OUT_OF_DEM_DATA;
         return true;
     }
     if is_nan(velocity_x) {
         stop_particle(particleId, PARTICLE_IS_NAN);
-        sim_info.flags |= SIM_INFO_IS_NAN;
+        sim_info[member].flags |= SIM_INFO_IS_NAN;
         return true;
     }
 
@@ -473,7 +480,7 @@ fn stop_if_invalid(particleId: u32, position: vec3f, velocity_x: f32) -> bool {
         || position.y < 2.0 * sim_settings.cell_size
         || position.y > sim_settings.world_size.y - 2.0 * sim_settings.cell_size {
         stop_particle(particleId, PARTICLE_OUT_OF_BOUNDS);
-        sim_info.flags |= SIM_INFO_OUT_OF_BOUNDS;
+        sim_info[member].flags |= SIM_INFO_OUT_OF_BOUNDS;
         return true;
     }
     return false;
@@ -651,10 +658,15 @@ fn settings_friction_parameters() -> FrictionParameters {
 // The friction map value of a cell (x = mu, y = xi) where it is set, the
 // settings elsewhere: a NaN channel falls back to its setting.
 fn friction_parameters_from_map(map_value: vec2f) -> FrictionParameters {
-    let settings = settings_friction_parameters();
+    return friction_parameters_or(map_value, settings_friction_parameters());
+}
+
+// `value` (x = mu, y = xi) where it is set, `fallback` elsewhere: a NaN
+// channel falls back to the channel of `fallback`.
+fn friction_parameters_or(value: vec2f, fallback: FrictionParameters) -> FrictionParameters {
     return FrictionParameters(
-        select(map_value.x, settings.friction_coefficient, is_nan(map_value.x)),
-        select(map_value.y, settings.drag_coefficient, is_nan(map_value.y)),
+        select(value.x, fallback.friction_coefficient, is_nan(value.x)),
+        select(value.y, fallback.drag_coefficient, is_nan(value.y)),
     );
 }
 
@@ -808,9 +820,13 @@ fn arc_step(position: vec3f, v_step: vec3f, n: vec3f, bed_kappa: f32, dt: f32) -
 // deposits on the nodes of cells c-1..c+1 and gathers from them, so the radius
 // of 2 leaves a cell of margin. The flag is a plain store of 1, no
 // read-modify-write, as most particles share their tiles.
-// Pure library module: the importing shader declares tile_flags
-// (array<atomic<u32>>) and the WG_SIZE_1D override, and imports constants.wgsl
-// and sim_settings.wgsl.
+// Every ensemble member has its own 2 * number_of_tiles() flags in tile_flags
+// ([0, tiles) this step, [tiles, 2 tiles) the last step) and its own tile list
+// in active_tiles (active_tile_index.wgsl).
+// Pure library module: the importing shader declares tile_flags and
+// active_tiles (both array<atomic<u32>>) and the WG_SIZE_1D override, and
+// imports constants.wgsl, sim_settings.wgsl, sim_info.wgsl and
+// active_tile_index.wgsl.
 
 const TILE_MARK_RADIUS: i32 = 2;
 // Neighbouring particles mostly share their tiles, and thousands of threads
@@ -821,6 +837,24 @@ const TILE_SET_SIZE: u32 = 128u;
 const NO_TILE: u32 = 0xFFFFFFFFu;
 
 var<workgroup> tile_set: array<atomic<u32>, TILE_SET_SIZE>;
+
+// first tile flag of this invocation's member
+fn member_tile_flags() -> u32 {
+    return member * 2u * number_of_tiles();
+}
+
+// Starts the tile lists of the next step, as the indirect dispatches of this
+// step have read them: invocation `local` 0 of every member zeroes the
+// member's tile count, that of member 0 also the dispatch width x, which
+// build_active_tiles raises to the longest list again.
+fn restart_tile_lists(local: u32) {
+    if local == 0u {
+        atomicStore(&active_tiles[active_tile_list()], 0u);
+        if member == 0u {
+            atomicStore(&active_tiles[0], 0u);
+        }
+    }
+}
 
 // Empties the workgroup's tile set; a workgroupBarrier must follow before
 // the first mark_particle_tiles.
@@ -842,13 +876,13 @@ fn mark_particle_tiles(position: vec2f) {
     let high = clamp(cell + vec2i(TILE_MARK_RADIUS), vec2i(0), shape - vec2i(1));
     let first = vec2u(low) / WG_SIZE_2D;
     let last = vec2u(high) / WG_SIZE_2D;
-    // tiles per grid row, as active_tiles_per_row of active_tile_index.wgsl
-    let per_row = (sim_settings.grid_shape.x + WG_SIZE_2D - 1u) / WG_SIZE_2D;
+    let per_row = active_tiles_per_row();
+    let flags = member_tile_flags();
     for (var y = first.y; y <= last.y; y++) {
         for (var x = first.x; x <= last.x; x++) {
             let tile = y * per_row + x;
             if add_to_tile_set(tile) {
-                atomicStore(&tile_flags[tile], 1u);
+                atomicStore(&tile_flags[flags + tile], 1u);
             }
         }
     }
@@ -1035,6 +1069,14 @@ fn no_new_cells_enabled() -> bool {
 // BEGIN sim_info.wgsl
 // Simulation state shared between the passes: the SimInfo buffer with its
 // status flags and the atomic accumulators. Must mirror the Rust layouts.
+// Both buffers hold one entry per ensemble member (ensemble.wgsl), bound as
+// array<SimInfo> and array<AtomicValues> and read at [member].
+
+// Ensemble member of this invocation: the entry points of the ensemble passes
+// set it from the workgroup z coordinate before anything else; every other
+// pass works on member 0. A private variable counts as non-uniform, so no
+// branch ahead of a barrier may depend on it.
+var<private> member: u32 = 0u;
 
 struct SimInfo {
     timestep: u32,
@@ -1061,7 +1103,10 @@ struct SimInfo {
     // (SimSettings::no_new_cells_window), which also sizes the buffer:
     // travel / cfl on the GPU may round the other way on a tie
     no_new_cells_window: u32,
-    _pad1: u32,
+    // particles per ensemble member: member k's particles start at
+    // k * particle_stride in every particle buffer (ensemble.wgsl); set by the
+    // CPU, equal in all members
+    particle_stride: u32,
 };
 
 const SIM_INFO_OUT_OF_BOUNDS: u32 = 1u << 0u;
@@ -1286,3 +1331,122 @@ fn is_finite(x: f32) -> bool {
 }
 
 // END float_checks.wgsl
+// import active_tile_index.wgsl;
+// BEGIN active_tile_index.wgsl
+// Active tiles: the grid passes of the DAMPM global model run only on the
+// WG_SIZE_2D x WG_SIZE_2D tiles that hold particles
+// (or held them in the last step), one workgroup per entry of a member's
+// tile list, dispatched indirectly with the counts that active_tiles.wgsl
+// builds. The ActiveTiles buffer holds the indirect dispatch arguments in its
+// first ACTIVE_TILE_LISTS words (x = the largest tile count of the ensemble
+// members, y = 1, z = the number of members), then one list per member: its
+// tile count followed by number_of_tiles() slots for its tiles.
+// Pure library module: the importing shader imports constants.wgsl,
+// sim_settings.wgsl and sim_info.wgsl (member).
+
+// words of the indirect dispatch arguments ahead of the tile lists
+const ACTIVE_TILE_LISTS: u32 = 3u;
+
+// tiles per grid row
+fn active_tiles_per_row() -> u32 {
+    return (sim_settings.grid_shape.x + WG_SIZE_2D - 1u) / WG_SIZE_2D;
+}
+
+// number of tiles of the grid
+fn number_of_tiles() -> u32 {
+    let rows = (sim_settings.grid_shape.y + WG_SIZE_2D - 1u) / WG_SIZE_2D;
+    return active_tiles_per_row() * rows;
+}
+
+// tile coordinates of the tile index `tile`
+fn tile_coordinates(tile: u32) -> vec2u {
+    let per_row = active_tiles_per_row();
+    return vec2u(tile % per_row, tile / per_row);
+}
+
+// word of this invocation's member's tile count in ActiveTiles; its tiles
+// follow it
+fn active_tile_list() -> u32 {
+    return ACTIVE_TILE_LISTS + member * (number_of_tiles() + 1u);
+}
+
+// END active_tile_index.wgsl
+// import member_parameters.wgsl;
+// BEGIN member_parameters.wgsl
+// Friction parameters of each ensemble member (MemberParameters in
+// buffers.rs), one entry per member: mu and xi of the member's run. A NaN
+// value falls back to the setting; a cell of the friction map overrides both.
+// Pure library module: the importing shader declares
+// member_parameters: array<MemberParameters> and imports friction.wgsl and
+// sim_info.wgsl (member).
+
+struct MemberParameters {
+    friction_coefficient: f32,
+    drag_coefficient: f32,
+};
+
+// the friction parameters of this invocation's member
+fn member_friction_parameters() -> FrictionParameters {
+    let parameters = member_parameters[member];
+    return friction_parameters_or(
+        vec2f(parameters.friction_coefficient, parameters.drag_coefficient),
+        settings_friction_parameters()
+    );
+}
+
+// the friction parameters of this invocation's member at a node whose
+// friction map value is `map_value` (only read with SIM_FLAG_FRICTION_MAP)
+fn member_friction_parameters_at(map_value: vec2f) -> FrictionParameters {
+    let parameters = member_friction_parameters();
+    if friction_map_enabled() {
+        return friction_parameters_or(map_value, parameters);
+    }
+    return parameters;
+}
+
+// END member_parameters.wgsl
+// import ensemble.wgsl;
+// BEGIN ensemble.wgsl
+// Ensemble members: K runs of the DAMPM global model share the DEM, its
+// textures and the seeded release, and are integrated in the same dispatches
+// with the member index in the workgroup z coordinate (see
+// ComputeOrchestrator::set_ensemble). Every per-run buffer holds one slice per
+// member, member-major: node buffers grid_shape.x * grid_shape.y nodes,
+// particle buffers SimInfo.particle_stride particles, SimInfo and
+// AtomicValues one entry each. A single run is an ensemble of one.
+// Pure library module: the importing shader declares sim_info and imports
+// sim_settings.wgsl, sim_info.wgsl (member) and grid_index.wgsl.
+
+// nodes of one member's grid
+fn nodes_per_member() -> u32 {
+    return sim_settings.grid_shape.x * sim_settings.grid_shape.y;
+}
+
+// index of node xy of this invocation's member in a node buffer
+fn node_index(xy: vec2u) -> u32 {
+    return member * nodes_per_member() + xy_to_idx(xy);
+}
+
+// index of node (x, y) of this invocation's member in a node buffer
+fn node_index_xy(x: u32, y: u32) -> u32 {
+    return member * nodes_per_member() + x_y_to_idx(x, y);
+}
+
+// index of particle `local` of this invocation's member in a particle buffer
+fn particle_index(local: u32) -> u32 {
+    return member * sim_info[member].particle_stride + local;
+}
+
+// whether this invocation's member has stopped: its passes leave its grid,
+// particles and records as they are
+fn member_stopped() -> bool {
+    return (sim_info[member].flags & SIM_INFO_STOPPED) != 0u;
+}
+
+// index of slot `slot` of this invocation's member in the no-new-cells
+// rolling window: no_new_cells_window step slots and the running sum per member
+fn new_cells_slot(slot: u32) -> u32 {
+    return member * (sim_info[member].no_new_cells_window + 1u) + slot;
+}
+
+// END ensemble.wgsl
