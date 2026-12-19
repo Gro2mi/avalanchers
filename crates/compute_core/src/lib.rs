@@ -264,16 +264,47 @@ impl StagedBuffers {
 
     /// Contents of the `index`th staged buffer, after [`Self::wait`].
     pub fn read<T: bytemuck::Pod>(&self, index: usize) -> Result<Vec<T>> {
-        let staged = self
-            .staged
-            .get(index)
-            .ok_or_else(|| anyhow!("No staged buffer {index}"))?;
+        let staged = self.staged(index)?;
         let data = staged
             .staging
             .slice(..)
             .get_mapped_range()
             .map_err(|error| anyhow!("Failed to read {}: {error:?}", staged.name))?;
         Ok(bytemuck::cast_slice(&data).to_vec())
+    }
+
+    /// Elements `start..start + len` of the `index`th staged buffer, read as
+    /// `T`, after [`Self::wait`]; copies only those.
+    pub fn read_slice<T: bytemuck::Pod>(
+        &self,
+        index: usize,
+        start: usize,
+        len: usize,
+    ) -> Result<Vec<T>> {
+        let staged = self.staged(index)?;
+        let data = staged
+            .staging
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|error| anyhow!("Failed to read {}: {error:?}", staged.name))?;
+        let values: &[T] = bytemuck::cast_slice(&data);
+        values
+            .get(start..start + len)
+            .map(<[T]>::to_vec)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Elements {start}..{} are outside of the {} staged elements of {}",
+                    start + len,
+                    values.len(),
+                    staged.name
+                )
+            })
+    }
+
+    fn staged(&self, index: usize) -> Result<&StagedBuffer> {
+        self.staged
+            .get(index)
+            .ok_or_else(|| anyhow!("No staged buffer {index}"))
     }
 }
 
@@ -3824,24 +3855,26 @@ impl ComputeOrchestrator {
         self.stage_buffer_ranges(&ranges)
     }
 
-    /// [`Self::stage_buffers`] of the slices of ensemble member `member`: for
-    /// each `(name, bytes)`, the member's slice of `bytes` bytes of a buffer
-    /// with one slice per member, as [`Self::read_member_buffer`] reads it.
+    /// [`Self::stage_buffers`] of the slices of the ensemble members
+    /// `members`: for each `(name, bytes)`, the slices of `bytes` bytes per
+    /// member of a buffer with one slice per member (as
+    /// [`Self::read_member_buffer`] reads one), member after member.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn stage_member_buffers(
         &self,
-        member: u32,
+        members: std::ops::Range<u32>,
         slices: &[(BufferName, u64)],
     ) -> Result<StagedBuffers> {
-        if member >= self.ensemble_size() {
+        if members.is_empty() || members.end > self.ensemble_size() {
             return Err(anyhow!(
-                "Ensemble member {member} does not exist; the ensemble has {} members",
+                "Ensemble members {members:?} do not exist; the ensemble has {} members",
                 self.ensemble_size()
             ));
         }
+        let count = u64::from(members.end - members.start);
         let ranges: Vec<_> = slices
             .iter()
-            .map(|(name, bytes)| (name.clone(), u64::from(member) * bytes, *bytes))
+            .map(|(name, bytes)| (name.clone(), u64::from(members.start) * bytes, count * bytes))
             .collect();
         self.stage_buffer_ranges(&ranges)
     }

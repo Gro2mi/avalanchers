@@ -493,11 +493,13 @@ impl RunRecord {
     /// This run's `(field, y, x)` slice of [`PEAK_FLOW`]: the
     /// [`Self::grids`] one after the other, as float16.
     pub fn peak_flow(&self) -> Vec<half::f16> {
-        self.peak_flow_velocity
-            .iter()
-            .chain(&self.peak_flow_thickness)
-            .map(|value| half::f16::from_f32(*value))
-            .collect()
+        use half::slice::HalfFloatSliceExt;
+        let cells = self.peak_flow_velocity.len();
+        let mut values = vec![half::f16::ZERO; cells + self.peak_flow_thickness.len()];
+        // converts with the CPU's float16 instructions where it has them
+        values[..cells].convert_from_f32_slice(&self.peak_flow_velocity);
+        values[cells..].convert_from_f32_slice(&self.peak_flow_thickness);
+        values
     }
 
     /// The per-timestep series, in the order of the rows of [`TRAJECTORY`].

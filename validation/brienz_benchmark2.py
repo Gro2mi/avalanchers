@@ -23,10 +23,10 @@ The grid passes run only on the 16x16 tiles that hold particles (``enable_active
 ``--no-active-tiles`` runs them on the whole grid, for comparison).
 
 The peak fields are saved into an avalanchers zarr store (``brienz_benchmark2.zarr``, blosc/zstd
-compressed). With ensembles each member is one run of the store, saved on the background writer
-(``PySimulation.member(k).save_in_background``) while the next ensemble simulates. ``--npy`` writes
-uncompressed (run, y, x) .npy files instead (``peak_flow_thickness.npy``, ``peak_velocity.npy``),
-which ``--check-sequential`` compares against.
+compressed). With ensembles each member is one run of the store; an ensemble is saved at once on
+the background writer (``PySimulation.save_ensemble_in_background``) while the next ensemble
+simulates. ``--npy`` writes uncompressed (run, y, x) .npy files instead (``peak_flow_thickness.npy``,
+``peak_velocity.npy``), which ``--check-sequential`` compares against.
 
 After the timed attempts, ``ensemble.png`` in the output directory shows per cell the share of the
 runs whose peak flow thickness reaches ``--thickness-threshold`` (default 0.1 m) and whose peak
@@ -170,14 +170,14 @@ def run_ensembles(
         pass_steps[0] += max(info.timestep for info in infos)
         t_simulated = time.perf_counter()
         if use_zarr:
-            # reads each member's results back, then the store is written while the next
-            # ensemble runs
-            for k, (mu, xi) in enumerate(members):
-                pending_saves.append(
-                    sim.member(k).save_in_background(
-                        zarr_store, label=f"mu={mu:.4f},xi={xi:.1f}"
-                    )
+            # copies the members' results on the GPU, then the writer thread stores them as
+            # one save while the next ensemble runs
+            pending_saves.append(
+                sim.save_ensemble_in_background(
+                    zarr_store,
+                    labels=[f"mu={mu:.4f},xi={xi:.1f}" for mu, xi in members],
                 )
+            )
         else:
             pft_out[start : start + len(members)] = sim.ensemble_peak_flow_thickness
             pv_out[start : start + len(members)] = sim.ensemble_peak_velocity

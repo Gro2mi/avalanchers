@@ -32,7 +32,7 @@ use pyo3::{
 };
 use pythonize::depythonize;
 use simulation::{
-    LogLevel, PendingInputs, PendingSave, RunSummary, SavedInputs, SavedRun, Simulation,
+    LogLevel, PendingInputs, PendingSave, RunSummary, SavedInputs, SavedRun, SavedRuns, Simulation,
     init_logging,
 };
 
@@ -530,6 +530,13 @@ pub struct PySimulation {
     inner: Simulation,
 }
 
+impl PySimulation {
+    /// `labels`, or an empty label per ensemble member.
+    fn ensemble_labels(&self, labels: Option<Vec<String>>) -> Vec<String> {
+        labels.unwrap_or_else(|| vec![String::new(); self.inner.ensemble_size() as usize])
+    }
+}
+
 /// The dict :meth:`PySimulation.save` returns.
 fn saved_run_dict(py: Python<'_>, saved: SavedRun) -> PyResult<Bound<'_, PyDict>> {
     let dict = PyDict::new(py);
@@ -537,6 +544,16 @@ fn saved_run_dict(py: Python<'_>, saved: SavedRun) -> PyResult<Bound<'_, PyDict>
     dict.set_item("site", saved.site)?;
     dict.set_item("scenario", saved.scenario)?;
     dict.set_item("run", saved.run_id)?;
+    Ok(dict)
+}
+
+/// The dict :meth:`PySimulation.save_ensemble` returns.
+fn saved_runs_dict(py: Python<'_>, saved: SavedRuns) -> PyResult<Bound<'_, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("store", saved.store)?;
+    dict.set_item("site", saved.site)?;
+    dict.set_item("scenario", saved.scenario)?;
+    dict.set_item("runs", saved.run_ids.collect::<Vec<u64>>())?;
     Ok(dict)
 }
 
@@ -548,30 +565,33 @@ fn saved_inputs_dict(py: Python<'_>, saved: SavedInputs) -> PyResult<Bound<'_, P
     Ok(dict)
 }
 
-/// A run or the inputs of a simulation, queued to be written.
+/// A run, the members of an ensemble or the inputs of a simulation, queued
+/// to be written.
 enum Pending {
     Run(PendingSave),
+    Ensemble(PendingSave),
     Inputs(PendingInputs),
 }
 
 impl Pending {
     fn names(&self) -> (&str, &str, &str) {
         match self {
-            Pending::Run(p) => (&p.store, &p.site, &p.scenario),
+            Pending::Run(p) | Pending::Ensemble(p) => (&p.store, &p.site, &p.scenario),
             Pending::Inputs(p) => (&p.store, &p.site, &p.scenario),
         }
     }
 
     fn is_done(&mut self) -> bool {
         match self {
-            Pending::Run(p) => p.is_done(),
+            Pending::Run(p) | Pending::Ensemble(p) => p.is_done(),
             Pending::Inputs(p) => p.is_done(),
         }
     }
 }
 
-/// A run queued by :meth:`PySimulation.save_in_background`, or inputs queued
-/// by :meth:`PySimulation.save_inputs_in_background`.
+/// A run queued by :meth:`PySimulation.save_in_background`, the members of an
+/// ensemble queued by :meth:`PySimulation.save_ensemble_in_background`, or
+/// inputs queued by :meth:`PySimulation.save_inputs_in_background`.
 #[pyclass]
 pub struct PyPendingSave {
     inner: std::sync::Mutex<Pending>,
@@ -613,24 +633,29 @@ impl PyPendingSave {
     /// Wait for the save.
     ///
     /// Returns:
-    ///     dict: what :meth:`PySimulation.save` returns, or for inputs what
+    ///     dict: what :meth:`PySimulation.save` returns, for an ensemble what
+    ///     :meth:`PySimulation.save_ensemble` returns, or for inputs what
     ///     :meth:`PySimulation.save_inputs` returns.
     ///
     /// Raises:
-    ///     RuntimeError: if the save failed; the run is then not in the store.
+    ///     RuntimeError: if the save failed; its runs are then not in the
+    ///     store.
     pub fn result<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         enum Saved {
             Run(SavedRun),
+            Ensemble(SavedRuns),
             Inputs(SavedInputs),
         }
         let saved = py
             .detach(|| match &mut *self.lock() {
                 Pending::Run(p) => p.wait().map(Saved::Run),
+                Pending::Ensemble(p) => p.wait_runs().map(Saved::Ensemble),
                 Pending::Inputs(p) => p.wait().map(Saved::Inputs),
             })
             .map_runtime_err()?;
         match saved {
             Saved::Run(saved) => saved_run_dict(py, saved),
+            Saved::Ensemble(saved) => saved_runs_dict(py, saved),
             Saved::Inputs(saved) => saved_inputs_dict(py, saved),
         }
     }
@@ -640,6 +665,7 @@ impl PyPendingSave {
         let state = if pending.is_done() { "done" } else { "pending" };
         let kind = match &*pending {
             Pending::Run(_) => "PendingSave",
+            Pending::Ensemble(_) => "PendingEnsembleSave",
             Pending::Inputs(_) => "PendingInputs",
         };
         let (_, site, scenario) = pending.names();
@@ -1533,6 +1559,78 @@ impl PySimulation {
             .map_runtime_err()?;
         Ok(PyPendingSave {
             inner: std::sync::Mutex::new(Pending::Run(pending)),
+        })
+    }
+
+    /// Save every member of the finished ensemble as a run of its scenario,
+    /// with the member's friction parameters, as one save: the members get
+    /// consecutive run ids in member order, and either all of them are
+    /// stored or none. Much faster than ``member(k).save()`` per member: the
+    /// results are read from the GPU at once, the scenario is updated once
+    /// and the members' chunks are compressed side by side on all cores. A
+    /// single run is an ensemble of one.
+    ///
+    /// Args:
+    ///     path: Output zarr path, as for :meth:`save`.
+    ///     labels: One run label per member, as for :meth:`save`; defaults
+    ///         to ``""`` for every member.
+    ///
+    /// Returns:
+    ///     dict: ``store``, ``site`` and ``scenario`` names and the ``runs``
+    ///     indices the members were stored at, in member order.
+    #[pyo3(signature = (path=None, labels=None))]
+    pub fn save_ensemble<'py>(
+        &mut self,
+        py: Python<'py>,
+        path: Option<String>,
+        labels: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let labels = self.ensemble_labels(labels);
+        let inner = &mut self.inner;
+        let saved = py
+            .detach(|| match path {
+                Some(path) => inner
+                    .save_ensemble_with_path_labeled(&path, &labels)
+                    .block_on(),
+                None => inner.save_ensemble_labeled(&labels).block_on(),
+            })
+            .map_runtime_err()?;
+        saved_runs_dict(py, saved)
+    }
+
+    /// Like :meth:`save_ensemble`, but the store is written on a background
+    /// thread, as :meth:`save_in_background`: the results of all members are
+    /// copied on the GPU before it returns, so the next ensemble can run at
+    /// once.
+    ///
+    /// Args:
+    ///     path: Output zarr path, as for :meth:`save`.
+    ///     labels: One run label per member, as for :meth:`save_ensemble`.
+    ///
+    /// Returns:
+    ///     PyPendingSave: ``store``, ``site`` and ``scenario`` at once;
+    ///     ``result()`` waits and returns what :meth:`save_ensemble` returns.
+    #[pyo3(signature = (path=None, labels=None))]
+    pub fn save_ensemble_in_background(
+        &mut self,
+        py: Python<'_>,
+        path: Option<String>,
+        labels: Option<Vec<String>>,
+    ) -> PyResult<PyPendingSave> {
+        let labels = self.ensemble_labels(labels);
+        let inner = &mut self.inner;
+        let pending = py
+            .detach(|| match path {
+                Some(path) => inner
+                    .save_ensemble_with_path_labeled_in_background(&path, &labels)
+                    .block_on(),
+                None => inner
+                    .save_ensemble_labeled_in_background(&labels)
+                    .block_on(),
+            })
+            .map_runtime_err()?;
+        Ok(PyPendingSave {
+            inner: std::sync::Mutex::new(Pending::Ensemble(pending)),
         })
     }
 

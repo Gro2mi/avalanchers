@@ -209,6 +209,18 @@ All notable changes to this project might be documented in this file.
   are. A background save of an ensemble member stages only the member's slices, its run info
   included (`ComputeOrchestrator::stage_member_buffers`). A save call of Benchmark 2 takes 0.2 instead of 26 ms, and the batched zarr write phase
   0.1 s instead of 0.5 s for the `.npy` output, at 1/13 of the size.
+- Ensembles are saved in one go: `PySimulation.save_ensemble(path, labels=None)` and
+  `save_ensemble_in_background` (Rust `Simulation::save_ensemble_labeled[_in_background]`) store
+  every member as a run of its scenario with its friction parameters, with consecutive run ids in
+  member order (`result["runs"]`), and either all members or none. The results of all members are
+  staged in one GPU submission (`ComputeOrchestrator::stage_member_buffers` takes a member range,
+  `StagedBuffers::read_slice`), and `Output::add_runs` writes the runs as one save: the scenario is
+  opened, its `run_values` rows written and `number_of_runs` committed once, and the chunks of the
+  runs are compressed side by side on the rayon threads (`add_run` is a batch of one). Benchmark 2
+  with ensembles of 1000: write phase 1.5 s instead of 5.8 s for a `member(k).save_in_background`
+  per member (npy: 0.8 s); with ensembles of 250 the write overlaps the next ensemble and zarr
+  ends before npy (9.7 s against 10.1 s). The float16 conversion of the peak fields uses the
+  CPU's float16 instructions (8x faster).
 - The live viewer drapes orthophotos up to 8192 px per side instead of 4096 (or the GPU's texture
   limit, if lower), so DEMs up to about 2 km across get native SWISSIMAGE / basemap.at resolution.
   It keeps two orthophotos in memory instead of four, so the cache holds at most 512 MB of RGBA

@@ -35,33 +35,41 @@ pub struct RunToSave {
     pub run: Option<RunData>,
 }
 
-/// The run of a [`RunToSave`], or how the writer thread gets it.
+/// The runs of a [`RunToSave`], or how the writer thread gets them: one run,
+/// or several of one scenario (e.g. the members of an ensemble) that are
+/// written as one save with consecutive run ids, see [`Output::add_runs`].
 pub enum RunData {
-    Ready(Box<RunRecord>),
-    /// Called on the writer thread before the run is written, e.g. to wait
+    Ready(Vec<RunRecord>),
+    /// Called on the writer thread before the runs are written, e.g. to wait
     /// for the results that the GPU still copies; an error fails the save.
-    Deferred(Box<dyn FnOnce() -> Result<RunRecord, String> + Send>),
+    Deferred(Box<dyn FnOnce() -> Result<Vec<RunRecord>, String> + Send>),
 }
 
 impl From<RunRecord> for RunData {
     fn from(run: RunRecord) -> Self {
-        Self::Ready(Box::new(run))
+        Self::Ready(vec![run])
+    }
+}
+
+impl From<Vec<RunRecord>> for RunData {
+    fn from(runs: Vec<RunRecord>) -> Self {
+        Self::Ready(runs)
     }
 }
 
 impl RunToSave {
-    /// Appends the run to its scenario and returns its run id, see
-    /// [`Output::add_run`]; without a run writes the inputs and returns
-    /// `None`.
+    /// Appends the runs to their scenario and returns the run id of the
+    /// first, see [`Output::add_runs`]; without a run writes the inputs and
+    /// returns `None`.
     pub fn save(&mut self) -> Result<Option<u64>, OutputError> {
         if let Some(RunData::Deferred(_)) = &self.run {
             let Some(RunData::Deferred(gather)) = self.run.take() else {
                 unreachable!("matched above")
             };
-            let run = gather().map_err(|error| {
+            let runs = gather().map_err(|error| {
                 OutputError::InvalidData(format!("Failed to gather the run: {error}"))
             })?;
-            self.run = Some(run.into());
+            self.run = Some(runs.into());
         }
         let outline = self.outline.as_ref().map(|(cells, source)| Outline {
             cells: cells.as_slice(),
@@ -69,15 +77,15 @@ impl RunToSave {
         });
         match &self.run {
             Some(RunData::Deferred(_)) => unreachable!("gathered above"),
-            Some(RunData::Ready(run)) => self
+            Some(RunData::Ready(runs)) => self
                 .output
-                .add_run(
+                .add_runs(
                     &self.site,
                     &self.scenario,
                     &self.dem,
                     &self.release_area,
                     outline,
-                    run,
+                    runs,
                 )
                 .map(Some),
             None => self
@@ -94,7 +102,8 @@ impl RunToSave {
     }
 }
 
-/// Run id of a written run (`None` for inputs only), or why the save failed.
+/// Run id of a written run, the first of several (`None` for inputs only),
+/// or why the save failed.
 pub type WriteResult = Result<Option<u64>, String>;
 
 type Job = (RunToSave, Sender<WriteResult>);
@@ -392,7 +401,7 @@ mod tests {
         let deferred = RunToSave {
             run: Some(RunData::Deferred(Box::new(move || {
                 assert_ne!(std::thread::current().id(), caller);
-                Ok(run_record(1.0))
+                Ok(vec![run_record(1.0)])
             }))),
             ..run_to_save(&output, "a", 0.0)
         };

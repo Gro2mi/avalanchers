@@ -447,6 +447,59 @@ def test_ensemble_members_match_single_runs():
     np.testing.assert_array_equal(sim.peak_flow_thickness, singles[0][0])
 
 
+def test_ensemble_save_stores_every_member(tmp_path):
+    """save_ensemble stores each member as a run, in member order and with its
+    friction parameters, the same as a save per member; in the background
+    too."""
+    mus = [0.6, 0.3, 0.15]
+    sim, _shape = friction_map_simulation()
+    sim.store_initial_state()
+    sim.set_ensemble(friction_coefficient=mus)
+    sim.restore_initial_state()
+    sim.run()
+    thickness = sim.ensemble_peak_flow_thickness
+    velocity = sim.ensemble_peak_velocity
+    store = str(tmp_path / "ensemble.zarr")
+
+    with pytest.raises(RuntimeError, match="labels"):
+        sim.save_ensemble(store, labels=["a"])
+    saved = sim.save_ensemble(store, labels=["a", "b", "a"])
+    assert saved["runs"] == [0, 1, 2]
+    pending = sim.save_ensemble_in_background(store)
+    assert repr(pending).startswith("PendingEnsembleSave")
+    assert pending.result()["runs"] == [3, 4, 5]
+    member = sim.member(1).save(str(tmp_path / "member.zarr"), label="b")
+
+    scenario = avalanchers.AvalanchersOutput(store).scenario(
+        saved["site"], saved["scenario"]
+    )
+    assert (saved["site"], saved["scenario"]) == (member["site"], member["scenario"])
+    assert scenario.number_of_runs == 6
+    assert scenario.labels == ["a", "b", "a", "", "", ""]
+    np.testing.assert_allclose(scenario.run_value("friction_coefficient"), mus * 2)
+    ds = scenario.dataset
+    north_first = ds["y"].values[0] > ds["y"].values[-1]
+    for run in range(6):
+        for name, fields in (
+            ("peak_flow_thickness", thickness),
+            ("peak_flow_velocity", velocity),
+        ):
+            stored = ds[name].isel(run=run).values
+            if north_first:
+                stored = stored[::-1]
+            # the store keeps float16
+            np.testing.assert_array_equal(
+                stored, fields[run % 3].astype(np.float16), f"{name} of run {run}"
+            )
+    single = avalanchers.AvalanchersOutput(str(tmp_path / "member.zarr")).scenario(
+        member["site"], member["scenario"]
+    )
+    np.testing.assert_array_equal(
+        single.dataset["peak_flow_thickness"].isel(run=0).values,
+        ds["peak_flow_thickness"].isel(run=1).values,
+    )
+
+
 def test_ensemble_rejects_what_it_does_not_support():
     sim, _ = friction_map_simulation()
     with pytest.raises(ValueError, match="members"):

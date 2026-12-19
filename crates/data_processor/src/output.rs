@@ -14,6 +14,7 @@ use crate::store_schema::{
 };
 use compute_core::dem::Dem;
 use half::f16;
+use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -163,11 +164,41 @@ impl Output {
         outline: Option<Outline<'_>>,
         run: &RunRecord,
     ) -> Result<u64, OutputError> {
+        self.add_runs(
+            site_name,
+            scenario_name,
+            dem,
+            release_area,
+            outline,
+            std::slice::from_ref(run),
+        )
+    }
+
+    /// [`Self::add_run`] of several runs of one scenario, e.g. the members of
+    /// an ensemble, which get consecutive run ids; returns the first. They
+    /// are written as one save: the scenario is opened, its `run_values`
+    /// rows written and its `number_of_runs` committed once, and the chunks
+    /// of the runs are encoded side by side on the rayon threads. Either all
+    /// of the runs are stored or, if the save fails, none.
+    pub fn add_runs(
+        &self,
+        site_name: &str,
+        scenario_name: &str,
+        dem: &Dem,
+        release_area: &[f32],
+        outline: Option<Outline<'_>>,
+        runs: &[RunRecord],
+    ) -> Result<u64, OutputError> {
+        if runs.is_empty() {
+            return Err(OutputError::InvalidData("No runs to save".to_string()));
+        }
         Self::validate_inputs(dem, release_area, outline)?;
-        Self::validate(dem, run)?;
+        for run in runs {
+            Self::validate(dem, run)?;
+        }
         let _lock = self.lock_for_save(site_name)?;
         let scenario = self.create_inputs(site_name, scenario_name, dem, release_area, outline)?;
-        self.append_run(&scenario, dem, run)
+        self.append_runs(&scenario, dem, runs)
     }
 
     /// Writes `<site>/<scenario>` with the DEM, release area and outline but
@@ -502,10 +533,16 @@ impl Output {
         self.commit_group(scenario, &group)
     }
 
-    fn append_run(&self, scenario: &str, dem: &Dem, run: &RunRecord) -> Result<u64, OutputError> {
+    fn append_runs(
+        &self,
+        scenario: &str,
+        dem: &Dem,
+        runs: &[RunRecord],
+    ) -> Result<u64, OutputError> {
         let (height, width) = (dem.height as u64, dem.width as u64);
+        let count = runs.len() as u64;
         let mut group = Group::open(self.store.clone(), &format!("/{scenario}"))?;
-        let run_id = group
+        let first_run = group
             .attributes()
             .get("number_of_runs")
             .and_then(Value::as_u64)
@@ -517,40 +554,59 @@ impl Output {
             "software_versions",
             SOFTWARE_VERSION,
         )?;
-        let run_label = register(group.attributes_mut(), "run_labels", &run.label)?;
+        let mut labels = Labels::new(group.attributes_mut(), "run_labels")?;
+        let rows: Vec<_> = runs
+            .iter()
+            .map(|run| run.columns(software_version, labels.index(&run.label)))
+            .collect();
+        labels.store(group.attributes_mut());
 
-        let capacity = self.grow_runs(scenario, run_id)?;
+        let capacity = self.grow_runs(scenario, first_run + count - 1)?;
+        debug_assert!(first_run + count <= capacity);
 
         let peak_flow = Array::open(self.store.clone(), &format!("/{scenario}/{PEAK_FLOW}"))?;
-        let subset =
-            ArraySubset::new_with_start_shape(vec![run_id, 0, 0, 0], vec![1, 2, height, width])?;
-        peak_flow.store_array_subset(&subset, run.peak_flow())?;
-
-        let trajectory = self.grow_trajectory(scenario, run)?;
+        let steps = runs.iter().map(RunRecord::steps).max().unwrap_or(0);
+        let trajectory = self.grow_trajectory(scenario, steps)?;
         // The whole width is written, as an interrupted save may have left a
         // longer trajectory in this slot.
-        let width = trajectory.shape()[2];
-        let subset = ArraySubset::new_with_start_shape(vec![run_id, 0, 0], vec![1, 3, width])?;
-        trajectory.store_array_subset(&subset, run.trajectory(width as usize))?;
+        let track_width = trajectory.shape()[2];
+        // Every run has chunks of its own, so the runs are encoded and
+        // written side by side.
+        runs.par_iter()
+            .enumerate()
+            .try_for_each(|(index, run)| -> Result<(), OutputError> {
+                let run_id = first_run + index as u64;
+                let subset = ArraySubset::new_with_start_shape(
+                    vec![run_id, 0, 0, 0],
+                    vec![1, 2, height, width],
+                )?;
+                peak_flow.store_array_subset(&subset, run.peak_flow())?;
+                let subset = ArraySubset::new_with_start_shape(
+                    vec![run_id, 0, 0],
+                    vec![1, 3, track_width],
+                )?;
+                trajectory.store_array_subset(&subset, run.trajectory(track_width as usize))?;
+                Ok(())
+            })?;
 
-        debug_assert!(run_id < capacity);
-        self.store_run_values(scenario, run_id, &run.columns(software_version, run_label))?;
+        self.store_run_values(scenario, first_run, &rows)?;
 
         group
             .attributes_mut()
-            .insert("number_of_runs".to_string(), json!(run_id + 1));
+            .insert("number_of_runs".to_string(), json!(first_run + count));
         self.commit_group(scenario, &group)?;
-        Ok(run_id)
+        Ok(first_run)
     }
 
-    /// Writes the scalars of a run as row `run_id` of `run_values`. Columns the
-    /// scenario has not seen yet (e.g. a setting added in a later version) are
-    /// appended to its `values` attribute, so earlier runs read NaN for them.
+    /// Writes the scalars of the runs as rows `first_run..` of `run_values`,
+    /// one row per entry of `rows`. Columns the scenario has not seen yet
+    /// (e.g. a setting added in a later version) are appended to its `values`
+    /// attribute, so earlier runs read NaN for them.
     fn store_run_values(
         &self,
         scenario: &str,
-        run_id: u64,
-        columns: &[store_schema::RunColumn],
+        first_run: u64,
+        rows: &[Vec<store_schema::RunColumn>],
     ) -> Result<(), OutputError> {
         let mut array = Array::open(self.store.clone(), &format!("/{scenario}/{RUN_VALUES}"))?;
         let mut descriptions = array
@@ -568,18 +624,18 @@ impl Output {
             .map(|entry| entry["name"].as_str().unwrap_or_default().to_string())
             .collect();
 
-        let mut indices = Vec::with_capacity(columns.len());
+        let mut indices: std::collections::HashMap<String, usize> = names
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| (name, index))
+            .collect();
         let mut added = false;
-        for column in columns {
-            let index = match names.iter().position(|name| *name == column.name) {
-                Some(index) => index,
-                None => {
-                    descriptions.push(column.description());
-                    added = true;
-                    descriptions.len() - 1
-                }
-            };
-            indices.push(index);
+        for column in rows.iter().flatten() {
+            if !indices.contains_key(&column.name) {
+                descriptions.push(column.description());
+                indices.insert(column.name.clone(), descriptions.len() - 1);
+                added = true;
+            }
         }
 
         let mut shape = array.shape().to_vec();
@@ -595,14 +651,20 @@ impl Output {
             array.store_metadata()?;
         }
 
-        // The whole row is written, as an interrupted save may have left
-        // values in this slot.
-        let mut row = vec![f64::NAN; shape[1] as usize];
-        for (column, index) in columns.iter().zip(indices) {
-            row[index] = column.value.as_f64();
+        // Whole rows are written, as an interrupted save may have left
+        // values in these slots.
+        let row_width = shape[1] as usize;
+        let mut values = vec![f64::NAN; rows.len() * row_width];
+        for (row, columns) in values.chunks_exact_mut(row_width).zip(rows) {
+            for column in columns {
+                row[indices[&column.name]] = column.value.as_f64();
+            }
         }
-        let subset = ArraySubset::new_with_start_shape(vec![run_id, 0], vec![1, shape[1]])?;
-        array.store_array_subset(&subset, &row)?;
+        let subset = ArraySubset::new_with_start_shape(
+            vec![first_run, 0],
+            vec![rows.len() as u64, shape[1]],
+        )?;
+        array.store_array_subset(&subset, &values)?;
         Ok(())
     }
 
@@ -647,17 +709,17 @@ impl Output {
         Ok(capacity)
     }
 
-    /// Opens the trajectory of `scenario`, widened first when `run` has more
-    /// steps than any run before it.
+    /// Opens the trajectory of `scenario`, widened first when a run of
+    /// `steps` steps is longer than any run before it.
     fn grow_trajectory(
         &self,
         scenario: &str,
-        run: &RunRecord,
+        steps: usize,
     ) -> Result<Array<FilesystemStore>, OutputError> {
         let mut array = Array::open(self.store.clone(), &format!("/{scenario}/{TRAJECTORY}"))?;
         let mut shape = array.shape().to_vec();
-        if (run.steps() as u64) > shape[2] {
-            shape[2] = track_width(run.steps());
+        if (steps as u64) > shape[2] {
+            shape[2] = track_width(steps);
             array.set_shape(shape)?;
             array.store_metadata()?;
         }
@@ -713,6 +775,48 @@ fn lock_file(path: &Path) -> Result<File, OutputError> {
 fn track_width(steps: usize) -> u64 {
     let chunk = TRAJECTORY_CHUNK[2];
     (steps as u64).div_ceil(chunk).max(1) * chunk
+}
+
+/// The list attribute `key` of strings, with an index to look values up
+/// in, for registering the labels of many runs at once (see [`register`]).
+struct Labels {
+    key: &'static str,
+    values: Vec<Value>,
+    index: std::collections::HashMap<String, u32>,
+}
+
+impl Labels {
+    fn new(attributes: &Attributes, key: &'static str) -> Result<Self, OutputError> {
+        let values = match attributes.get(key) {
+            None => Vec::new(),
+            Some(Value::Array(values)) => values.clone(),
+            Some(_) => return Err(OutputError::InvalidData(format!("{key} is no list"))),
+        };
+        let mut index = std::collections::HashMap::with_capacity(values.len());
+        for (i, value) in values.iter().enumerate() {
+            if let Some(value) = value.as_str() {
+                // the first entry wins, as in register
+                index.entry(value.to_string()).or_insert(i as u32);
+            }
+        }
+        Ok(Self { key, values, index })
+    }
+
+    /// Index of `value`, appended if missing.
+    fn index(&mut self, value: &str) -> u32 {
+        if let Some(&index) = self.index.get(value) {
+            return index;
+        }
+        let index = self.values.len() as u32;
+        self.values.push(json!(value));
+        self.index.insert(value.to_string(), index);
+        index
+    }
+
+    /// Writes the list back to `attributes`.
+    fn store(self, attributes: &mut Attributes) {
+        attributes.insert(self.key.to_string(), Value::Array(self.values));
+    }
 }
 
 /// Index of `value` in the list attribute `key`, appended if missing.
@@ -1112,6 +1216,78 @@ mod tests {
         assert_eq!(column(&output, "friction_coefficient")[1], 2.0);
         assert_eq!(column(&output, "friction_coefficient_old")[0], 1.0);
         assert!(column(&output, "friction_coefficient")[0].is_nan());
+    }
+
+    fn add_batch(output: &Output, runs: &[RunRecord]) -> Result<u64, OutputError> {
+        output.add_runs("Chamonix", "Valley_A", &dem(), &[1.5; CELLS], None, runs)
+    }
+
+    /// The arrays of the scenario along `run`, as bits (NaN compares equal),
+    /// and its labels and run count.
+    fn scenario_contents(output: &Output) -> (Vec<u16>, Vec<u32>, Vec<u64>, Value, u64) {
+        let peak: Vec<f16> = read(output, &format!("{SCENARIO}/{PEAK_FLOW}"));
+        let trajectory: Vec<f32> = read(output, &format!("{SCENARIO}/{TRAJECTORY}"));
+        let values: Vec<f64> = read(output, &format!("{SCENARIO}/{RUN_VALUES}"));
+        let group = Group::open(output.store.clone(), &format!("/{SCENARIO}")).unwrap();
+        (
+            peak.iter().map(|v| v.to_bits()).collect(),
+            trajectory.iter().map(|v| v.to_bits()).collect(),
+            values.iter().map(|v| v.to_bits()).collect(),
+            group.attributes()["run_labels"].clone(),
+            number_of_runs(output),
+        )
+    }
+
+    /// Runs saved as one batch get consecutive ids and store exactly what
+    /// saving them one at a time stores, also when the batch grows the run
+    /// capacity and the trajectory and repeats labels.
+    #[test_log::test]
+    fn test_a_batch_stores_what_single_saves_store() {
+        let labeled = |value, steps, label: &str| RunRecord {
+            label: label.to_string(),
+            ..run(value, steps)
+        };
+        let first = labeled(1.0, 3, "first");
+        let batch = vec![
+            labeled(2.0, 5, "member"),
+            labeled(3.0, 9, ""),
+            labeled(4.0, 2, "member"),
+            labeled(5.0, 4, "first"),
+        ];
+
+        let (_single_dir, _, mut single) = store("single.zarr");
+        single.run_block = 2;
+        add(&single, &first);
+        for run in &batch {
+            add(&single, run);
+        }
+
+        let (_batch_dir, _, mut batched) = store("batch.zarr");
+        batched.run_block = 2;
+        add(&batched, &first);
+        assert_eq!(add_batch(&batched, &batch).unwrap(), 1, "the first id of the batch");
+        assert_eq!(number_of_runs(&batched), 5);
+        assert_eq!(shape(&batched, PEAK_FLOW)[0], 6, "grown past the capacity");
+
+        assert_eq!(scenario_contents(&batched), scenario_contents(&single));
+        assert_eq!(column(&batched, "friction_coefficient")[..5], [1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(column(&batched, "run_label")[..5], [0.0, 1.0, 2.0, 1.0, 0.0]);
+    }
+
+    /// A batch is one save: with an invalid run none of them is stored, and
+    /// an empty batch is refused.
+    #[test_log::test]
+    fn test_an_invalid_run_fails_the_whole_batch() {
+        let (_tmp_dir, _path, output) = store("invalid_batch.zarr");
+        add(&output, &run(1.0, 3));
+        let mut bad = run(3.0, 3);
+        bad.peak_flow_thickness.pop();
+
+        let result = add_batch(&output, &[run(2.0, 3), bad]);
+        assert!(matches!(result, Err(OutputError::InvalidData(_))));
+        assert_eq!(number_of_runs(&output), 1);
+        assert!(matches!(add_batch(&output, &[]), Err(OutputError::InvalidData(_))));
+        assert_eq!(add(&output, &run(4.0, 3)), 1);
     }
 
     #[test_log::test]
