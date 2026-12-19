@@ -309,6 +309,9 @@ pub struct Simulation {
     /// current DEM (see [`Self::dem_for_store`]); reset with the DEM.
     #[cfg(not(target_arch = "wasm32"))]
     store_dem: Option<std::sync::Arc<Dem>>,
+    /// [`Dem::calculate_hash`] of the DEM, which names the site; hashed on
+    /// first use instead of on every save, reset with the DEM.
+    dem_hash: std::sync::OnceLock<u64>,
     /// Writes the runs of [`Self::save_labeled_in_background`]; started on
     /// first use. Dropping the simulation waits for its queued runs.
     #[cfg(not(target_arch = "wasm32"))]
@@ -408,14 +411,62 @@ impl PendingInputs {
     }
 }
 
-/// What [`Simulation::save_labeled`] reads before it writes.
+/// Where [`Simulation::save_labeled`] writes a run, with the inputs it keeps.
 #[cfg(not(target_arch = "wasm32"))]
-struct GatheredSave {
+struct SaveTarget {
     output: std::sync::Arc<data_processor::output::Output>,
     site: String,
     scenario: String,
     release_area: std::sync::Arc<[f32]>,
-    run: RunRecord,
+}
+
+/// What a [`RunRecord`] keeps of a finished run besides the results read
+/// from the GPU, so the record can be made off the simulation's thread.
+struct RunMeta {
+    settings: SimSettings,
+    label: String,
+    created_at: f64,
+    origin_x: f32,
+    origin_y: f32,
+}
+
+impl RunMeta {
+    fn record(
+        self,
+        sim_info: SimInfo,
+        release_volume_m3: f32,
+        peak_flow_velocity: Vec<f32>,
+        peak_flow_thickness: Vec<f32>,
+        center_of_mass: &[CenterOfMassResult],
+    ) -> RunRecord {
+        let (center_of_mass_x, center_of_mass_y, time) =
+            trajectory_positions(center_of_mass, self.origin_x, self.origin_y);
+        RunRecord {
+            peak_flow_velocity,
+            peak_flow_thickness,
+            center_of_mass_x,
+            center_of_mass_y,
+            time,
+            release_volume_m3,
+            travel_length_2d: sim_info.travel_length_2d,
+            travel_length_3d: sim_info.travel_length_3d,
+            travel_vertical_drop: sim_info.travel_vertical_drop,
+            travel_angle: sim_info.travel_angle,
+            final_timestep: sim_info.timestep,
+            simulated_time: sim_info.elapsed_time,
+            number_particles: sim_info.number_particles,
+            stop_flags: sim_info.flags,
+            created_at: self.created_at,
+            label: self.label,
+            settings: self.settings,
+        }
+    }
+}
+
+/// Total particle mass, summed in f64: entrainment changes the total by a
+/// few percent, below the rounding of an f32 sum over many particles.
+fn total_mass(particles_mass: &[f32]) -> f32 {
+    particles_mass.iter().map(|&m| f64::from(m)).sum::<f64>() as f32
 }
 
 /// Values of a finished run that need no grid readback, see
@@ -576,6 +627,7 @@ impl Simulation {
             output: None,
             #[cfg(not(target_arch = "wasm32"))]
             store_dem: None,
+            dem_hash: std::sync::OnceLock::new(),
             #[cfg(not(target_arch = "wasm32"))]
             writer: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2011,7 +2063,8 @@ impl Simulation {
             .filter(|s| !s.is_empty() && !s.contains('\n'))
             .unwrap_or("default-site")
             .replace("_", "-");
-        format!("{}_{:x}", stem, self.dem.calculate_hash())
+        let dem_hash = *self.dem_hash.get_or_init(|| self.dem.calculate_hash());
+        format!("{stem}_{dem_hash:x}")
     }
 
     /// Name of the scenario, derived from the release areas it was run with.
@@ -2046,72 +2099,157 @@ impl Simulation {
         if self.state < SimulationState::Finished {
             bail!("Run the simulation before saving results");
         }
-        let (
+        let (sim_info, release_volume_m3, peak_flow_velocity, peak_flow_thickness, records) =
+            match member {
+                None => {
+                    self.require_single_run("the saved results")?;
+                    (
+                        self.sim_info,
+                        self.get_total_volume().await?,
+                        self.fetch_peak_velocity().await?.clone(),
+                        self.fetch_peak_flow_thickness().await?.to_vec(),
+                        self.fetch_center_of_mass().await?.clone(),
+                    )
+                }
+                Some(member) => {
+                    let summary = self.member_run_summary(member).await?;
+                    // without the center of mass the records stay unwritten
+                    let records = if self.orchestrator.enable_center_of_mass {
+                        self.fetch_member_center_of_mass(member).await?
+                    } else {
+                        self.unwritten_center_of_mass()
+                    };
+                    (
+                        self.fetch_member_sim_info(member).await?,
+                        summary.release_volume_m3,
+                        self.fetch_member_peak_velocity(member).await?,
+                        self.fetch_member_peak_flow_thickness(member).await?,
+                        records,
+                    )
+                }
+            };
+        let meta = self.run_meta(member, label)?;
+        Ok(meta.record(
             sim_info,
             release_volume_m3,
             peak_flow_velocity,
             peak_flow_thickness,
-            records,
-            settings,
-        ) = match member {
+            &records,
+        ))
+    }
+
+    /// What the record of the finished run, or of ensemble member `member`,
+    /// keeps besides its GPU results.
+    fn run_meta(&self, member: Option<u32>, label: &str) -> Result<RunMeta> {
+        Ok(RunMeta {
+            settings: match member {
+                None => self.settings,
+                Some(member) => self.member_settings(member)?,
+            },
+            label: label.to_string(),
+            created_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(f64::NAN, |elapsed| elapsed.as_secs_f64()),
+            origin_x: self.dem.bounds.xmin,
+            origin_y: self.dem.bounds.ymin,
+        })
+    }
+
+    /// The center-of-mass records of a run that did not record them.
+    fn unwritten_center_of_mass(&self) -> Vec<CenterOfMassResult> {
+        vec![CenterOfMassResult::default(); self.settings.max_steps as usize + 1]
+    }
+
+    /// The finished run, or ensemble member `member`, for a background save.
+    /// Results not yet in [`Self::gpu_cache`] are copied to staging buffers
+    /// on the GPU queue, which returns at once; the writer thread waits for
+    /// the copies and makes the record, while the next run already starts.
+    /// The copies run before anything submitted later, so the next run
+    /// cannot change them. A member stages only its own slices, its run info
+    /// included.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn stage_run(
+        &mut self,
+        member: Option<u32>,
+        label: &str,
+    ) -> Result<data_processor::background_writer::RunData> {
+        if self.state < SimulationState::Finished {
+            bail!("Run the simulation before saving results");
+        }
+        let meta = self.run_meta(member, label)?;
+        let density = self.settings.density;
+        let gather: Box<dyn FnOnce() -> Result<RunRecord> + Send> = match member {
             None => {
                 self.require_single_run("the saved results")?;
-                (
-                    self.sim_info,
-                    self.get_total_volume().await?,
-                    self.fetch_peak_velocity().await?.clone(),
-                    self.fetch_peak_flow_thickness().await?.to_vec(),
-                    self.fetch_center_of_mass().await?.clone(),
-                    self.settings,
-                )
+                let cache = &self.gpu_cache;
+                if cache.peak_velocity.is_some()
+                    && cache.peak_flow_thickness.is_some()
+                    && cache.center_of_mass.is_some()
+                    && cache.particles_mass.is_some()
+                {
+                    return Ok(self.collect_run(None, label).await?.into());
+                }
+                let staged = self.orchestrator.stage_buffers(&[
+                    BufferName::GridPeakVelocity,
+                    BufferName::GridPeakFlowThickness,
+                    BufferName::CenterOfMass,
+                    BufferName::ParticlesMass,
+                ])?;
+                let sim_info = self.sim_info;
+                Box::new(move || {
+                    staged.wait()?;
+                    Ok(meta.record(
+                        sim_info,
+                        total_mass(&staged.read::<f32>(3)?) / density,
+                        staged.read::<f32>(0)?,
+                        staged.read::<f32>(1)?,
+                        &staged.read::<CenterOfMassResult>(2)?,
+                    ))
+                })
             }
             Some(member) => {
-                let summary = self.member_run_summary(member).await?;
-                // without the center of mass the records stay unwritten
-                let records = if self.orchestrator.enable_center_of_mass {
-                    self.fetch_member_center_of_mass(member).await?
-                } else {
-                    vec![CenterOfMassResult::default(); self.settings.max_steps as usize + 1]
-                };
-                (
-                    self.fetch_member_sim_info(member).await?,
-                    summary.release_volume_m3,
-                    self.fetch_member_peak_velocity(member).await?,
-                    self.fetch_member_peak_flow_thickness(member).await?,
-                    records,
-                    self.member_settings(member)?,
-                )
+                self.require_member(member)?;
+                let cells = self.grid_cells() as u64;
+                let particles = u64::from(self.number_particles);
+                let records = self.settings.max_steps as u64 + 1;
+                let center_of_mass = self.orchestrator.enable_center_of_mass;
+                let mut slices = vec![
+                    (BufferName::SimInfo, size_of::<SimInfo>() as u64),
+                    (BufferName::GridPeakVelocity, cells * size_of::<f32>() as u64),
+                    (BufferName::GridPeakFlowThickness, cells * size_of::<f32>() as u64),
+                    (BufferName::ParticlesMass, particles * size_of::<f32>() as u64),
+                ];
+                if center_of_mass {
+                    slices.push((
+                        BufferName::CenterOfMass,
+                        records * size_of::<CenterOfMassResult>() as u64,
+                    ));
+                }
+                let staged = self.orchestrator.stage_member_buffers(member, &slices)?;
+                let unwritten = (!center_of_mass).then(|| self.unwritten_center_of_mass());
+                Box::new(move || {
+                    staged.wait()?;
+                    let sim_info = *staged
+                        .read::<SimInfo>(0)?
+                        .first()
+                        .ok_or_else(|| anyhow::anyhow!("SimInfo of member {member} not staged"))?;
+                    let records = match unwritten {
+                        Some(records) => records,
+                        None => staged.read::<CenterOfMassResult>(4)?,
+                    };
+                    Ok(meta.record(
+                        sim_info,
+                        total_mass(&staged.read::<f32>(3)?) / density,
+                        staged.read::<f32>(1)?,
+                        staged.read::<f32>(2)?,
+                        &records,
+                    ))
+                })
             }
         };
-
-        let origin_x = self.dem.bounds.xmin;
-        let origin_y = self.dem.bounds.ymin;
-        let (center_of_mass_x, center_of_mass_y, time) =
-            trajectory_positions(&records, origin_x, origin_y);
-
-        let created_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(f64::NAN, |elapsed| elapsed.as_secs_f64());
-
-        Ok(RunRecord {
-            peak_flow_velocity,
-            peak_flow_thickness,
-            center_of_mass_x,
-            center_of_mass_y,
-            time,
-            release_volume_m3,
-            travel_length_2d: sim_info.travel_length_2d,
-            travel_length_3d: sim_info.travel_length_3d,
-            travel_vertical_drop: sim_info.travel_vertical_drop,
-            travel_angle: sim_info.travel_angle,
-            final_timestep: sim_info.timestep,
-            simulated_time: sim_info.elapsed_time,
-            number_particles: sim_info.number_particles,
-            stop_flags: sim_info.flags,
-            created_at,
-            label: label.to_string(),
-            settings,
-        })
+        Ok(data_processor::background_writer::RunData::Deferred(
+            Box::new(move || gather().map_err(|error| format!("{error:#}"))),
+        ))
     }
 
     /// The settings of ensemble member `member`: the simulation's, with the
@@ -2196,27 +2334,28 @@ impl Simulation {
 
     #[cfg(not(target_arch = "wasm32"))]
     async fn save_run(&mut self, member: Option<u32>, label: &str) -> Result<SavedRun> {
-        let gathered = self.gather_save(member, label).await?;
-        let run_id = gathered.output.add_run(
-            &gathered.site,
-            &gathered.scenario,
+        let run = self.collect_run(member, label).await?;
+        let target = self.save_target().await?;
+        let run_id = target.output.add_run(
+            &target.site,
+            &target.scenario,
             &self.dem,
-            &gathered.release_area,
+            &target.release_area,
             self.outline(),
-            &gathered.run,
+            &run,
         )?;
         Ok(SavedRun {
             store: self.output_path.clone(),
-            site: gathered.site,
-            scenario: gathered.scenario,
+            site: target.site,
+            scenario: target.scenario,
             run_id,
         })
     }
 
     /// Native only: [`Self::save_labeled`] in the background. The results are
-    /// read from the GPU before it returns, so the simulation can run again at
-    /// once; the store is written on a background thread, and
-    /// [`PendingSave::wait`] tells where the run was stored.
+    /// copied on the GPU queue before it returns, so the simulation can run
+    /// again at once; the writer thread waits for the copies and writes the
+    /// store, and [`PendingSave::wait`] tells where the run was stored.
     ///
     /// Runs of one site are written in the order they were queued, runs of
     /// other sites side by side ([`SAVE_THREADS`] threads), which pays off on
@@ -2259,21 +2398,22 @@ impl Simulation {
         member: Option<u32>,
         label: &str,
     ) -> Result<PendingSave> {
-        let gathered = self.gather_save(member, label).await?;
+        let run = self.stage_run(member, label).await?;
+        let target = self.save_target().await?;
         let run = data_processor::background_writer::RunToSave {
-            output: gathered.output,
-            site: gathered.site.clone(),
-            scenario: gathered.scenario.clone(),
+            output: target.output,
+            site: target.site.clone(),
+            scenario: target.scenario.clone(),
             dem: self.dem_for_store(),
-            release_area: gathered.release_area,
+            release_area: target.release_area,
             outline: self.outline_for_store(),
-            run: Some(gathered.run),
+            run: Some(run),
         };
         let write = self.submit_write(run)?;
         Ok(PendingSave {
             store: self.output_path.clone(),
-            site: gathered.site,
-            scenario: gathered.scenario,
+            site: target.site,
+            scenario: target.scenario,
             write,
         })
     }
@@ -2359,21 +2499,17 @@ impl Simulation {
         }
     }
 
-    /// Reads what a save writes from the GPU and opens the store.
+    /// Opens the store and names the site and scenario a run is saved to.
     #[cfg(not(target_arch = "wasm32"))]
-    async fn gather_save(&mut self, member: Option<u32>, label: &str) -> Result<GatheredSave> {
-        let run = self.collect_run(member, label).await?;
+    async fn save_target(&mut self) -> Result<SaveTarget> {
         let (release_area, release_hash) = self.release_areas_for_store().await?;
-        timer_checkpoint("Peak data fetched");
-
         let site = self.site_name();
         let scenario = self.scenario_name_for_hash(release_hash);
-        Ok(GatheredSave {
+        Ok(SaveTarget {
             output: self.open_output()?,
             site,
             scenario,
             release_area,
-            run,
         })
     }
 
@@ -2424,8 +2560,10 @@ impl Simulation {
         self.save_inputs().await
     }
 
-    /// Drops the DEM copy of the result stores, after the DEM changed.
+    /// Drops the DEM copy of the result stores and the DEM hash, after the
+    /// DEM changed.
     fn forget_store_dem(&mut self) {
+        self.dem_hash = std::sync::OnceLock::new();
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.store_dem = None;
@@ -2464,11 +2602,7 @@ impl Simulation {
     #[cfg(not(target_arch = "wasm32"))]
     async fn release_areas_for_store(&mut self) -> Result<(std::sync::Arc<[f32]>, u64)> {
         self.fetch_release_areas().await?;
-        let release_areas = self
-            .gpu_cache
-            .release_areas
-            .clone()
-            .expect("fetched above");
+        let release_areas = self.gpu_cache.release_areas.clone().expect("fetched above");
         let hash = *self
             .gpu_cache
             .release_areas_hash
@@ -3810,11 +3944,7 @@ impl Simulation {
 
     /// Sum of all particle masses.
     pub async fn get_total_mass(&mut self) -> Result<f32> {
-        let particles_mass = self.fetch_particles_mass().await?;
-        // summed in f64: entrainment changes the total by a few percent, below
-        // the rounding of an f32 sum over many particles
-        let mass_total: f64 = particles_mass.iter().map(|&m| f64::from(m)).sum();
-        Ok(mass_total as f32)
+        Ok(total_mass(self.fetch_particles_mass().await?))
     }
 
     /// Total released volume, obtained from [`Self::get_total_mass`] via the
@@ -8613,8 +8743,8 @@ fn test_trajectory() {
         let mut sim = block_on(Simulation::new()).expect("Failed to create Simulation");
         let settings = Settings::loads(
             r#"{
-                "dem_path": "C:/git/avalanchers/data/avaframe/avaWog.png",
-                "release_areas_path": "C:/git/avalanchers/data/avaframe/avaWogreleaseTexture.png",
+                "dem_path": "../../data/avaframe/avaWog.png",
+                "release_areas_path": "../../data/avaframe/avaWogreleaseTexture.png",
                 "sim_model": "mpmdac",
                 "friction_model": "voellmy",
                 "max_steps": 40,
@@ -8928,6 +9058,165 @@ fn test_trajectory() {
         );
     }
 
+    /// A background save copies the results on the GPU queue and makes the
+    /// record on the writer thread: the same record a direct save makes, even
+    /// when the next run has finished before the record is made.
+    #[test_log::test]
+    fn test_a_staged_run_keeps_its_results_while_the_next_runs() {
+        use data_processor::background_writer::RunData;
+        let mut sim = setup_simple_sim(40.0, 4.0);
+        block_on(sim.store_initial_state()).unwrap();
+        block_on(sim.run()).expect("Failed to run simulation");
+        let expected = block_on(sim.collect_run(None, "run")).unwrap();
+
+        let cache = &mut sim.gpu_cache;
+        cache.peak_velocity = None;
+        cache.peak_flow_thickness = None;
+        cache.center_of_mass = None;
+        cache.particles_mass = None;
+        let Some(RunData::Deferred(gather)) = block_on(sim.stage_run(None, "run")).ok() else {
+            panic!("the results are not cached, so the run is staged");
+        };
+        block_on(sim.restore_initial_state()).unwrap();
+        sim.settings.max_steps = 3;
+        block_on(sim.run()).expect("Failed to run simulation");
+        let staged = std::thread::spawn(gather).join().unwrap().unwrap();
+
+        assert!(staged.final_timestep > 3, "the record of the first run");
+        assert_eq!(staged.peak_flow_velocity, expected.peak_flow_velocity);
+        assert_eq!(staged.peak_flow_thickness, expected.peak_flow_thickness);
+        // NaN where a step left no record
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(
+            bits(&staged.center_of_mass_x),
+            bits(&expected.center_of_mass_x)
+        );
+        assert_eq!(
+            bits(&staged.center_of_mass_y),
+            bits(&expected.center_of_mass_y)
+        );
+        assert_eq!(bits(&staged.time), bits(&expected.time));
+        assert_eq!(staged.release_volume_m3, expected.release_volume_m3);
+        assert_eq!(staged.final_timestep, expected.final_timestep);
+        assert_eq!(
+            staged.travel_length_2d.to_bits(),
+            expected.travel_length_2d.to_bits()
+        );
+        assert_eq!(staged.label, "run");
+
+        // with the results cached the record is made at once
+        block_on(sim.fetch_peak_velocity()).unwrap();
+        block_on(sim.fetch_peak_flow_thickness()).unwrap();
+        block_on(sim.fetch_center_of_mass()).unwrap();
+        block_on(sim.fetch_particles_mass()).unwrap();
+        assert!(matches!(
+            block_on(sim.stage_run(None, "again")),
+            Ok(RunData::Ready(_))
+        ));
+    }
+
+    /// A background save of an ensemble member stages only the member's
+    /// slices, its run info included: the same record a direct save of the
+    /// member makes, with or without the center of mass, even when the next
+    /// ensemble has finished before the record is made.
+    #[test_log::test]
+    fn test_a_staged_member_keeps_its_results_while_the_next_runs() {
+        use data_processor::background_writer::RunData;
+        for center_of_mass in [true, false] {
+            // a slab on a 30 degree slope, as in run_ensemble_case; ensembles
+            // need the DAMPM global model
+            let size = 96;
+            let mut sim = setup_simple_sim(30.0, 5.0);
+            sim.settings.sim_model = SimModel::GlobalCartesian.as_int();
+            sim.settings.max_time = 4.0;
+            sim.settings.max_steps = 100_000;
+            sim.update_settings(&Settings {
+                enable_center_of_mass: Some(center_of_mass),
+                ..Default::default()
+            })
+            .unwrap();
+            sim.set_dem(&create_slope(size, size, 5.0, 30.0), size, size, 5.0)
+                .expect("Failed to set DEM");
+            let mut release = vec![0.0; size * size];
+            for y in size / 2 - 6..size / 2 + 6 {
+                for x in 8..20 {
+                    release[y * size + x] = 3.0;
+                }
+            }
+            sim.set_release_areas(&release)
+                .expect("Failed to set release");
+            block_on(sim.store_initial_state()).unwrap();
+            sim.set_ensemble(vec![
+                MemberParameters {
+                    friction_coefficient: 0.2,
+                    drag_coefficient: f32::NAN,
+                },
+                MemberParameters {
+                    friction_coefficient: 0.5,
+                    drag_coefficient: 500.0,
+                },
+            ])
+            .unwrap();
+            block_on(sim.restore_initial_state()).unwrap();
+            block_on(sim.run()).expect("Failed to run the ensemble");
+            let expected: Vec<RunRecord> = (0..2)
+                .map(|member| block_on(sim.collect_run(Some(member), "member")).unwrap())
+                .collect();
+            let gathers: Vec<_> = (0..2)
+                .map(|member| match block_on(sim.stage_run(Some(member), "member")) {
+                    Ok(RunData::Deferred(gather)) => gather,
+                    _ => panic!("a member is always staged"),
+                })
+                .collect();
+            assert!(block_on(sim.stage_run(Some(2), "member")).is_err());
+
+            block_on(sim.restore_initial_state()).unwrap();
+            sim.settings.max_steps = 3;
+            block_on(sim.run()).expect("Failed to run the ensemble");
+            for (member, (gather, expected)) in gathers.into_iter().zip(&expected).enumerate() {
+                let what = format!("member {member}, center of mass {center_of_mass}");
+                let staged = std::thread::spawn(gather).join().unwrap().unwrap();
+                assert!(staged.final_timestep > 3, "{what}: the record of the first run");
+                assert_eq!(staged.final_timestep, expected.final_timestep, "{what}");
+                assert_eq!(staged.peak_flow_velocity, expected.peak_flow_velocity, "{what}");
+                assert_eq!(staged.peak_flow_thickness, expected.peak_flow_thickness, "{what}");
+                let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(
+                    bits(&staged.center_of_mass_x),
+                    bits(&expected.center_of_mass_x),
+                    "{what}"
+                );
+                assert_eq!(bits(&staged.time), bits(&expected.time), "{what}");
+                assert_eq!(staged.release_volume_m3, expected.release_volume_m3, "{what}");
+                assert_eq!(staged.stop_flags, expected.stop_flags, "{what}");
+                assert_eq!(
+                    staged.settings.friction_coefficient,
+                    expected.settings.friction_coefficient,
+                    "{what}"
+                );
+                assert_eq!(
+                    staged.settings.drag_coefficient,
+                    expected.settings.drag_coefficient,
+                    "{what}"
+                );
+            }
+            assert!(
+                expected[0].peak_flow_thickness.iter().any(|&h| h > 0.0),
+                "member 0 reached no cell"
+            );
+            assert_ne!(
+                expected[0].peak_flow_thickness, expected[1].peak_flow_thickness,
+                "the members differ"
+            );
+            if center_of_mass {
+                assert!(
+                    expected[0].center_of_mass_x.iter().any(|x| x.is_finite()),
+                    "member 0 recorded its center of mass"
+                );
+            }
+        }
+    }
+
     /// Inputs saved before the run hold the scenario its save appends to.
     #[test_log::test]
     fn test_inputs_saved_before_the_run_take_its_save() {
@@ -9226,8 +9515,8 @@ mod avawog_diagnostics {
         let mut sim = block_on(Simulation::new()).expect("Failed to create Simulation");
         let settings = Settings::loads(
             r#"{
-                "dem_path": "C:/git/avalanchers/data/avaframe/avaWog.png",
-                "release_areas_path": "C:/git/avalanchers/data/avaframe/avaWogreleaseTexture.png",
+                "dem_path": "../../data/avaframe/avaWog.png",
+                "release_areas_path": "../../data/avaframe/avaWogreleaseTexture.png",
                 "sim_model": "curvilinear",
                 "friction_model": "voellmy",
                 "max_steps": 3000,

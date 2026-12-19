@@ -223,6 +223,60 @@ impl GpuCache {
     }
 }
 
+/// GPU copies of buffers, queued by [`ComputeOrchestrator::stage_buffers`],
+/// that any thread can wait for and read later. The copies run after the
+/// work submitted before them, so later submissions cannot change what they
+/// read.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct StagedBuffers {
+    device: Device,
+    submission: wgpu::SubmissionIndex,
+    staged: Vec<StagedBuffer>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct StagedBuffer {
+    name: BufferName,
+    staging: wgpu::Buffer,
+    mapped: std::sync::mpsc::Receiver<std::result::Result<(), wgpu::BufferAsyncError>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StagedBuffers {
+    /// Waits until the copies are done and readable.
+    pub fn wait(&self) -> Result<()> {
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(self.submission.clone()),
+                timeout: None,
+            })
+            .map_err(|error| anyhow!("Failed to poll device: {error:?}"))?;
+        for staged in &self.staged {
+            // another thread's poll may have run the callback already
+            staged
+                .mapped
+                .recv()
+                .map_err(|_| anyhow!("Lost the map result of {}", staged.name))?
+                .map_err(|error| anyhow!("Failed to map {}: {error:?}", staged.name))?;
+        }
+        Ok(())
+    }
+
+    /// Contents of the `index`th staged buffer, after [`Self::wait`].
+    pub fn read<T: bytemuck::Pod>(&self, index: usize) -> Result<Vec<T>> {
+        let staged = self
+            .staged
+            .get(index)
+            .ok_or_else(|| anyhow!("No staged buffer {index}"))?;
+        let data = staged
+            .staging
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|error| anyhow!("Failed to read {}: {error:?}", staged.name))?;
+        Ok(bytemuck::cast_slice(&data).to_vec())
+    }
+}
+
 /// Simulation steps on the GPU queue with a pending copy of their final
 /// [`SimInfo`], see [`ComputeOrchestrator::finish_steps`].
 struct SubmittedSteps {
@@ -3751,6 +3805,102 @@ impl ComputeOrchestrator {
             .read_buffer(&self.device, &self.queue, name)
             .await
     }
+    /// Queues copies of `names` into new staging buffers in one submission and
+    /// returns without waiting, unlike [`Self::read_buffer`]; read them with
+    /// [`StagedBuffers::read`], in the order of `names`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stage_buffers(&self, names: &[BufferName]) -> Result<StagedBuffers> {
+        let ranges = names
+            .iter()
+            .map(|name| {
+                let size = self
+                    .resources
+                    .get_buffer(name)
+                    .ok_or_else(|| anyhow!("Buffer '{name}' not found"))?
+                    .size();
+                Ok((name.clone(), 0, size))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.stage_buffer_ranges(&ranges)
+    }
+
+    /// [`Self::stage_buffers`] of the slices of ensemble member `member`: for
+    /// each `(name, bytes)`, the member's slice of `bytes` bytes of a buffer
+    /// with one slice per member, as [`Self::read_member_buffer`] reads it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stage_member_buffers(
+        &self,
+        member: u32,
+        slices: &[(BufferName, u64)],
+    ) -> Result<StagedBuffers> {
+        if member >= self.ensemble_size() {
+            return Err(anyhow!(
+                "Ensemble member {member} does not exist; the ensemble has {} members",
+                self.ensemble_size()
+            ));
+        }
+        let ranges: Vec<_> = slices
+            .iter()
+            .map(|(name, bytes)| (name.clone(), u64::from(member) * bytes, *bytes))
+            .collect();
+        self.stage_buffer_ranges(&ranges)
+    }
+
+    /// Queues copies of the byte ranges `(name, offset, size)` into new
+    /// staging buffers in one submission, see [`Self::stage_buffers`].
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stage_buffer_ranges(&self, ranges: &[(BufferName, u64, u64)]) -> Result<StagedBuffers> {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Stage Buffers Encoder"),
+            });
+        let mut staging = Vec::with_capacity(ranges.len());
+        for (name, offset, size) in ranges.iter().cloned() {
+            let source = self
+                .resources
+                .get_buffer(&name)
+                .ok_or_else(|| anyhow!("Buffer '{name}' not found"))?;
+            if offset + size > source.size() {
+                return Err(anyhow!(
+                    "Bytes {offset}..{} are outside of buffer '{name}' ({} bytes)",
+                    offset + size,
+                    source.size()
+                ));
+            }
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Staging Buffer"),
+                size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            encoder.copy_buffer_to_buffer(source, offset, &buffer, 0, size);
+            staging.push((name, buffer));
+        }
+        let submission = self.queue.submit(Some(encoder.finish()));
+        let staged = staging
+            .into_iter()
+            .map(|(name, staging)| {
+                let (sender, mapped) = std::sync::mpsc::channel();
+                staging
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |result| {
+                        let _ = sender.send(result);
+                    });
+                StagedBuffer {
+                    name,
+                    staging,
+                    mapped,
+                }
+            })
+            .collect();
+        Ok(StagedBuffers {
+            device: self.device.clone(),
+            submission,
+            staged,
+        })
+    }
+
     pub async fn write_buffer<T: bytemuck::Pod + Send + Sync>(
         &mut self,
         name: BufferName,

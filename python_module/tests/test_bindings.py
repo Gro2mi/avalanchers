@@ -333,22 +333,30 @@ def test_friction_map_needs_the_global_model():
         sim.prepare()
 
 
-def test_active_tiles_match_the_whole_grid():
+@pytest.mark.parametrize("integer_atomics", [True, False])
+def test_active_tiles_match_the_whole_grid(integer_atomics):
+    """The fixed-point grid sums in any order to the same bits, so the active
+    tiles give exactly the whole grid's results. With float atomics the sums
+    round in thread order, so they agree only within a tolerance (as in the
+    Rust tests; GPUs without float atomics run the fixed-point grid)."""
     results = []
     for active_tiles in (True, False):
         sim, _ = friction_map_simulation()
-        # float atomics sum P2G in a varying order; only the integer grid
-        # repeats bit for bit
         sim.update_settings(
-            {"enable_active_tiles": active_tiles, "integer_atomics": True}
+            {"enable_active_tiles": active_tiles, "integer_atomics": integer_atomics}
         )
         sim.run()
         assert sim.active_tiles_enabled == active_tiles
         results.append((sim.peak_flow_thickness.copy(), sim.peak_velocity.copy()))
     (tiled_h, tiled_v), (whole_h, whole_v) = results
     assert (whole_h > 0.0).sum() > 20
-    np.testing.assert_array_equal(tiled_h, whole_h)
-    np.testing.assert_array_equal(tiled_v, whole_v)
+    if integer_atomics:
+        np.testing.assert_array_equal(tiled_h, whole_h)
+        np.testing.assert_array_equal(tiled_v, whole_v)
+    else:
+        for tiled, whole in ((tiled_h, whole_h), (tiled_v, whole_v)):
+            tolerance = 1e-3 * max(np.abs(whole).max(), np.abs(tiled).max(), 1.0)
+            np.testing.assert_allclose(tiled, whole, rtol=0.0, atol=tolerance)
 
 
 def test_gpu_pass_times():

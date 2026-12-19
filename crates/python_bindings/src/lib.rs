@@ -1498,8 +1498,8 @@ impl PySimulation {
 
     /// Like :meth:`save`, but the store is written on a background thread.
     ///
-    /// The results are read from the GPU before it returns, so the simulation
-    /// can be run again at once. Runs of one site are written in the order
+    /// The results are copied on the GPU before it returns, so the simulation
+    /// can be run again at once; the writer thread reads the copies. Runs of one site are written in the order
     /// they were queued, runs of other sites side by side on a few threads,
     /// which pays off on network filesystems. While several runs per thread
     /// wait to be written, the call waits too.

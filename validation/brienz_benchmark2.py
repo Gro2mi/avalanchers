@@ -22,9 +22,16 @@ steps, stop flags, center-of-mass travel with ``--center-of-mass``) is written p
 The grid passes run only on the 16x16 tiles that hold particles (``enable_active_tiles``;
 ``--no-active-tiles`` runs them on the whole grid, for comparison).
 
-``--zarr`` saves into an avalanchers zarr store (blosc/zstd compressed) instead of .npy files. With
-ensembles each member is one run of the store, saved on the background writer
-(``PySimulation.member(k).save_in_background``) while the next ensemble simulates.
+The peak fields are saved into an avalanchers zarr store (``brienz_benchmark2.zarr``, blosc/zstd
+compressed). With ensembles each member is one run of the store, saved on the background writer
+(``PySimulation.member(k).save_in_background``) while the next ensemble simulates. ``--npy`` writes
+uncompressed (run, y, x) .npy files instead (``peak_flow_thickness.npy``, ``peak_velocity.npy``),
+which ``--check-sequential`` compares against.
+
+After the timed attempts, ``ensemble.png`` in the output directory shows per cell the share of the
+runs whose peak flow thickness reaches ``--thickness-threshold`` (default 0.1 m) and whose peak
+velocity reaches ``--velocity-threshold`` (default 1 m/s), read from the outputs of the last attempt
+(``--no-plot`` skips it).
 
 ``--sequential`` runs one simulation after the other instead, optionally spread over ``--workers``
 processes that share the GPU.
@@ -32,9 +39,9 @@ processes that share the GPU.
 Usage:
     python validation/brienz_benchmark2.py                       # 1000 runs, 250 per ensemble
     python validation/brienz_benchmark2.py --ensemble-size 500 --center-of-mass
-    python validation/brienz_benchmark2.py --zarr                # compressed, written in the background
+    python validation/brienz_benchmark2.py --npy                 # .npy files instead of zarr
     python validation/brienz_benchmark2.py --sequential --workers 2
-    python validation/brienz_benchmark2.py --n-mu 4 --n-xi 3 --repeat 1 --check-sequential 3
+    python validation/brienz_benchmark2.py --n-mu 4 --n-xi 3 --repeat 1 --npy --check-sequential 3
 """
 
 from __future__ import annotations
@@ -125,7 +132,7 @@ def run_ensembles(
     gpu,
     active_tiles: bool = True,
     center_of_mass: bool = False,
-    use_zarr: bool = False,
+    use_zarr: bool = True,
 ) -> tuple[float, list, dict]:
     """Runs the ensemble in ensembles of ``ensemble_size`` members; returns the wall-clock time (s),
     the per-run rows and the time (s) of each phase: ``setup`` (terrain analysis, seeding, member
@@ -331,6 +338,110 @@ def run_sequential(
     return time.perf_counter() - t_start, rows
 
 
+def ensemble_shares(
+    out_dir: Path,
+    rows: list[dict],
+    shape: tuple[int, int],
+    use_zarr: bool,
+    thresholds: dict[str, float],
+    block: int = 64,
+) -> dict[str, np.ndarray]:
+    """Per cell, the share of the runs whose peak field reaches its threshold, read from the
+    outputs of the last attempt; ``thresholds`` maps the .npy names (``peak_flow_thickness``,
+    ``peak_velocity``) to the threshold. Rows as the simulation arrays: row 0 at the south edge."""
+    counts = {name: np.zeros(shape, dtype=np.uint32) for name in thresholds}
+    runs = len(rows)
+    if not use_zarr:
+        for name, threshold in thresholds.items():
+            fields = np.load(out_dir / f"{name}.npy", mmap_mode="r")
+            for start in range(0, len(fields), block):
+                counts[name] += (fields[start : start + block] >= threshold).sum(
+                    axis=0, dtype=np.uint32
+                )
+        return {name: count / runs for name, count in counts.items()}
+
+    from avalanchers import AvalanchersOutput
+
+    output = AvalanchersOutput(str(out_dir / "brienz_benchmark2.zarr"))
+    (site,) = output.sites
+    (name,) = output.site(site).list_scenarios()
+    scenario = output.scenario(site, name)
+    ds = scenario.dataset
+    north_first = ds["y"].values[0] > ds["y"].values[-1]
+    if scenario.number_of_runs != runs:
+        raise RuntimeError(
+            f"the store holds {scenario.number_of_runs} runs, the last attempt made {runs}"
+        )
+    # one stored run per run, ensemble members included
+    for name, threshold in thresholds.items():
+        variable = ds["peak_flow_velocity" if name == "peak_velocity" else name]
+        for run in range(runs):
+            field = np.asarray(variable.isel(run=run).values, dtype=np.float32)
+            if north_first:
+                field = field[::-1]
+            counts[name] += field >= threshold
+    return {name: count / runs for name, count in counts.items()}
+
+
+def plot_ensemble_output(
+    args: argparse.Namespace,
+    rows: list[dict],
+    thickness_threshold: float,
+    velocity_threshold: float,
+) -> Path:
+    """Saves ``ensemble.png`` in the output directory: per cell the share of the runs that reach
+    each threshold, over the hillshaded DEM, with the release area."""
+    import avalanchers
+
+    avalanchers.import_plt()
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    # the terrain and release of one run, as the simulations saw them
+    sim = avalanchers.PySimulation.new(args.gpu)
+    sim.create(base_settings(args.data_dir, RESOLUTION))
+    sim.prepare()
+    dem = sim.dem.copy()
+    release = sim.release_areas > 0
+    xmin, _, ymin, _ = (float(v) for v in sim.dem_bounds)
+    cell_size = sim.cell_size
+    del sim
+    x = xmin + (np.arange(dem.shape[1]) + 0.5) * cell_size
+    y = ymin + (np.arange(dem.shape[0]) + 0.5) * cell_size
+
+    shares = ensemble_shares(
+        args.out_dir,
+        rows,
+        dem.shape,
+        args.zarr,
+        {
+            "peak_flow_thickness": thickness_threshold,
+            "peak_velocity": velocity_threshold,
+        },
+    )
+    fig, _ = avalanchers.plot_exceedance(
+        x,
+        y,
+        dem,
+        {
+            "peak_flow_thickness": shares["peak_flow_thickness"],
+            "peak_flow_velocity": shares["peak_velocity"],
+        },
+        thickness_threshold,
+        velocity_threshold,
+        release_area=release,
+        title=f"Brienz/Brinzauls, ensemble of {len(rows)} runs "
+        f"(mu {min(r['mu'] for r in rows):.2f}-{max(r['mu'] for r in rows):.2f}, "
+        f"xi {min(r['xi'] for r in rows):.0f}-{max(r['xi'] for r in rows):.0f} m/s^2)",
+    )
+    path = args.out_dir / "ensemble.png"
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return path
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -365,10 +476,10 @@ def main() -> None:
         help="with --sequential: concurrent processes (default 1)",
     )
     parser.add_argument(
-        "--zarr",
+        "--npy",
         action="store_true",
-        help="save into an avalanchers zarr store instead of .npy (ensembles: one run per member, "
-        "written in the background)",
+        help="write uncompressed .npy files instead of the zarr store (default: zarr; ensembles: "
+        "one run per member, written in the background)",
     )
     parser.add_argument(
         "--gpu", default=None, help="GPU name, see avalanchers.list_available_gpus()"
@@ -395,11 +506,29 @@ def main() -> None:
         action="store_true",
         help="time every GPU pass and print the totals (makes the run slower)",
     )
+    parser.add_argument(
+        "--no-plot",
+        action="store_true",
+        help="skip the ensemble plot (ensemble.png in the output directory)",
+    )
+    parser.add_argument(
+        "--thickness-threshold",
+        type=float,
+        default=0.1,
+        help="peak flow thickness in m a run must reach in a cell, for the plot (default 0.1)",
+    )
+    parser.add_argument(
+        "--velocity-threshold",
+        type=float,
+        default=1.0,
+        help="peak flow velocity in m/s a run must reach in a cell, for the plot (default 1)",
+    )
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     parser.add_argument(
         "--out-dir", type=Path, default=REPO_ROOT / "outputs" / "brienz_benchmark2"
     )
     args = parser.parse_args()
+    args.zarr = not args.npy
     if args.profile:
         os.environ["BRIENZ_PROFILE"] = "1"
     if not args.sequential and args.workers != 1:
@@ -407,7 +536,7 @@ def main() -> None:
     if args.sequential and (args.center_of_mass or args.check_sequential):
         parser.error("--center-of-mass and --check-sequential need ensembles")
     if args.check_sequential and args.zarr:
-        parser.error("--check-sequential compares the .npy outputs, it does not work with --zarr")
+        parser.error("--check-sequential compares the .npy outputs, it needs --npy")
     if args.ensemble_size < 1:
         parser.error("--ensemble-size must be at least 1")
 
@@ -506,6 +635,15 @@ def main() -> None:
             args.gpu,
             not args.no_active_tiles,
         )
+    if not args.no_plot:
+        # after the timed attempts, from the outputs of the last one
+        try:
+            path = plot_ensemble_output(
+                args, rows, args.thickness_threshold, args.velocity_threshold
+            )
+            print(f"Ensemble plot: {path}")
+        except ImportError as error:
+            print(f"No ensemble plot: {error}")
     print(f"Results in {args.out_dir}")
 
 

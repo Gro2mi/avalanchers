@@ -152,9 +152,18 @@ All notable changes to this project might be documented in this file.
   (25) as tiles of one grid, separated by gutters of missing DEM data and with their own mu and xi
   from the friction map, which shares the fixed per-step GPU overhead between them. `--sequential`
   keeps one run at a time.
-- `validation/brienz_benchmark2.py` reports the setup, simulate and write time of the ensembles,
-  and `--zarr` works with ensembles: each member is queued with
-  `member(k).save_in_background` while the next ensemble runs.
+- `validation/brienz_benchmark2.py` reports the setup, simulate and write time of the ensembles
+  and saves into the zarr store by default, with ensembles too: each member is queued with
+  `member(k).save_in_background` while the next ensemble runs. `--npy` writes the uncompressed .npy
+  files instead (`--zarr` is gone; `--check-sequential` needs `--npy`). After the timed attempts it
+  saves `ensemble.png`, the share of runs reaching `--thickness-threshold` (0.1 m) and
+  `--velocity-threshold` (1 m/s) per cell (`--no-plot` skips it).
+- Ensemble heatmaps in the Python module: `avalanchers.ensemble_exceedance(scenario,
+  thickness_threshold=0.1, velocity_threshold=1.0, runs=None, label=None)` gives per cell the
+  share of the runs of a stored scenario whose peak flow thickness and velocity reach the
+  thresholds (read 64 runs at a time); `avalanchers.plot_ensemble(scenario, ...)` draws both as
+  heatmaps over the hillshaded DEM with the release area and outline, and
+  `avalanchers.plot_exceedance(x, y, dem, shares, ...)` draws shares computed elsewhere.
 - `max_time` setting (CLI `--max-time`): the simulated time in s at which a run ends, with stop
   flag `MAX_TIME` (1 << 26). The last time step is shortened to land on it (within two steps of the
   end the rest is split in halves, so the final step is never a tiny remainder), so a run ends at
@@ -190,8 +199,16 @@ All notable changes to this project might be documented in this file.
   and the DEM copy for the store, and a save shares them with the background writer (`Arc` in
   `RunToSave` and `GatheredSave`) instead of reading back, hashing and copying them each time.
   `restore_initial_state` keeps the cached release areas, and a changed release thickness
-  replaces them with the rescaled values. A save call of Benchmark 2 takes 12 instead of 26 ms;
-  the batched zarr write now takes as long as the `.npy` output (0.5 s) at 1/13 of the size.
+  replaces them with the rescaled values. The DEM hash that names the site is computed once per
+  DEM instead of on every save.
+- A background save no longer reads the results back before it returns: it queues GPU copies of
+  the peak fields, the center-of-mass record and the particle masses into staging buffers
+  (`ComputeOrchestrator::stage_buffers`, `StagedBuffers`), and the writer thread waits for the
+  copies and makes the record (`RunData::Deferred` in `RunToSave`). The copies run before anything
+  submitted later, so the next run can start at once. Results already fetched are used as they
+  are. A background save of an ensemble member stages only the member's slices, its run info
+  included (`ComputeOrchestrator::stage_member_buffers`). A save call of Benchmark 2 takes 0.2 instead of 26 ms, and the batched zarr write phase
+  0.1 s instead of 0.5 s for the `.npy` output, at 1/13 of the size.
 - The live viewer drapes orthophotos up to 8192 px per side instead of 4096 (or the GPU's texture
   limit, if lower), so DEMs up to about 2 km across get native SWISSIMAGE / basemap.at resolution.
   It keeps two orthophotos in memory instead of four, so the cache holds at most 512 MB of RGBA
@@ -241,6 +258,17 @@ All notable changes to this project might be documented in this file.
   opening and locking a file per save on network filesystems.
 
 ### Fixed
+- Sliding-block particles that reach missing DEM data are stopped with `out_of_dem_data` again on
+  NVIDIA GPUs, where the crown line detection run found no particle entering the outline
+  ("No particle of the crown line detection run reached the outline"). The NVIDIA compiler drops
+  NaN checks of computed values: the check of the normalized normal and the `is_finite` check of
+  the curvature in `arc_step` never fired, and the particles went on with NaN friction and
+  positions and were flagged `is_nan`. `compute_particles.wgsl` now checks the sampled normal
+  and curvature, as the terrain-following G2P does (lavapipe, used in CI, kept the NaN checks).
+- Tests: `test_curvilinear_diagnostic_avawog` and `test_trajectory` read the avaWog data from a
+  path relative to the crate instead of `C:/git/avalanchers`. The Python active tiles test
+  compares bit for bit only on the integer-atomic grid and within the tolerance of the Rust test
+  with float atomics; the Python float-atomic determinism test leaves out MPMDAC like the Rust one.
 - Repeated runs of every model on the integer-atomic grid give identical results again
   (`tests/determinism.rs`), which changes results slightly (benchmark 2: mean peak thickness
   difference 0.0016 m, reached cells -0.003 %):

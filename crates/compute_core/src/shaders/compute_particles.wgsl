@@ -65,9 +65,14 @@ fn compute_particles(
     var position = vec3f(p.x, p.y, particles_elevation[particleId]);
     let uv = position_to_uv(position.xy);
 
-    let normal = get_normal(uv);
+    // Missing DEM data makes the sampled normal NaN. Check the sample, not
+    // the normalized vector: NVIDIA drops NaN checks of computed values, and
+    // the particle then went on with NaN friction and a NaN position (flagged
+    // is_nan instead of out_of_dem_data).
+    let normal_sample = textureSampleLevel(normals_texture, tex_sampler, uv, 0).xyz;
+    let normal = normalize(normal_sample);
 
-    if is_nan(normal.x) {
+    if is_nan(normal_sample.x) || is_nan(normal_sample.y) || is_nan(normal_sample.z) {
         state = sim_info[member].timestep;
         state |= PARTICLE_STOPPED;
         state |= PARTICLE_OUT_OF_DEM_DATA;
@@ -298,6 +303,13 @@ fn get_bed_curvature(position: vec3f, velocity: vec3f) -> f32 {
     let uv = position_to_uv(position.xy);
     // Hessian (B_xx, B_xy, B_yy) as written by analyze_terrain.wgsl
     let hessian = textureSampleLevel(curvature_texture, tex_sampler, uv, 0.0).xyz;
+    // Next to missing DEM data the sample is NaN. Check it here, on the
+    // sampled value: NVIDIA drops the is_finite check of the product in
+    // arc_step, so a NaN curvature turned the position NaN and the particle
+    // was flagged is_nan instead of reaching the gap (out_of_dem_data).
+    if is_nan(hessian.x) || is_nan(hessian.y) || is_nan(hessian.z) {
+        return 0.0;
+    }
     let t_hat = velocity / speed;
     return hessian_quadratic_form(hessian, t_hat.xy);
 }
