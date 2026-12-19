@@ -49,7 +49,10 @@ const RUN_VALUES_CHUNK: [u64; 2] = [256, VALUE_BLOCK];
 /// decoded and written again by every save. The steps past the end of a run
 /// are NaN and compress to almost nothing.
 const TRAJECTORY_CHUNK: [u64; 3] = [1, 3, 8192];
-const COMPRESSION_LEVEL: u8 = 3;
+/// zstd level of the blosc codec. Level 1 compresses the float16 peak fields
+/// about 3x faster than level 3 for 2-3 % more bytes (Benchmark 2: 40 instead
+/// of 39 MB), and compression is most of the CPU time of a save.
+const COMPRESSION_LEVEL: u8 = 1;
 
 #[derive(thiserror::Error, Debug)]
 pub enum OutputError {

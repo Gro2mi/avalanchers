@@ -221,6 +221,11 @@ All notable changes to this project might be documented in this file.
   per member (npy: 0.8 s); with ensembles of 250 the write overlaps the next ensemble and zarr
   ends before npy (9.7 s against 10.1 s). The float16 conversion of the peak fields uses the
   CPU's float16 instructions (8x faster).
+- Result stores are compressed with zstd level 1 instead of 3 (blosc, byte shuffle): about 3x
+  faster to compress for 2-3 % more bytes, and compression is most of the CPU time of a save.
+  Benchmark 2 with ensembles of 1000: write phase 1.0 s instead of 1.5 s, the store 40 instead of
+  39 MB. The level is part of an array's metadata, so scenarios created before keep level 3
+  for the runs added to them; all stores stay readable.
 - The live viewer drapes orthophotos up to 8192 px per side instead of 4096 (or the GPU's texture
   limit, if lower), so DEMs up to about 2 km across get native SWISSIMAGE / basemap.at resolution.
   It keeps two orthophotos in memory instead of four, so the cache holds at most 512 MB of RGBA
