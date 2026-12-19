@@ -592,8 +592,8 @@ def main() -> None:
         split = ""
         if phases is not None:
             split = (
-                f", setup {phases['setup']:.1f} s, simulate {phases['simulate']:.1f} s, "
-                f"write {phases['write']:.1f} s"
+                f", setup {phases['setup']:.2f} s, simulate {phases['simulate']:.2f} s, "
+                f"write {phases['write']:.2f} s"
             )
         print(
             f"  attempt {attempt + 1}: {format_duration(wall)} "
