@@ -1,5 +1,5 @@
 @group(0) @binding(1) var<storage, read_write> test_output: array<f32>;
-@group(0) @binding(2) var<storage, read_write> atomic_values: AtomicValues;
+@group(0) @binding(2) var<storage, read_write> atomic_values: array<AtomicValues>;
 
 
 @compute @workgroup_size(1)
@@ -10,12 +10,12 @@ fn test_utils(@builtin(global_invocation_id) id: vec3u) {
     let neg_inf = bitcast<f32>(0xFF800000u);
     let low_val: f32 = 3.1415;
     let high_val: f32 = 42.0;
-    atomicStore(&atomic_values.peak_velocity, bitcast<u32>(low_val));
-    test_output[0] = bitcast<f32>(atomicLoad(&atomic_values.peak_velocity));
-    atomicMax(&atomic_values.peak_velocity, bitcast<u32>(high_val));
-    test_output[1] = bitcast<f32>(atomicLoad(&atomic_values.peak_velocity));
-    atomicMax(&atomic_values.peak_velocity, bitcast<u32>(low_val));
-    test_output[2] = bitcast<f32>(atomicLoad(&atomic_values.peak_velocity));
+    atomicStore(&atomic_values[member].peak_velocity, bitcast<u32>(low_val));
+    test_output[0] = bitcast<f32>(atomicLoad(&atomic_values[member].peak_velocity));
+    atomicMax(&atomic_values[member].peak_velocity, bitcast<u32>(high_val));
+    test_output[1] = bitcast<f32>(atomicLoad(&atomic_values[member].peak_velocity));
+    atomicMax(&atomic_values[member].peak_velocity, bitcast<u32>(low_val));
+    test_output[2] = bitcast<f32>(atomicLoad(&atomic_values[member].peak_velocity));
 
     // is_nan tests
     test_output[3] = f32(is_nan(nan)); // NaN -> true
@@ -39,15 +39,15 @@ fn test_utils(@builtin(global_invocation_id) id: vec3u) {
     test_output[17] = f32(is_finite(1.2345)); // valid f32 -> true
 
     
-    atomicStore(&atomic_values.peak_flow_thickness, bitcast<u32>(2.71828));
-    atomicStore(&atomic_values.expected_max_velocity, bitcast<u32>(1.618));
-    atomicStore(&atomic_values.peak_velocity, bitcast<u32>(1.4142));
-    atomicStore(&atomic_values.travel_length, bitcast<u32>(1.732));
+    atomicStore(&atomic_values[member].peak_flow_thickness, bitcast<u32>(2.71828));
+    atomicStore(&atomic_values[member].expected_max_velocity, bitcast<u32>(1.618));
+    atomicStore(&atomic_values[member].peak_velocity, bitcast<u32>(1.4142));
+    atomicStore(&atomic_values[member].travel_length, bitcast<u32>(1.732));
 
-    atomicStore(&atomic_values.release_volume, 73u);
-    atomicStore(&atomic_values.number_release_cells, 37u);
-    atomicStore(&atomic_values.number_release_particles, 42u);
-    atomicStore(&atomic_values.stopped_particles, 99u);
+    atomicStore(&atomic_values[member].release_volume, 73u);
+    atomicStore(&atomic_values[member].number_release_cells, 37u);
+    atomicStore(&atomic_values[member].number_release_particles, 42u);
+    atomicStore(&atomic_values[member].stopped_particles, 99u);
 
 }
 
@@ -55,6 +55,14 @@ fn test_utils(@builtin(global_invocation_id) id: vec3u) {
 // BEGIN sim_info.wgsl
 // Simulation state shared between the passes: the SimInfo buffer with its
 // status flags and the atomic accumulators. Must mirror the Rust layouts.
+// Both buffers hold one entry per ensemble member (ensemble.wgsl), bound as
+// array<SimInfo> and array<AtomicValues> and read at [member].
+
+// Ensemble member of this invocation: the entry points of the ensemble passes
+// set it from the workgroup z coordinate before anything else; every other
+// pass works on member 0. A private variable counts as non-uniform, so no
+// branch ahead of a barrier may depend on it.
+var<private> member: u32 = 0u;
 
 struct SimInfo {
     timestep: u32,
@@ -81,7 +89,10 @@ struct SimInfo {
     // (SimSettings::no_new_cells_window), which also sizes the buffer:
     // travel / cfl on the GPU may round the other way on a tie
     no_new_cells_window: u32,
-    _pad1: u32,
+    // particles per ensemble member: member k's particles start at
+    // k * particle_stride in every particle buffer (ensemble.wgsl); set by the
+    // CPU, equal in all members
+    particle_stride: u32,
 };
 
 const SIM_INFO_OUT_OF_BOUNDS: u32 = 1u << 0u;

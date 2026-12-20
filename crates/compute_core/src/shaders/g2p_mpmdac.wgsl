@@ -19,14 +19,14 @@ struct TimestepData {
     _pad2: vec2f,
 };
 
-@group(0) @binding(1) var<storage, read_write> sim_info: SimInfo;
+@group(0) @binding(1) var<storage, read_write> sim_info: array<SimInfo>;
 @group(0) @binding(2) var terrain_geometry_texture: texture_2d<f32>;
 @group(0) @binding(3) var tex_sampler: sampler;
 @group(0) @binding(4) var<storage, read_write> particles_position: array<vec2<f32>>;
 @group(0) @binding(5) var<storage, read_write> particles_velocity: array<vec2<f32>>;
 @group(0) @binding(6) var<storage, read_write> particles_state: array<u32>;
 @group(0) @binding(7) var<storage, read> grid_velocity: array<vec2<f32>>;
-@group(0) @binding(8) var<storage, read_write> atomic_values: AtomicValues;
+@group(0) @binding(8) var<storage, read_write> atomic_values: array<AtomicValues>;
 @group(0) @binding(9) var<storage, read_write> out_timestep_data: array<TimestepDataArray>; // trajectory data, fixed size 3
 @group(0) @binding(10) var<storage, read_write> out_debug: array<f32>;
 @group(0) @binding(11) var<storage, read_write> particles_affine_matrix: array<mat2x2<f32>>;
@@ -40,10 +40,10 @@ fn g2p_mpmdac(
 ) {
     let particleId = pId.x;
 
-    if particleId >= sim_info.number_particles {
+    if particleId >= sim_info[member].number_particles {
         return;
     }
-    if (sim_info.flags & SIM_INFO_STOPPED) != 0u {
+    if (sim_info[member].flags & SIM_INFO_STOPPED) != 0u {
         return;
     }
     if (particles_state[particleId] & PARTICLE_STOPPED) != 0u {
@@ -55,11 +55,11 @@ fn g2p_mpmdac(
     let normal = normalize(terrain_data.xyz);
 
     if is_nan(normal.x) {
-        var state = sim_info.timestep;
+        var state = sim_info[member].timestep;
         state |= PARTICLE_STOPPED | PARTICLE_OUT_OF_DEM_DATA;
         particles_state[particleId] = state;
-        atomicAdd(&atomic_values.stopped_particles, 1u);
-        sim_info.flags |= SIM_INFO_PARTICLE_OUT_OF_DEM_DATA;
+        atomicAdd(&atomic_values[member].stopped_particles, 1u);
+        sim_info[member].flags |= SIM_INFO_PARTICLE_OUT_OF_DEM_DATA;
         return;
     }
 
@@ -68,15 +68,15 @@ fn g2p_mpmdac(
     let new_velocity = update.velocity;
     let new_affine_matrix = update.affine_matrix;
     if length(new_velocity) > MAX_PARTICLE_SPEED {
-        particles_state[particleId] = sim_info.timestep | PARTICLE_STOPPED | PARTICLE_UNPHYSICAL_SPEED;
+        particles_state[particleId] = sim_info[member].timestep | PARTICLE_STOPPED | PARTICLE_UNPHYSICAL_SPEED;
         particles_velocity[particleId] = vec2f(0.0);
         particles_affine_matrix[particleId] = mat2x2<f32>(vec2f(0.0), vec2f(0.0));
-        atomicAdd(&atomic_values.stopped_particles, 1u);
-        sim_info.flags |= SIM_INFO_UNPHYSICAL_SPEED;
+        atomicAdd(&atomic_values[member].stopped_particles, 1u);
+        sim_info[member].flags |= SIM_INFO_UNPHYSICAL_SPEED;
         return;
     }
 
-    var dt = sim_info.dt;
+    var dt = sim_info[member].dt;
 
     // The per-particle deviatoric stress (with its accumulated plastic
     // strain) lives in ParticlesStress and is updated by the constitutive
@@ -91,7 +91,7 @@ fn g2p_mpmdac(
     let elevation = get_elevation(uv_new);
     particles_elevation[particleId] = elevation;
 
-    if particleId == sim_info.number_particles / 2u {
+    if particleId == sim_info[member].number_particles / 2u {
         var current: TimestepData;
         current.position = vec3f(position, elevation);
         current.velocity = vec3f(new_velocity, 0.0);
@@ -105,16 +105,16 @@ fn g2p_mpmdac(
         current.acceleration_normal = vec3f(0.0);
         current._pad1 = 0.0;
         current._pad2 = vec2f(0.0);
-        update_output_data(0u, sim_info.timestep - 1, current);
+        update_output_data(0u, sim_info[member].timestep - 1, current);
     }
-    if particleId == sim_info.number_particles / 2u {
+    if particleId == sim_info[member].number_particles / 2u {
         out_debug[0] = f32(position.x);
         out_debug[1] = f32(position.y);
         out_debug[2] = f32(uv.x);
         out_debug[3] = f32(uv.y);
         out_debug[4] = length(new_affine_matrix[0]) + length(new_affine_matrix[1]);
-        out_debug[5] = f32(sim_info.timestep);
-        out_debug[6] = f32(sim_info.number_particles);
+        out_debug[5] = f32(sim_info[member].timestep);
+        out_debug[6] = f32(sim_info[member].number_particles);
         out_debug[7] = f32(sim_settings.released_particles_per_cell);
         out_debug[8] = f32(sim_settings.grid_shape.x);
         out_debug[9] = f32(sim_settings.grid_shape.y);
@@ -124,30 +124,30 @@ fn g2p_mpmdac(
     }
 
     if dot(new_velocity, new_velocity) < sim_settings.velocity_threshold * sim_settings.velocity_threshold {
-        var state = sim_info.timestep;
+        var state = sim_info[member].timestep;
         state |= PARTICLE_STOPPED;
         particles_state[particleId] = state;
-        atomicAdd(&atomic_values.stopped_particles, 1u);
+        atomicAdd(&atomic_values[member].stopped_particles, 1u);
         return;
     }
 
     if is_nan(position.x) {
-        var state = sim_info.timestep;
+        var state = sim_info[member].timestep;
         state |= PARTICLE_STOPPED;
         state |= PARTICLE_OUT_OF_DEM_DATA;
         particles_state[particleId] = state;
-        atomicAdd(&atomic_values.stopped_particles, 1u);
-        sim_info.flags |= SIM_INFO_IS_NAN;
-        sim_info.flags |= SIM_INFO_PARTICLE_OUT_OF_DEM_DATA;
+        atomicAdd(&atomic_values[member].stopped_particles, 1u);
+        sim_info[member].flags |= SIM_INFO_IS_NAN;
+        sim_info[member].flags |= SIM_INFO_PARTICLE_OUT_OF_DEM_DATA;
         return;
     }
     if is_nan(new_velocity.x) {
-        var state = sim_info.timestep;
+        var state = sim_info[member].timestep;
         state |= PARTICLE_STOPPED;
         state |= PARTICLE_OUT_OF_DEM_DATA;
         particles_state[particleId] = state;
-        atomicAdd(&atomic_values.stopped_particles, 1u);
-        sim_info.flags |= SIM_INFO_IS_NAN;
+        atomicAdd(&atomic_values[member].stopped_particles, 1u);
+        sim_info[member].flags |= SIM_INFO_IS_NAN;
         return;
     }
 
@@ -156,12 +156,12 @@ fn g2p_mpmdac(
         || position.x > sim_settings.world_size.x - 2.0 * sim_settings.cell_size
         || position.y < 2.0 * sim_settings.cell_size
         || position.y > sim_settings.world_size.y - 2.0 * sim_settings.cell_size {
-        var state = sim_info.timestep;
+        var state = sim_info[member].timestep;
         state |= PARTICLE_STOPPED;
         state |= PARTICLE_OUT_OF_BOUNDS;
         particles_state[particleId] = state;
-        atomicAdd(&atomic_values.stopped_particles, 1u);
-        sim_info.flags |= SIM_INFO_OUT_OF_BOUNDS;
+        atomicAdd(&atomic_values[member].stopped_particles, 1u);
+        sim_info[member].flags |= SIM_INFO_OUT_OF_BOUNDS;
         return;
     }
 }
@@ -288,6 +288,8 @@ struct SimSettings {
     k_epsilon_contact_production: f32,
     // simulated time (s) at which the run ends; 0 disables it
     max_time: f32,
+    // seed of the random particle positions (SimSettings::particle_seed)
+    particle_seed: u32,
 };
 
 @group(0) @binding(0) var<uniform> sim_settings: SimSettings;
@@ -351,6 +353,14 @@ fn no_new_cells_enabled() -> bool {
 // BEGIN sim_info.wgsl
 // Simulation state shared between the passes: the SimInfo buffer with its
 // status flags and the atomic accumulators. Must mirror the Rust layouts.
+// Both buffers hold one entry per ensemble member (ensemble.wgsl), bound as
+// array<SimInfo> and array<AtomicValues> and read at [member].
+
+// Ensemble member of this invocation: the entry points of the ensemble passes
+// set it from the workgroup z coordinate before anything else; every other
+// pass works on member 0. A private variable counts as non-uniform, so no
+// branch ahead of a barrier may depend on it.
+var<private> member: u32 = 0u;
 
 struct SimInfo {
     timestep: u32,
@@ -377,7 +387,10 @@ struct SimInfo {
     // (SimSettings::no_new_cells_window), which also sizes the buffer:
     // travel / cfl on the GPU may round the other way on a tie
     no_new_cells_window: u32,
-    _pad1: u32,
+    // particles per ensemble member: member k's particles start at
+    // k * particle_stride in every particle buffer (ensemble.wgsl); set by the
+    // CPU, equal in all members
+    particle_stride: u32,
 };
 
 const SIM_INFO_OUT_OF_BOUNDS: u32 = 1u << 0u;

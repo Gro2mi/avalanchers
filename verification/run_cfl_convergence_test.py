@@ -3,16 +3,21 @@
 Runs the AvaFrame avaWog case (data/avaframe/avaWog.png with its release
 texture) with the default flow parameters of the thesis (3D depth-averaged
 DAMPM model, Voellmy mu = 0.2, xi = 2000 m/s^2, N_ppc = 4) for a decreasing
-CFL number, CFL = 0.9, 0.8, 0.6, 0.4, 0.2, 0.1, 0.05. The time step scales
-with the CFL number, so this is a time-step convergence test. There is no
-analytical reference: the smallest CFL is run 10 times (--reference-runs) and
-the mean of these runs (peak fields and scalars) is the reference. Every other
-run is compared with it by
+CFL number, CFL = 0.9, 0.8, 0.6, 0.4, 0.2. The time step scales with the CFL
+number, so this is a time-step sensitivity test. There is no analytical
+reference: the smallest of these CFL numbers is run 10 times
+(--reference-runs) and the mean of these runs (peak fields and scalars) is the
+reference. The results do not converge for CFL -> 0: every step exchanges data
+between particles and grid, so more steps add numerical dissipation. The finer
+runs at CFL = 0.1 and 0.05 (--finer-cfl) document this drift. They are compared
+with the same reference and listed below it, but only plotted in
+the run time figure. Every run is
+compared with the reference by
 
 - the relative L2 error ||f - f_ref||_2 / ||f_ref||_2 of the peak flow
   thickness and the peak velocity fields,
-- the IoU of the affected area (peak flow thickness > 0.1 m), release cells
-  excluded,
+- the IoU of the affected area (peak flow thickness >= 0.25 m and peak velocity >= 1 m/s), release cells
+  excluded, and the size of this area,
 - the center-of-mass travel angle and 3D travel length (along the bed),
 - the avalanche length s (straight horizontal distance between the highest
   and the lowest cell of the affected area, release included) and the
@@ -22,7 +27,7 @@ Checks (PASS/FAIL, exit code):
 - every run ends by its stopping criterion before max_steps (stable time
   stepping at every CFL),
 - the L2 errors of the largest CFL are larger than those of the second
-  smallest CFL (the fields converge towards the reference),
+  smallest CFL (the fields approach the reference),
 - the default CFL = 0.8 reaches IoU >= 0.9 with the reference.
 
 The spread of the reference runs (each against the mean of the others)
@@ -74,12 +79,13 @@ SETTINGS = {
 }
 
 CFL_CFG = {
-    "cfl": (0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 0.9),
+    "cfl": (0.2, 0.4, 0.6, 0.8, 0.9),  # the smallest is the reference
+    "finer_cfl": (0.1, 0.05),  # below the reference: drift, not convergence
     "quick_cfl": (0.1, 0.3, 0.9),
-    "affected_threshold": 0.1,  # m, peak flow thickness of the affected area
+    "affected_threshold": (0.25, 1.0),  # m and m/s, footprint as in the calibration
     "default_cfl": 0.8,  # thesis default (Table tab:flow-parameters)
     "min_iou_default": 0.9,
-    "footprint_cfl": (0.8, 0.4, 0.1),  # outlines drawn next to the reference
+    "footprint_cfl": (0.8, 0.4),  # outlines drawn next to the reference
     "max_steps_at_default": 20000,  # scaled with default_cfl / CFL
     "batch_steps": 500,
     "reference_runs": 10,  # runs of the smallest CFL, averaged
@@ -151,10 +157,17 @@ def cell_centres(r):
     return np.meshgrid(x, y)
 
 
+def footprint(r, threshold):
+    """Cells whose peak flow thickness and peak velocity both reach the
+    thresholds (h_th, u_th), as in the calibration footprint."""
+    h_th, u_th = threshold
+    return (r["pft"] >= h_th) & (r["pfv"] >= u_th)
+
+
 def avalanche_length(r, threshold):
     """Straight horizontal distance and angle between the highest and the
     lowest cell of the affected area (release included)."""
-    mask = (r["pft"] > threshold) | r["release"]
+    mask = footprint(r, threshold) | r["release"]
     x, y = cell_centres(r)
     z = np.where(mask, r["dem"], np.nan)
     top, low = np.nanargmax(z), np.nanargmin(z)
@@ -197,14 +210,19 @@ def compare(r, ref, cfg):
         "l2_pft": rel_l2(r["pft"], ref["pft"]),
         "l2_pfv": rel_l2(r["pfv"], ref["pfv"]),
         "iou": iou(
-            (r["pft"] > thr) & ~r["release"], (ref["pft"] > thr) & ~ref["release"]
+            footprint(r, thr) & ~r["release"], footprint(ref, thr) & ~ref["release"]
         ),
     }
 
 
+def affected_area(r, threshold):
+    """Affected area in m^2, release cells excluded."""
+    return float((footprint(r, threshold) & ~r["release"]).sum() * r["cell_size"] ** 2)
+
+
 def analyse(results, ref, cfg):
     """Metrics of every run against the reference; the reference is the last
-    row (its errors are left empty). Rows are sorted by decreasing CFL."""
+    row (its errors are left empty). The order of the results is kept."""
     rows = []
     for r in results + [ref]:
         s, angle = avalanche_length(r, cfg["affected_threshold"])
@@ -218,6 +236,7 @@ def analyse(results, ref, cfg):
             {
                 "cfl": r["cfl"],
                 **errors,
+                "area": affected_area(r, cfg["affected_threshold"]),
                 "length": s,
                 "length_angle": angle,
                 "runs": r.get("runs", 1),
@@ -256,9 +275,9 @@ def convergence_order(rows, key):
 def print_table(rows):
     print(
         "| CFL | runs | steps | t_end (s) | setup (s) | simulation (s) "
-        "| L2 h_peak | L2 v_peak | IoU | travel angle (deg) | s_3D (m) | s (m) |"
+        "| L2 h_peak | L2 v_peak | IoU | area (ha) | travel angle (deg) | s_3D (m) | s (m) |"
     )
-    print("|---" * 12 + "|")
+    print("|---" * 13 + "|")
     for r in rows:
         flag = " (max_steps)" if r["max_steps_reached"] else ""
         print(
@@ -266,6 +285,7 @@ def print_table(rows):
             f"| {r['t_end']:.1f} | {r['t_setup']:.2f} "
             f"| {r['t_sim']:.2f} +- {r['t_sim_std']:.2f} | {r['l2_pft']:.3f} "
             f"| {r['l2_pfv']:.3f} | {r['iou']:.3f} "
+            f"| {r['area'] / 1e4:.1f} "
             f"| {r['travel_angle']:.3f} +- {r['travel_angle_std']:.3f} "
             f"| {r['travel_length_3d']:.1f} +- {r['travel_length_3d_std']:.1f} "
             f"| {r['length']:.1f} |"
@@ -279,34 +299,40 @@ def write_csv(rows, path):
         writer.writerows(rows)
 
 
-def write_tex(rows, path):
-    """Booktabs table (siunitx S columns), reference row without errors."""
+def write_tex(rows, path, finer=()):
+    """Booktabs table (siunitx S columns): the sweep with the reference (no
+    errors) as last row, then the finer runs below a rule."""
     lines = [
         (
             r"\begin{tabular}{S[table-format=1.2] S[table-format=5.0]"
             r" S[table-format=1.3] S[table-format=1.3] S[table-format=1.3]"
-            r" S[table-format=2.2] S[table-format=4.1] S[table-format=3.2]}"
+            r" S[table-format=2.1] S[table-format=2.2] S[table-format=4.1]"
+            r" S[table-format=3.2]}"
         ),
         r"\toprule",
         (
-            r"{CFL} & {Steps} & {$L_2$, $h_{\max}$} & {$L_2$, $v_{\max}$}"
-            r" & {IoU} & {$\alpha$ (\si{\degree})} & {$s_{\mathrm{3D}}$ (m)}"
-            r" & {$t_{\mathrm{sim}}$ (s)} \\"
+            r"{CFL} & {Steps} & {$e_2$, $h_{\max}$} & {$e_2$, $u_{\max}$}"
+            r" & {IoU} & {Area (ha)} & {$\alpha$ (\si{\degree})}"
+            r" & {$s_{\mathrm{3D}}$ (m)} & {$t_{\mathrm{sim}}$ (s)} \\"
         ),
         r"\midrule",
     ]
-    for r in rows[:-1]:
-        lines.append(
-            f"{r['cfl']:.2f} & {r['steps']:.0f} & {r['l2_pft']:.3f} & {r['l2_pfv']:.3f} "
-            f"& {r['iou']:.3f} & {r['travel_angle']:.2f} "
-            f"& {r['travel_length_3d']:.1f} & {r['t_sim']:.2f} \\\\"
+
+    def line(r):
+        errors = " & ".join(
+            "{--}" if math.isnan(r[key]) else f"{r[key]:.3f}"
+            for key in ("l2_pft", "l2_pfv", "iou")
         )
-    r = rows[-1]
-    lines.append(
-        f"{r['cfl']:.2f} & {r['steps']:.0f} & {{--}} & {{--}} & {{--}} "
-        f"& {r['travel_angle']:.2f} & {r['travel_length_3d']:.1f} "
-        f"& {r['t_sim']:.2f} \\\\"
-    )
+        return (
+            f"{r['cfl']:.2f} & {r['steps']:.0f} & {errors} & {r['area'] / 1e4:.1f} "
+            f"& {r['travel_angle']:.2f} & {r['travel_length_3d']:.1f} "
+            f"& {r['t_sim']:.2f} \\\\"
+        )
+
+    lines += [line(r) for r in rows]
+    if finer:
+        lines.append(r"\midrule")
+        lines += [line(r) for r in finer]
     lines += [r"\bottomrule", r"\end{tabular}"]
     path.write_text("\n".join(lines) + "\n")
 
@@ -347,7 +373,7 @@ def plot_errors(rows, out_dir, noise=None):
             "o-",
             color=ts.VARIABLE_COLORS["h"],
             markersize=3,
-            label=r"$L_2$, $h_{\max}$",
+            label=r"$e_2$, $h_{\max}$",
         )
         ax.plot(
             c,
@@ -355,7 +381,7 @@ def plot_errors(rows, out_dir, noise=None):
             "s-",
             color=ts.VARIABLE_COLORS["speed"],
             markersize=3,
-            label=r"$L_2$, $v_{\max}$",
+            label=r"$e_2$, $u_{\max}$",
         )
         ax.plot(
             c,
@@ -387,7 +413,8 @@ def plot_errors(rows, out_dir, noise=None):
                     fontsize=7,
                     color=ts.NEUTRAL,
                 )
-        ax.legend(loc="upper left")
+        ax.set_ylim(top=0.7)  # room for the legend
+        ax.legend(loc="upper left", ncols=2)
         ts.panel_label(ax, "a", loc=(0.88, 0.1))
 
         ax = axes[1]
@@ -461,7 +488,7 @@ def plot_runtime(rows, out_dir):
             markersize=3,
             label="setup",
         )
-        # number of time steps ~ 1 / CFL, anchored at the reference
+        # number of time steps ~ 1 / CFL, anchored at the smallest CFL
         ax.plot(
             c,
             t_sim[-1] * c[-1] / c,
@@ -494,7 +521,7 @@ def plot_footprints(results, out_dir, threshold, which):
     # window around the union of the footprints
     union = np.zeros_like(ref["release"])
     for r in chosen:
-        union |= r["pft"] > threshold
+        union |= footprint(r, threshold)
     rows_, cols_ = np.nonzero(union | ref["release"])
     pad = 15
     r0, r1 = max(rows_.min() - pad, 0), min(rows_.max() + pad, union.shape[0] - 1)
@@ -518,7 +545,7 @@ def plot_footprints(results, out_dir, threshold, which):
             ax.contour(
                 x,
                 y,
-                (r["pft"] > threshold).astype(float),
+                footprint(r, threshold).astype(float),
                 levels=[0.5],
                 colors=[color],
                 linewidths=lw,
@@ -567,6 +594,13 @@ def main(argv=None):
         help="CFL numbers; the smallest is the reference",
     )
     parser.add_argument(
+        "--finer-cfl",
+        type=float,
+        nargs="*",
+        default=None,
+        help="CFL numbers below the reference (table and run time figure only)",
+    )
+    parser.add_argument(
         "--quick", action="store_true", help=f"only CFL = {CFL_CFG['quick_cfl']}"
     )
     parser.add_argument(
@@ -595,6 +629,13 @@ def main(argv=None):
     )
     if len(cfl) < 2 or min(cfl) <= 0:
         parser.error("need at least two positive CFL values")
+    # the finer runs belong to the default sweep only, unless given explicitly
+    finer_cfl = args.finer_cfl
+    if finer_cfl is None:
+        finer_cfl = () if args.cfl or args.quick else CFL_CFG["finer_cfl"]
+    finer_cfl = sorted(set(finer_cfl), reverse=True)
+    if finer_cfl and not 0 < finer_cfl[-1] <= finer_cfl[0] < cfl[-1]:
+        parser.error("--finer-cfl values must lie between 0 and the reference CFL")
     settings = dict(
         SETTINGS,
         sim_model=args.sim_model,
@@ -617,8 +658,7 @@ def main(argv=None):
             f"simulation {r['t_sim']:.2f} s"
         )
 
-    results = []
-    for c in cfl[:-1]:
+    def timed_run(c):
         # the first run gives the results; the run time is the median of
         # CFL_CFG["timing_runs"] runs (robust against other load on the GPU)
         runs = []
@@ -630,7 +670,10 @@ def main(argv=None):
             values = np.array([x[key] for x in runs])
             r[key] = float(np.median(values))
             r[key + "_std"] = float(values.std(ddof=1)) if len(runs) > 1 else 0.0
-        results.append(r)
+        return r
+
+    results = [timed_run(c) for c in cfl[:-1]]
+    finer_results = [timed_run(c) for c in finer_cfl]
     ref_runs = []
     for _ in range(max(1, args.reference_runs)):
         ref_runs.append(run(settings_for(settings, cfl[-1])))
@@ -639,8 +682,9 @@ def main(argv=None):
 
     noise = noise_floor(ref_runs, CFL_CFG) if len(ref_runs) > 1 else None
     rows = analyse(results, ref, CFL_CFG)
+    finer = analyse(finer_results, ref, CFL_CFG)[:-1]
     print()
-    print_table(rows)
+    print_table(rows + finer)
     if noise is not None:
         print(
             f"\nspread of the {len(ref_runs)} reference runs (CFL = {cfl[-1]:g}, each "
@@ -656,11 +700,11 @@ def main(argv=None):
     )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    write_csv(rows, args.out_dir / "cfl_convergence.csv")
-    write_tex(rows, args.out_dir / "cfl_convergence.tex")
+    write_csv(rows + finer, args.out_dir / "cfl_convergence.csv")
+    write_tex(rows, args.out_dir / "cfl_convergence.tex", finer)
     thesis = args.out_dir / "pics" / "thesis"
     plot_errors(rows, thesis, noise)
-    plot_runtime(rows, thesis)
+    plot_runtime(rows + finer, thesis)
     plot_footprints(
         results + [ref], thesis, CFL_CFG["affected_threshold"], CFL_CFG["footprint_cfl"]
     )
@@ -668,7 +712,7 @@ def main(argv=None):
     checks = [
         (
             "every run stops before max_steps",
-            not any(r["max_steps_reached"] for r in rows),
+            not any(r["max_steps_reached"] for r in rows + finer),
         ),
         (
             "L2 errors of the largest CFL exceed those of the second smallest CFL",

@@ -578,7 +578,7 @@ def figure_arc(out_dir):
         label(
             ax,
             straight + 0.12 * t,
-            r"$\mathbf{r}_p^{n} + \ell_p \mathbf{t}$",
+            r"$\mathbf{r}_p^{n} + \Delta s_p \mathbf{t}$",
             "0.35",
             ha="left",
             va="top",
@@ -587,12 +587,12 @@ def figure_arc(out_dir):
         dimension(ax, r0, straight, offset=-0.3 * n)
         # above its own line (between it and the straight step), so it does
         # not sit next to the dimension line of the arc's tangential part
-        label(ax, 0.5 * (r0 + straight) - 0.17 * n, r"$\ell_p$")
+        label(ax, 0.5 * (r0 + straight) - 0.17 * n, r"$\Delta s_p$")
         dimension(ax, r0, corner, offset=-0.62 * n, color=colors["step"])
         label(
             ax,
             0.5 * (r0 + corner) - 0.74 * n,
-            r"$\ell_p - \kappa_p^2 \ell_p^3 / 6$",
+            r"$\Delta s_p - \kappa_p^2 \Delta s_p^3 / 6$",
             colors["step"],
             ha="right",
             va="top",
@@ -602,7 +602,7 @@ def figure_arc(out_dir):
         label(
             ax,
             corner + 0.55 * across * n + 0.12 * t,
-            r"$\frac{1}{2} \kappa_p \ell_p^2\, \mathbf{n}_p$",
+            r"$\frac{1}{2} \kappa_p \Delta s_p^2\, \mathbf{n}_p$",
             colors["step"],
             ha="left",
         )
@@ -839,7 +839,7 @@ def figure_release(out_dir, evaluation_dir, avalanche_id):
         "outline": ts.BLACK,
     }
     kinds = (
-        ("crown", "crown line $C$"),
+        ("crown", r"crown line $\Gamma$"),
         ("removed", "candidate removed by\nthe component filter"),
         ("flank", r"flank exit, $d_{\mathrm{out}} \leq \delta\,\Delta$"),
     )
@@ -948,7 +948,7 @@ def figure_release(out_dir, evaluation_dir, avalanche_id):
             Patch(
                 facecolor=colors["potential"],
                 alpha=0.6,
-                label="potential release\ncells $P$",
+                label=r"potential release" "\n" r"cells $\mathcal{R}_{\mathrm{pot}}$",
             ),
         ]
         handles += [
@@ -986,9 +986,9 @@ def figure_release(out_dir, evaluation_dir, avalanche_id):
         bar.set_label(r"geodesic distance $d$ (m)")
         ax.legend(
             handles=[
-                Patch(facecolor=colors["crown"], label="crown line $C$"),
+                Patch(facecolor=colors["crown"], label=r"crown line $\Gamma$"),
                 Line2D(
-                    [], [], color=ts.BLACK, linewidth=1.4, label=r"release area $R$"
+                    [], [], color=ts.BLACK, linewidth=1.4, label=r"release area $\mathcal{R}$"
                 ),
             ],
             loc="lower left",
@@ -1232,7 +1232,11 @@ def run_simulation(evaluation_dir, avalanche_id, mu, xi):
 
     if str(evaluation_dir) not in sys.path:
         sys.path.insert(0, str(evaluation_dir))
-    from calibration.config import BASE_SETTINGS
+    import dataclasses
+
+    from calibration.calibrate import outlines_padding
+    from calibration.config import BASE_SETTINGS, CampaignConfig
+    from calibration.features import outline_length
 
     with working_directory(evaluation_dir):
         table = pd.read_csv("avalanche_outline_selection.csv").set_index("id")
@@ -1241,6 +1245,18 @@ def run_simulation(evaluation_dir, avalanche_id, mu, xi):
         settings = dict(
             BASE_SETTINGS, outlines_path=str(outline), release_swe=release_swe
         )
+        if "outlines_padding" not in settings:
+            # as calibration.prefetch: create with the smallest padding, then
+            # pad by the campaign defaults scaled with the outline length
+            defaults = {
+                f.name: f.default
+                for f in dataclasses.fields(CampaignConfig)
+                if f.name.startswith("outlines_padding_")
+            }
+            config = type("PaddingConfig", (), defaults)
+            sim = avalanchers.PySimulation.new()
+            sim.create(dict(settings, outlines_padding=config.outlines_padding_min))
+            settings["outlines_padding"] = outlines_padding(config, outline_length(sim))
         sim = avalanchers.PySimulation.new()
         sim.create(settings)
         dem, roi = np.asarray(sim.dem, float), np.asarray(sim.roi, bool)
@@ -1535,11 +1551,11 @@ def figure_loss(out_dir, evaluation_dir, avalanche_id):
             )
             ts.panel_label(ax, letter)
         handles = [
-            Patch(facecolor=colors["release"], alpha=0.55, label="release area $R$"),
+            Patch(facecolor=colors["release"], alpha=0.55, label=r"release area $\mathcal{R}$"),
             Patch(
                 facecolor=colors["hit"],
                 alpha=0.55,
-                label=r"$A'_{\mathrm{sim}} \cap A'_{\mathrm{obs}}$",
+                label=r"$\mathcal{F}^{\prime}_{\mathrm{sim}} \cap \mathcal{F}^{\prime}_{\mathrm{obs}}$",
             ),
             Patch(facecolor=colors["over"], alpha=0.55, label="simulated only"),
             Patch(facecolor=colors["miss"], alpha=0.45, label="observed only"),
@@ -1548,14 +1564,14 @@ def figure_loss(out_dir, evaluation_dir, avalanche_id):
                 [],
                 color=colors["obs"],
                 linewidth=0.8,
-                label=r"outline $A_{\mathrm{obs}}$",
+                label=r"outline $\mathcal{F}_{\mathrm{obs}}$",
             ),
             Line2D(
                 [],
                 [],
                 color=colors["sim"],
                 linewidth=0.8,
-                label=r"footprint $A_{\mathrm{sim}}$",
+                label=r"footprint $\mathcal{F}_{\mathrm{sim}}$",
             ),
             Line2D(
                 [],
@@ -1572,7 +1588,7 @@ def figure_loss(out_dir, evaluation_dir, avalanche_id):
                 color="0.3",
                 linewidth=1.0,
                 linestyle=(0, (4, 2)),
-                label="length $s$, highest\nto lowest cell",
+                label=r"length $\ell$, highest" "\n" "to lowest cell",
             ),
         ]
         axes[0].legend(
@@ -1703,7 +1719,7 @@ def figure_com(out_dir, evaluation_dir, avalanche_id):
                 Patch(
                     facecolor=colors["sim"],
                     alpha=0.6,
-                    label=r"footprint $A_{\mathrm{sim}}$",
+                    label=r"footprint $\mathcal{F}_{\mathrm{sim}}$",
                 ),
                 Line2D([], [], color="0.2", linewidth=0.7, label="outline"),
                 Line2D(
@@ -1711,7 +1727,7 @@ def figure_com(out_dir, evaluation_dir, avalanche_id):
                     [],
                     color=colors["release"],
                     linewidth=1.0,
-                    label="release area $R$",
+                    label=r"release area $\mathcal{R}$",
                 ),
                 Line2D([], [], color="0.35", linewidth=0.45, label="contour lines (m)"),
                 Line2D(
@@ -1729,7 +1745,7 @@ def figure_com(out_dir, evaluation_dir, avalanche_id):
                     color=colors["s"],
                     linewidth=1.0,
                     linestyle=(0, (4, 2)),
-                    label=f"length $s = {m['s_sim']:.0f}$ m",
+                    label=rf"length $\ell = {m['s_sim']:.0f}$ m",
                 ),
             ],
             loc="upper left",
@@ -2131,7 +2147,7 @@ def figure_fraction(out_dir, evaluation_dir):
         ax.set_yticks([0.05, 0.1, 0.25, 0.5, 1.0])
         ax.set_yticklabels(["0.05", "0.1", "0.25", "0.5", "1"])
         ax.set_xlabel(r"outline area $|\mathcal{M}|\,\Delta^2$ (m$^2$)")
-        ax.set_ylabel("release area fraction $f$")
+        ax.set_ylabel("release area fraction")
         ts.save(fig, out_dir, "method_release_fraction")
     print(
         f"release fraction: {areas.size} outlines ({int((areas < a_min).sum())} below "

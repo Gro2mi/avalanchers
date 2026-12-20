@@ -286,7 +286,9 @@ def plot_areas_comparison(header, ref_mask, masks, cfg, sim_name, out_dir):
         axes[k // n_cols][k % n_cols].axis("off")
     fig.suptitle(
         "Rotation test - area comparison vs reference "
-        "(peak flow thickness > {:g} m)".format(cfg["peak_flow_thickness_threshold"])
+        "(peak flow thickness >= {:g} m, peak velocity >= {:g} m/s)".format(
+            cfg["peak_flow_thickness_threshold"], cfg["peak_velocity_threshold"]
+        )
     )
     # shared legend BELOW the panels so it cannot occlude the deposit ribbon
     fig.legend(

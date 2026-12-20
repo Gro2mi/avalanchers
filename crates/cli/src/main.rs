@@ -300,6 +300,9 @@ struct Args {
     /// random, relaxed, uniform-random or uniform-relaxed
     #[arg(long, value_parser = parse_particle_placement)]
     particle_placement: Option<ParticlePlacement>,
+    /// Seed of the random particle positions (default 42)
+    #[arg(long)]
+    particle_seed: Option<u32>,
     #[arg(long, value_parser = parse_bool)]
     center_of_mass_biggest_blob: Option<bool>,
 }
@@ -371,6 +374,9 @@ impl Args {
         }
         if let Some(value) = self.particle_placement {
             settings.particle_placement = Some(value);
+        }
+        if let Some(value) = self.particle_seed {
+            settings.particle_seed = Some(value);
         }
         if let Some(value) = self.output_path.clone() {
             settings.output_path = Some(value);
@@ -977,6 +983,7 @@ mod tests {
             forest_decay_coefficient: None,
             forest_release_max_cover: None,
             released_particles_per_cell: None,
+            particle_seed: None,
             release_thickness: None,
             release_swe: None,
             friction_coefficient: None,

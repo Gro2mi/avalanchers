@@ -1,4 +1,4 @@
-@group(0) @binding(1) var<storage, read_write> sim_info: SimInfo;
+@group(0) @binding(1) var<storage, read_write> sim_info: array<SimInfo>;
 @group(0) @binding(2) var dem_texture: texture_2d<f32>;
 @group(0) @binding(3) var<storage> slope_angle_buffer: array<f32>;
 @group(0) @binding(4) var<storage> release_areas: array<f32>;
@@ -7,7 +7,7 @@
 @group(0) @binding(6) var<storage, read_write> position: array<vec2<f32>>;
 @group(0) @binding(7) var<storage, read_write> mass: array<f32>;
 @group(0) @binding(8) var<storage, read_write> start_elevation: array<f32>;
-@group(0) @binding(9) var<storage, read_write> atomic_values: AtomicValues;
+@group(0) @binding(9) var<storage, read_write> atomic_values: array<AtomicValues>;
 @group(0) @binding(10) var<storage, read_write> debug: array<f32>;
 
 // thinner cells are not seeded; must match RELEASE_THICKNESS_THRESHOLD in lib.rs
@@ -32,11 +32,11 @@ fn initialize_particles(@builtin(global_invocation_id) cell: vec3<u32>) {
         return;
     }
 
-    // TODO: pass timestamp as seed
-    let seed = 42u;
+    // the positions depend only on the cell and the seed (particle_seed), so
+    // runs with the same seed start from the same particles
     var rng_seed = pcg_hash((cell.x * 73856093u) ^
     (cell.y * 19349663u) ^
-    seed);
+    sim_settings.particle_seed);
     // a thickness is measured normal to the slope, SWE per horizontal area
     var factor = 1.0 / cos(radians(slope_angle_buffer[idx]));
     if !is_nan(sim_settings.release_swe) {
@@ -44,9 +44,9 @@ fn initialize_particles(@builtin(global_invocation_id) cell: vec3<u32>) {
     }
     let cell_volume = snow_thickness * sim_settings.cell_size * sim_settings.cell_size * factor;
     let cell_mass = cell_volume * sim_settings.snow_density;
-    atomicAdd(&atomic_values.release_volume, u32(round(cell_volume)));
+    atomicAdd(&atomic_values[member].release_volume, u32(round(cell_volume)));
     let count = sim_settings.released_particles_per_cell;
-    let atomicParticleIndex = atomicAdd(&atomic_values.number_release_particles, count);
+    let atomicParticleIndex = atomicAdd(&atomic_values[member].number_release_particles, count);
     // Uniform placement: one equal-area stratum per particle, each particle
     // drawn in its own stratum. The cell is cut into round(sqrt(count)) rows;
     // row j holds the particles [j * count / rows, (j + 1) * count / rows)
@@ -170,6 +170,8 @@ struct SimSettings {
     k_epsilon_contact_production: f32,
     // simulated time (s) at which the run ends; 0 disables it
     max_time: f32,
+    // seed of the random particle positions (SimSettings::particle_seed)
+    particle_seed: u32,
 };
 
 @group(0) @binding(0) var<uniform> sim_settings: SimSettings;
@@ -233,6 +235,14 @@ fn no_new_cells_enabled() -> bool {
 // BEGIN sim_info.wgsl
 // Simulation state shared between the passes: the SimInfo buffer with its
 // status flags and the atomic accumulators. Must mirror the Rust layouts.
+// Both buffers hold one entry per ensemble member (ensemble.wgsl), bound as
+// array<SimInfo> and array<AtomicValues> and read at [member].
+
+// Ensemble member of this invocation: the entry points of the ensemble passes
+// set it from the workgroup z coordinate before anything else; every other
+// pass works on member 0. A private variable counts as non-uniform, so no
+// branch ahead of a barrier may depend on it.
+var<private> member: u32 = 0u;
 
 struct SimInfo {
     timestep: u32,
@@ -259,7 +269,10 @@ struct SimInfo {
     // (SimSettings::no_new_cells_window), which also sizes the buffer:
     // travel / cfl on the GPU may round the other way on a tie
     no_new_cells_window: u32,
-    _pad1: u32,
+    // particles per ensemble member: member k's particles start at
+    // k * particle_stride in every particle buffer (ensemble.wgsl); set by the
+    // CPU, equal in all members
+    particle_stride: u32,
 };
 
 const SIM_INFO_OUT_OF_BOUNDS: u32 = 1u << 0u;

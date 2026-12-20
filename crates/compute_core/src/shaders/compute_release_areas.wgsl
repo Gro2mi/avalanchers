@@ -4,7 +4,7 @@
 
 @group(0) @binding(4) var<storage, read_write> release_areas: array<f32>;
 @group(0) @binding(5) var<storage, read_write> debug: array<f32>;
-@group(0) @binding(6) var<storage, read_write> atomic_values: AtomicValues;
+@group(0) @binding(6) var<storage, read_write> atomic_values: array<AtomicValues>;
 
 @group(0) @binding(7) var<storage, read> roi_bit_packed: array<u32>;
 // canopy cover fraction (0..1) per cell; a 4-byte placeholder without forest
@@ -52,7 +52,7 @@ fn compute_release_areas(@builtin(global_invocation_id) id: vec3<u32>) {
     } else {
         // release cell
         release_areas[idx] = sim_settings.release_thickness;
-        atomicAdd(&atomic_values.number_release_cells, 1u);
+        atomicAdd(&atomic_values[member].number_release_cells, 1u);
         debug[0] = f32(sim_settings.release_thickness);
     }
 }
@@ -145,6 +145,8 @@ struct SimSettings {
     k_epsilon_contact_production: f32,
     // simulated time (s) at which the run ends; 0 disables it
     max_time: f32,
+    // seed of the random particle positions (SimSettings::particle_seed)
+    particle_seed: u32,
 };
 
 @group(0) @binding(0) var<uniform> sim_settings: SimSettings;
@@ -208,6 +210,14 @@ fn no_new_cells_enabled() -> bool {
 // BEGIN sim_info.wgsl
 // Simulation state shared between the passes: the SimInfo buffer with its
 // status flags and the atomic accumulators. Must mirror the Rust layouts.
+// Both buffers hold one entry per ensemble member (ensemble.wgsl), bound as
+// array<SimInfo> and array<AtomicValues> and read at [member].
+
+// Ensemble member of this invocation: the entry points of the ensemble passes
+// set it from the workgroup z coordinate before anything else; every other
+// pass works on member 0. A private variable counts as non-uniform, so no
+// branch ahead of a barrier may depend on it.
+var<private> member: u32 = 0u;
 
 struct SimInfo {
     timestep: u32,
@@ -234,7 +244,10 @@ struct SimInfo {
     // (SimSettings::no_new_cells_window), which also sizes the buffer:
     // travel / cfl on the GPU may round the other way on a tie
     no_new_cells_window: u32,
-    _pad1: u32,
+    // particles per ensemble member: member k's particles start at
+    // k * particle_stride in every particle buffer (ensemble.wgsl); set by the
+    // CPU, equal in all members
+    particle_stride: u32,
 };
 
 const SIM_INFO_OUT_OF_BOUNDS: u32 = 1u << 0u;

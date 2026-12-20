@@ -110,10 +110,15 @@ fn settings_friction_parameters() -> FrictionParameters {
 // The friction map value of a cell (x = mu, y = xi) where it is set, the
 // settings elsewhere: a NaN channel falls back to its setting.
 fn friction_parameters_from_map(map_value: vec2f) -> FrictionParameters {
-    let settings = settings_friction_parameters();
+    return friction_parameters_or(map_value, settings_friction_parameters());
+}
+
+// `value` (x = mu, y = xi) where it is set, `fallback` elsewhere: a NaN
+// channel falls back to the channel of `fallback`.
+fn friction_parameters_or(value: vec2f, fallback: FrictionParameters) -> FrictionParameters {
     return FrictionParameters(
-        select(map_value.x, settings.friction_coefficient, is_nan(map_value.x)),
-        select(map_value.y, settings.drag_coefficient, is_nan(map_value.y)),
+        select(value.x, fallback.friction_coefficient, is_nan(value.x)),
+        select(value.y, fallback.drag_coefficient, is_nan(value.y)),
     );
 }
 
@@ -289,6 +294,8 @@ struct SimSettings {
     k_epsilon_contact_production: f32,
     // simulated time (s) at which the run ends; 0 disables it
     max_time: f32,
+    // seed of the random particle positions (SimSettings::particle_seed)
+    particle_seed: u32,
 };
 
 @group(0) @binding(0) var<uniform> sim_settings: SimSettings;

@@ -101,7 +101,7 @@ cd crates/wasm_bindings && wasm-pack test --headless --chrome
 - [Frontend workflow](docs/frontend.md)
 - [DAMPM global model](docs/dampm_global.md)
 - [Data inputs, release areas and Zarr stores](docs/data_inputs.md)
-- [Model conventions, travel metrics and benchmarks](docs/model_conventions.md)
+- [Model conventions, travel metrics, ensembles and benchmarks](docs/model_conventions.md)
 ## Data sources
 
 - Test examples from [AvaFrame](https://docs.avaframe.org/en/latest/testing.html#tests-for-model-validation) ([EUPL-1.2](https://github.com/OpenNHM/AvaFrame#EUPL-1.2-1-ov-file))

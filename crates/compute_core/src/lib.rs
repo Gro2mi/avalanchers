@@ -1,6 +1,6 @@
 use crate::buffers::{
     AtomicValues, BufferName, CenterOfMassResult, ChamferParams, EvaluationParams,
-    EvaluationResult, GpuResources, RelaxParams, TextureName,
+    EvaluationResult, GpuResources, MemberParameters, RelaxParams, TextureName,
     create_buffers_and_texture_descriptions,
 };
 use crate::settings::{SimFlags, SimModel};
@@ -179,7 +179,11 @@ pub struct GpuCache {
     pub slope_angle: Option<Vec<f32>>,
     pub slope_aspect: Option<Vec<f32>>,
     pub roughness: Option<Vec<f32>>,
-    pub release_areas: Option<Vec<f32>>,
+    /// Shared with the result stores, which keep it past the save call.
+    pub release_areas: Option<std::sync::Arc<[f32]>>,
+    /// Hash of `release_areas` that names their scenario in the result
+    /// stores, kept with them so ensembles hash a release once.
+    pub release_areas_hash: Option<u64>,
     pub timestep_data: Option<TimestepData>,
     pub center_of_mass: Option<Vec<CenterOfMassResult>>,
     pub read_count: usize,
@@ -209,7 +213,98 @@ impl GpuCache {
         self.slope_angle = None;
         self.slope_aspect = None;
         self.roughness = None;
+        self.clear_release_areas();
+    }
+
+    /// Forgets the release areas and their hash, after the GPU buffer changed.
+    pub fn clear_release_areas(&mut self) {
         self.release_areas = None;
+        self.release_areas_hash = None;
+    }
+}
+
+/// GPU copies of buffers, queued by [`ComputeOrchestrator::stage_buffers`],
+/// that any thread can wait for and read later. The copies run after the
+/// work submitted before them, so later submissions cannot change what they
+/// read.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct StagedBuffers {
+    device: Device,
+    submission: wgpu::SubmissionIndex,
+    staged: Vec<StagedBuffer>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct StagedBuffer {
+    name: BufferName,
+    staging: wgpu::Buffer,
+    mapped: std::sync::mpsc::Receiver<std::result::Result<(), wgpu::BufferAsyncError>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StagedBuffers {
+    /// Waits until the copies are done and readable.
+    pub fn wait(&self) -> Result<()> {
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(self.submission.clone()),
+                timeout: None,
+            })
+            .map_err(|error| anyhow!("Failed to poll device: {error:?}"))?;
+        for staged in &self.staged {
+            // another thread's poll may have run the callback already
+            staged
+                .mapped
+                .recv()
+                .map_err(|_| anyhow!("Lost the map result of {}", staged.name))?
+                .map_err(|error| anyhow!("Failed to map {}: {error:?}", staged.name))?;
+        }
+        Ok(())
+    }
+
+    /// Contents of the `index`th staged buffer, after [`Self::wait`].
+    pub fn read<T: bytemuck::Pod>(&self, index: usize) -> Result<Vec<T>> {
+        let staged = self.staged(index)?;
+        let data = staged
+            .staging
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|error| anyhow!("Failed to read {}: {error:?}", staged.name))?;
+        Ok(bytemuck::cast_slice(&data).to_vec())
+    }
+
+    /// Elements `start..start + len` of the `index`th staged buffer, read as
+    /// `T`, after [`Self::wait`]; copies only those.
+    pub fn read_slice<T: bytemuck::Pod>(
+        &self,
+        index: usize,
+        start: usize,
+        len: usize,
+    ) -> Result<Vec<T>> {
+        let staged = self.staged(index)?;
+        let data = staged
+            .staging
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|error| anyhow!("Failed to read {}: {error:?}", staged.name))?;
+        let values: &[T] = bytemuck::cast_slice(&data);
+        values
+            .get(start..start + len)
+            .map(<[T]>::to_vec)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Elements {start}..{} are outside of the {} staged elements of {}",
+                    start + len,
+                    values.len(),
+                    staged.name
+                )
+            })
+    }
+
+    fn staged(&self, index: usize) -> Result<&StagedBuffer> {
+        self.staged
+            .get(index)
+            .ok_or_else(|| anyhow!("No staged buffer {index}"))
     }
 }
 
@@ -261,7 +356,10 @@ pub struct SimInfo {
     /// round the other way on a tie (65 / 0.4 = 162.5) and then reads the
     /// running sum from a step slot.
     pub no_new_cells_window: u32,
-    pub _pad1: u32,
+    /// Particles per ensemble member: member k's particles start at
+    /// `k * particle_stride` in every particle buffer. Set by the CPU, equal
+    /// in all members.
+    pub particle_stride: u32,
 }
 
 impl Default for SimInfo {
@@ -286,7 +384,7 @@ impl Default for SimInfo {
             momentum_scale: 1.0,
             previous_mass_scale: 1.0,
             no_new_cells_window: 0,
-            _pad1: 0,
+            particle_stride: 0,
         }
     }
 }
@@ -715,8 +813,9 @@ struct ActiveTilePasses {
     dispatch_tiles: u32,
 }
 
-/// Storage buffers the tiled grid physics of the DAMPM global model binds.
-const ACTIVE_TILES_STORAGE_BUFFERS: u32 = 15;
+/// Storage buffers the tiled grid physics and g2p_3d_mark of the DAMPM global
+/// model bind; the device requests at most 16 (see new_with_gpu).
+const ACTIVE_TILES_STORAGE_BUFFERS: u32 = 16;
 
 /// Timestamp query pairs (one per dispatch) recorded per submission when
 /// profiling the passes; the dispatches beyond them run untimed.
@@ -804,6 +903,81 @@ struct InitialParticles {
     sim_model: u32,
 }
 
+/// Most ensemble members: the members are the workgroup z coordinate, and
+/// WebGPU guarantees 65535 workgroups per dispatch dimension.
+pub const MAX_ENSEMBLE_SIZE: u32 = 65535;
+
+/// Errors unless `sim_settings` support an ensemble of `members` members
+/// ([`ComputeOrchestrator::set_ensemble`]; 0 is a single run): only the DAMPM
+/// global model reads the members' friction parameters, and more than one
+/// member rules out the features whose state is not kept per member.
+pub fn check_ensemble_settings(sim_settings: &settings::SimSettings, members: usize) -> Result<()> {
+    if members == 0 {
+        return Ok(());
+    }
+    if sim_settings.sim_model != SimModel::GlobalCartesian.as_int() {
+        return Err(anyhow!(
+            "Ensembles need the DAMPM global model ({}), not model {}",
+            SimModel::GlobalCartesian.as_int(),
+            sim_settings.sim_model
+        ));
+    }
+    if members == 1 {
+        return Ok(());
+    }
+    let flags = SimFlags::from_u32(sim_settings.flags);
+    for (enabled, feature) in [
+        (flags.is_entrainment_enabled(), "entrainment"),
+        (flags.is_forest_enabled(), "the forest model"),
+        (flags.is_weak_pressure_enabled(), "the weak-form pressure"),
+        (
+            flags.is_center_of_mass_biggest_blob_enabled(),
+            "the biggest-blob center of mass",
+        ),
+        (flags.is_timestep_data_enabled(), "the timestep data"),
+    ] {
+        if enabled {
+            return Err(anyhow!("Ensembles do not support {feature}"));
+        }
+    }
+    Ok(())
+}
+
+/// Buffers with one slice per ensemble member (see
+/// [`ComputeOrchestrator::set_ensemble`]) and their bytes per particle.
+const MEMBER_PARTICLE_BUFFERS: [(BufferName, u64); 8] = [
+    (BufferName::ParticlesPosition, 8),
+    (BufferName::ParticlesVelocity, 8),
+    (BufferName::ParticlesMass, 4),
+    (BufferName::ParticlesElevation, 4),
+    (BufferName::ParticlesState, 4),
+    (BufferName::ParticlesVelocityZ, 4),
+    (BufferName::ParticlesAffineMatrix, 16),
+    (BufferName::ParticlesAffineZ, 8),
+];
+
+/// Bytes of `particles` particles in the per-member particle buffer `name`.
+fn member_particle_bytes(name: &BufferName, particles: u32) -> Option<u64> {
+    MEMBER_PARTICLE_BUFFERS
+        .iter()
+        .find(|(member_buffer, _)| member_buffer == name)
+        .map(|(_, bytes)| bytes * u64::from(particles))
+}
+
+/// Grid buffers with one slice per ensemble member and their bytes per node.
+/// A buffer smaller than one slice is the placeholder of a disabled feature
+/// (GridOccupied) and keeps its size.
+const MEMBER_GRID_BUFFERS: [(BufferName, u64); 8] = [
+    (BufferName::GridMass, 4),
+    (BufferName::GridMomentum, 8),
+    (BufferName::GridMomentumZ, 4),
+    (BufferName::GridVelocity, 8),
+    (BufferName::GridVelocityZ, 4),
+    (BufferName::GridPeakFlowThickness, 4),
+    (BufferName::GridPeakVelocity, 4),
+    (BufferName::GridOccupied, 4),
+];
+
 /// Per-run state reset to zero before a restored run: particle state and the
 /// grid accumulators that reset_grid does not clear every step. Buffers that
 /// do not exist for the current model are skipped.
@@ -890,6 +1064,9 @@ pub struct ComputeOrchestrator {
     max_storage_buffers_per_shader_stage: u32,
     /// Per-pass GPU timing, see [`Self::set_profile_passes`].
     profiler: Option<PassProfiler>,
+    /// Friction parameters of the ensemble members, see
+    /// [`Self::set_ensemble`]; empty for a single run.
+    ensemble: Vec<MemberParameters>,
 }
 
 impl ComputeOrchestrator {
@@ -1032,7 +1209,8 @@ impl ComputeOrchestrator {
 
         let max_texture_size = limits.max_texture_dimension_2d;
         let max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size;
-        // the tiled grid physics of the DAMPM global model binds 15
+        // the tiled grid physics of the DAMPM global model binds 16
+        // (ACTIVE_TILES_STORAGE_BUFFERS); more bindings need a higher request
         let max_storage_buffers_per_shader_stage =
             min(16, limits.max_storage_buffers_per_shader_stage);
         let max_buffer_size = limits.max_buffer_size;
@@ -1189,6 +1367,7 @@ impl ComputeOrchestrator {
             enable_center_of_mass: true,
             center_of_mass_biggest_blob: false,
             initial_particles: None,
+            ensemble: Vec::new(),
             enable_active_tiles: true,
             active_tiles: None,
             full_grid_step_pending: true,
@@ -1842,8 +2021,27 @@ impl ComputeOrchestrator {
         min_peak_flow_thickness: f32,
         min_peak_velocity: f32,
     ) -> Result<MassMovementEvaluation> {
+        self.evaluate_member(sim_settings, 0, min_peak_flow_thickness, min_peak_velocity)
+            .await
+    }
+
+    /// [`Self::evaluate`] of the peak fields of ensemble member `member`
+    /// ([`Self::set_ensemble`]).
+    pub async fn evaluate_member(
+        &mut self,
+        sim_settings: &settings::SimSettings,
+        member: u32,
+        min_peak_flow_thickness: f32,
+        min_peak_velocity: f32,
+    ) -> Result<MassMovementEvaluation> {
         if sim_settings.grid_shape_x == 0 || sim_settings.grid_shape_y == 0 {
             return Err(anyhow!("Evaluation grid must not be empty"));
+        }
+        if member >= self.ensemble_size() {
+            return Err(anyhow!(
+                "Ensemble member {member} does not exist; the ensemble has {} members",
+                self.ensemble_size()
+            ));
         }
         self.resources.write_buffer(
             &self.queue,
@@ -1861,7 +2059,8 @@ impl ComputeOrchestrator {
             &[EvaluationParams {
                 min_peak_flow_thickness,
                 min_peak_velocity,
-                _padding: [0.0; 2],
+                member,
+                _padding: 0,
             }],
         )?;
         self.resources.write_buffer(
@@ -2326,6 +2525,10 @@ impl ComputeOrchestrator {
                 "number_release_particles must be greater than zero"
             ));
         }
+        let members = self.ensemble_size();
+        check_ensemble_settings(sim_settings, self.ensemble.len())?;
+        // the particles, grids and release counters of every member
+        self.ensure_member_buffers(number_release_particles)?;
         let max_timesteps =
             usize::try_from(sim_settings.max_steps).context("max_steps does not fit in usize")?;
         // the center-of-mass shader writes the slot with the index of the
@@ -2349,9 +2552,16 @@ impl ComputeOrchestrator {
         // max_steps (320 MB at 1,000,000).
         let written_slots = std::mem::take(&mut self.written_step_slots);
         let usage = BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC;
+        // one record per member, as only the center-of-mass pass writes them
+        let record_members = if self.enable_center_of_mass {
+            members as usize
+        } else {
+            1
+        };
         self.reset_or_add_buffer(
             BufferName::CenterOfMass,
             max_timesteps + 1,
+            record_members,
             CenterOfMassResult::default(),
             written_slots,
             usage,
@@ -2359,6 +2569,7 @@ impl ComputeOrchestrator {
         self.reset_or_add_buffer(
             BufferName::TimestepData,
             timestep_buffer_count,
+            1,
             TimestepDataAoS::default(),
             written_slots.saturating_mul(3),
             usage,
@@ -2388,22 +2599,58 @@ impl ComputeOrchestrator {
                 f32::INFINITY
             }),
             elevation_threshold: minimum_dem_elevation - 0.1,
+            particle_stride: number_release_particles,
             ..Default::default()
         };
+        // every member starts from the same state
+        let usage = BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST;
+        self.ensure_buffer(
+            BufferName::SimInfo,
+            members as usize * size_of::<SimInfo>(),
+            usage,
+        );
         self.resources.write_buffer(
             &self.queue,
             BufferName::SimInfo,
-            bytemuck::bytes_of(&sim_info),
+            &vec![sim_info; members as usize],
         )?;
+        // NaN falls back to the settings, so a single run uses them
+        let member_parameters = if self.ensemble.is_empty() {
+            vec![MemberParameters::default()]
+        } else {
+            self.ensemble.clone()
+        };
+        self.ensure_buffer(
+            BufferName::MemberParameters,
+            (member_parameters.len() * size_of::<MemberParameters>()).next_multiple_of(16),
+            BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        );
+        self.resources.write_buffer(
+            &self.queue,
+            BufferName::MemberParameters,
+            &member_parameters,
+        )?;
+        // one (mass, moment) partial sum per 16x16 tile and member, see
+        // center_of_mass.wgsl; the first step of a run writes every tile's
+        let tiles = sim_settings.grid_shape_x.div_ceil(WORKGROUP_SIZE_2D)
+            * sim_settings.grid_shape_y.div_ceil(WORKGROUP_SIZE_2D);
+        self.ensure_buffer(
+            BufferName::CenterOfMassPartials,
+            (members * tiles) as usize * size_of::<[f32; 4]>(),
+            BufferUsages::STORAGE,
+        );
 
         self.resources.write_buffer(
             &self.queue,
             BufferName::SimSettings,
             sim_settings.as_bytes(),
         )?;
+        // window + 1 slots per member (new_cells_slot in ensemble.wgsl)
         self.add_buffer_with_data(
             BufferName::NewCellsRollingWindow,
-            &sim_settings.no_new_cells_initial_window(),
+            &sim_settings
+                .no_new_cells_initial_window()
+                .repeat(members as usize),
             BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
         );
 
@@ -2589,19 +2836,21 @@ impl ComputeOrchestrator {
         }
         let tiles = sim_settings.grid_shape_x.div_ceil(WORKGROUP_SIZE_2D)
             * sim_settings.grid_shape_y.div_ceil(WORKGROUP_SIZE_2D);
+        let members = self.ensemble_size();
         self.add_buffer_with_data(
             BufferName::TileFlags,
-            &vec![0u32; 2 * tiles as usize],
+            &vec![0u32; 2 * (members * tiles) as usize],
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         );
-        self.add_buffer(
-            BufferName::ActiveTiles,
-            tiles as usize * size_of::<u32>(),
-            BufferUsages::STORAGE,
-        );
+        // the indirect dispatch arguments (x = the longest member list,
+        // y = 1, z = members), then per member its tile count and tiles; the
+        // mark passes restart the counts and x, see active_tile_index.wgsl
+        let mut active_tiles = vec![0u32; 3 + (members * (tiles + 1)) as usize];
+        active_tiles[1] = 1;
+        active_tiles[2] = members;
         self.add_buffer_with_data(
-            BufferName::ActiveTileArgs,
-            &[0u32, 1, 1],
+            BufferName::ActiveTiles,
+            &active_tiles,
             BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
         );
         let shaders = [
@@ -2656,7 +2905,12 @@ impl ComputeOrchestrator {
 
     async fn step_simulation(&mut self, steps: u32, sim_model: SimModel) -> Result<SimInfo> {
         match self.submit_steps(steps, sim_model).await? {
-            Some(submitted) => self.finish_steps(submitted).await,
+            Some(submitted) => self
+                .finish_steps(submitted)
+                .await?
+                .first()
+                .copied()
+                .ok_or_else(|| anyhow!("SimInfo buffer was empty")),
             None => self.get_sim_info().await,
         }
     }
@@ -2687,11 +2941,21 @@ impl ComputeOrchestrator {
             let Some(oldest) = queued.pop_front() else {
                 return Ok(());
             };
-            let flags = self.finish_steps(oldest).await?.parsed_flags();
-            if !flags.is_empty() {
-                trace!("Flags after {} submitted steps: {:?}", steps_run, flags);
+            let sim_info = self.finish_steps(oldest).await?;
+            if let [single] = sim_info.as_slice()
+                && !single.parsed_flags().is_empty()
+            {
+                trace!(
+                    "Flags after {} submitted steps: {:?}",
+                    steps_run,
+                    single.parsed_flags()
+                );
             }
-            if flags.contains(SimInfoFlags::SIM_STOPPED) {
+            // an ensemble runs until its last member stops
+            let stopped = sim_info
+                .iter()
+                .all(|info| info.parsed_flags().contains(SimInfoFlags::SIM_STOPPED));
+            if stopped {
                 // the queued chunk changes nothing, but must not be left in flight
                 while let Some(submitted) = queued.pop_front() {
                     self.finish_steps(submitted).await?;
@@ -2779,20 +3043,23 @@ impl ComputeOrchestrator {
         let weak_pressure = self.weak_pressure.as_ref();
         let entrain_particles = self.entrain_particles.as_ref();
         let active_tiles = self.active_tiles.as_ref();
+        // the indirect arguments head the tile lists
         let active_tile_args = match active_tiles {
             Some(_) => Some(
                 self.resources
-                    .get_buffer(&BufferName::ActiveTileArgs)
-                    .ok_or_else(|| anyhow!("ActiveTileArgs buffer not found"))?,
+                    .get_buffer(&BufferName::ActiveTiles)
+                    .ok_or_else(|| anyhow!("ActiveTiles buffer not found"))?,
             ),
             None => None,
         };
+        // every pass runs once per ensemble member, the member in z
+        let members = self.ensemble_size();
         let grid_2d = Workgroups::Direct(
             self.dispatch_number_workgroups_x_2d,
             self.dispatch_number_workgroups_y_2d,
-            1,
+            members,
         );
-        let particles_1d = Workgroups::Direct(self.dispatch_number_workgroups_1d, 1, 1);
+        let particles_1d = Workgroups::Direct(self.dispatch_number_workgroups_1d, 1, members);
         let profiler = self.profiler.as_ref();
         // labels of the timed dispatches, in query order
         let mut timed: Vec<&'static str> = Vec::new();
@@ -2845,7 +3112,7 @@ impl ComputeOrchestrator {
                     label: "build_active_tiles",
                     pipeline,
                     bind_group,
-                    workgroups: Workgroups::Direct(tiles.dispatch_tiles, 1, 1),
+                    workgroups: Workgroups::Direct(tiles.dispatch_tiles, 1, members),
                 });
             }
             let tiled = if full_grid_step {
@@ -2891,7 +3158,7 @@ impl ComputeOrchestrator {
                             label,
                             pipeline,
                             bind_group,
-                            workgroups: Workgroups::Direct(workgroups, 1, 1),
+                            workgroups: Workgroups::Direct(workgroups, 1, members),
                         });
                     }
                     // the order decays slowly: every sort leaves p2g its
@@ -2922,7 +3189,7 @@ impl ComputeOrchestrator {
                     label: "p2g",
                     pipeline: &sort.p2g.0,
                     bind_group: &sort.p2g.1,
-                    workgroups: Workgroups::Direct(sort.dispatch_p2g, 1, 1),
+                    workgroups: Workgroups::Direct(sort.dispatch_p2g, 1, members),
                 });
             } else {
                 dispatches.push(Dispatch {
@@ -2987,7 +3254,7 @@ impl ComputeOrchestrator {
                     label: "update_sim_info",
                     pipeline: &simulation_pipelines.update_sim_info,
                     bind_group: &simulation_bind_groups.update_sim_info,
-                    workgroups: Workgroups::Direct(1, 1, 1),
+                    workgroups: Workgroups::Direct(1, 1, members),
                 });
             }
 
@@ -3025,7 +3292,7 @@ impl ComputeOrchestrator {
                     label: "center_of_mass",
                     pipeline: &simulation_pipelines.center_of_mass,
                     bind_group: &simulation_bind_groups.center_of_mass,
-                    workgroups: Workgroups::Direct(1, 1, 1),
+                    workgroups: Workgroups::Direct(1, 1, members),
                 });
             }
 
@@ -3115,9 +3382,9 @@ impl ComputeOrchestrator {
         }))
     }
 
-    /// Waits for the steps of [`Self::submit_steps`] and returns their
-    /// [`SimInfo`]; later submissions keep running.
-    async fn finish_steps(&mut self, submitted: SubmittedSteps) -> Result<SimInfo> {
+    /// Waits for the steps of [`Self::submit_steps`] and returns the
+    /// [`SimInfo`] of every ensemble member; later submissions keep running.
+    async fn finish_steps(&mut self, submitted: SubmittedSteps) -> Result<Vec<SimInfo>> {
         let slice = submitted.staging.slice(..);
         let (sender, receiver) = futures_intrusive::channel::shared::oneshot_channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -3138,14 +3405,27 @@ impl ComputeOrchestrator {
             .receive()
             .await
             .ok_or_else(|| anyhow!("Failed to receive the SimInfo map result"))??;
-        let sim_info = {
+        let members = self.ensemble_size() as usize;
+        let sim_info: Vec<SimInfo> = {
             let data = slice
                 .get_mapped_range()
                 .map_err(|error| anyhow!("Failed to get mapped range: {error:?}"))?;
-            bytemuck::pod_read_unaligned::<SimInfo>(&data[..size_of::<SimInfo>()])
+            let (chunks, _) = data.as_chunks::<{ size_of::<SimInfo>() }>();
+            chunks
+                .iter()
+                .take(members)
+                .map(|chunk| bytemuck::pod_read_unaligned::<SimInfo>(chunk))
+                .collect()
         };
         submitted.staging.unmap();
-        self.written_step_slots = self.written_step_slots.max(sim_info.timestep as usize + 1);
+        if sim_info.len() != members {
+            return Err(anyhow!(
+                "The SimInfo readback holds {} of {members} ensemble members",
+                sim_info.len()
+            ));
+        }
+        let last_slot = sim_info.iter().map(|info| info.timestep as usize + 1).max();
+        self.written_step_slots = self.written_step_slots.max(last_slot.unwrap_or(0));
         Ok(sim_info)
     }
 
@@ -3179,23 +3459,26 @@ impl ComputeOrchestrator {
             );
             return Ok(());
         }
-        // 8x8-cell tiles, see sort_particles.wgsl
+        // 8x8-cell tiles, see sort_particles.wgsl; bins, ranks and the sorted
+        // order per ensemble member, the order holding buffer indices
         let number_bins =
             sim_settings.grid_shape_x.div_ceil(8) * sim_settings.grid_shape_y.div_ceil(8);
+        let members = self.ensemble_size() as usize;
+        let ensemble_particles = members * number_release_particles as usize;
         let usage = BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC;
         self.add_buffer_with_data(
             BufferName::SortBins,
-            &vec![0u32; number_bins as usize],
+            &vec![0u32; members * number_bins as usize],
             usage,
         );
         self.add_buffer_with_data(
             BufferName::ParticleBinRank,
-            &vec![0u32; number_release_particles as usize],
+            &vec![0u32; ensemble_particles],
             usage,
         );
         self.add_buffer_with_data(
             BufferName::SortedParticleIndex,
-            &(0..number_release_particles).collect::<Vec<u32>>(),
+            &(0..ensemble_particles as u32).collect::<Vec<u32>>(),
             usage,
         );
         // the 3D model keeps its particles physically in sort order, unless
@@ -3206,7 +3489,7 @@ impl ComputeOrchestrator {
             // ReorderedParticle of reorder_particles.wgsl
             self.add_buffer(
                 BufferName::ParticlesReorder,
-                56 * number_release_particles as usize,
+                56 * ensemble_particles,
                 BufferUsages::STORAGE,
             );
             self.shader_configs
@@ -3339,15 +3622,40 @@ impl ComputeOrchestrator {
             }
         }
 
+        let members = self.get_ensemble_sim_info().await?;
+        if members.len() > 1 {
+            // the flags of all members name the problems of any
+            let flags = members.iter().fold(SimInfoFlags::empty(), |flags, info| {
+                flags | info.parsed_flags()
+            });
+            self.warn_about_stopped_particles(flags).await?;
+            let running = members
+                .iter()
+                .filter(|info| info.stop_reason().is_none())
+                .count();
+            let longest = members.iter().map(|info| info.timestep).max().unwrap_or(0);
+            info!(
+                "Ensemble of {} members finished after up to {longest} steps",
+                members.len()
+            );
+            if running > 0 {
+                warn!(
+                    "{running} of {} ensemble members reached max_steps ({}) while their \
+                     avalanche was still moving; their runout may be too short. Increase \
+                     max_steps",
+                    members.len(),
+                    sim_settings.max_steps
+                );
+            }
+            return Ok(());
+        }
         let atomic_values = self
             .read_buffer::<AtomicValues>(BufferName::AtomicValues)
             .await?
             .first()
             .copied()
             .ok_or_else(|| anyhow!("AtomicValues buffer was empty"))?;
-        let sim_info = self
-            .read_buffer::<SimInfo>(BufferName::SimInfo)
-            .await?
+        let sim_info = members
             .first()
             .copied()
             .ok_or_else(|| anyhow!("SimInfo buffer was empty"))?;
@@ -3528,6 +3836,110 @@ impl ComputeOrchestrator {
             .read_buffer(&self.device, &self.queue, name)
             .await
     }
+    /// Queues copies of `names` into new staging buffers in one submission and
+    /// returns without waiting, unlike [`Self::read_buffer`]; read them with
+    /// [`StagedBuffers::read`], in the order of `names`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stage_buffers(&self, names: &[BufferName]) -> Result<StagedBuffers> {
+        let ranges = names
+            .iter()
+            .map(|name| {
+                let size = self
+                    .resources
+                    .get_buffer(name)
+                    .ok_or_else(|| anyhow!("Buffer '{name}' not found"))?
+                    .size();
+                Ok((name.clone(), 0, size))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.stage_buffer_ranges(&ranges)
+    }
+
+    /// [`Self::stage_buffers`] of the slices of the ensemble members
+    /// `members`: for each `(name, bytes)`, the slices of `bytes` bytes per
+    /// member of a buffer with one slice per member (as
+    /// [`Self::read_member_buffer`] reads one), member after member.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stage_member_buffers(
+        &self,
+        members: std::ops::Range<u32>,
+        slices: &[(BufferName, u64)],
+    ) -> Result<StagedBuffers> {
+        if members.is_empty() || members.end > self.ensemble_size() {
+            return Err(anyhow!(
+                "Ensemble members {members:?} do not exist; the ensemble has {} members",
+                self.ensemble_size()
+            ));
+        }
+        let count = u64::from(members.end - members.start);
+        let ranges: Vec<_> = slices
+            .iter()
+            .map(|(name, bytes)| {
+                (
+                    name.clone(),
+                    u64::from(members.start) * bytes,
+                    count * bytes,
+                )
+            })
+            .collect();
+        self.stage_buffer_ranges(&ranges)
+    }
+
+    /// Queues copies of the byte ranges `(name, offset, size)` into new
+    /// staging buffers in one submission, see [`Self::stage_buffers`].
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stage_buffer_ranges(&self, ranges: &[(BufferName, u64, u64)]) -> Result<StagedBuffers> {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Stage Buffers Encoder"),
+            });
+        let mut staging = Vec::with_capacity(ranges.len());
+        for (name, offset, size) in ranges.iter().cloned() {
+            let source = self
+                .resources
+                .get_buffer(&name)
+                .ok_or_else(|| anyhow!("Buffer '{name}' not found"))?;
+            if offset + size > source.size() {
+                return Err(anyhow!(
+                    "Bytes {offset}..{} are outside of buffer '{name}' ({} bytes)",
+                    offset + size,
+                    source.size()
+                ));
+            }
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Staging Buffer"),
+                size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            encoder.copy_buffer_to_buffer(source, offset, &buffer, 0, size);
+            staging.push((name, buffer));
+        }
+        let submission = self.queue.submit(Some(encoder.finish()));
+        let staged = staging
+            .into_iter()
+            .map(|(name, staging)| {
+                let (sender, mapped) = std::sync::mpsc::channel();
+                staging
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |result| {
+                        let _ = sender.send(result);
+                    });
+                StagedBuffer {
+                    name,
+                    staging,
+                    mapped,
+                }
+            })
+            .collect();
+        Ok(StagedBuffers {
+            device: self.device.clone(),
+            submission,
+            staged,
+        })
+    }
+
     pub async fn write_buffer<T: bytemuck::Pod + Send + Sync>(
         &mut self,
         name: BufferName,
@@ -3550,30 +3962,36 @@ impl ComputeOrchestrator {
         }
     }
 
-    /// Makes `name` a buffer of `len` copies of `value`. A buffer of that size
-    /// and usage is kept and only its first `written` elements are reset;
+    /// Makes `name` a buffer of `slices` slices of `len` copies of `value`
+    /// (one slice per ensemble member). A buffer of that size and usage is
+    /// kept and only the first `written` elements of each slice are reset;
     /// otherwise a new one is allocated and filled.
     fn reset_or_add_buffer<T: bytemuck::Pod + Send + Sync>(
         &mut self,
         name: BufferName,
         len: usize,
+        slices: usize,
         value: T,
         written: usize,
         usage: BufferUsages,
     ) -> Result<()> {
-        let size = (len * size_of::<T>()).next_multiple_of(16) as u64;
+        let size = (slices * len * size_of::<T>()).next_multiple_of(16) as u64;
         let reusable = self
             .resources
             .get_buffer(&name)
-            .is_some_and(|buffer| buffer.size() == size && buffer.usage() == usage);
-        if reusable {
+            .filter(|buffer| buffer.size() == size && buffer.usage() == usage);
+        if let Some(buffer) = reusable {
             let written = written.min(len);
             if written > 0 {
-                self.resources
-                    .write_buffer(&self.queue, name, &vec![value; written])?;
+                let reset = vec![value; written];
+                let bytes: &[u8] = bytemuck::cast_slice(&reset);
+                for slice in 0..slices {
+                    let offset = (slice * len * size_of::<T>()) as u64;
+                    self.queue.write_buffer(buffer, offset, bytes);
+                }
             }
         } else {
-            self.add_buffer_with_data(name, &vec![value; len], usage);
+            self.add_buffer_with_data(name, &vec![value; slices * len], usage);
         }
         Ok(())
     }
@@ -3593,6 +4011,159 @@ impl ComputeOrchestrator {
             .add_buffer_with_data(&self.device, name, data, usage);
     }
 
+    /// Number of ensemble members the runs integrate: the length of the
+    /// parameters given to [`Self::set_ensemble`], 1 for a single run.
+    pub fn ensemble_size(&self) -> u32 {
+        self.ensemble.len().max(1) as u32
+    }
+
+    /// Friction parameters of the ensemble members; empty for a single run.
+    pub fn ensemble(&self) -> &[MemberParameters] {
+        &self.ensemble
+    }
+
+    /// Makes the next runs an ensemble of one member per entry of
+    /// `parameters`, integrated in the same dispatches with the member index
+    /// in the workgroup z coordinate (see ensemble.wgsl). Each member has its
+    /// own grid, particles, [`SimInfo`], time step and stop criteria, and ends
+    /// as a single run with its friction parameters would; the members share
+    /// the DEM, its terrain analysis and the seeded release. An empty list
+    /// returns to single runs.
+    ///
+    /// Takes effect at the next [`Self::restore_initial_particles`] or
+    /// preparation, which size the per-member buffers, replicating member 0.
+    /// More than one member needs the DAMPM global model without the
+    /// features [`check_ensemble_settings`] lists.
+    pub fn set_ensemble(&mut self, parameters: Vec<MemberParameters>) -> Result<()> {
+        if parameters.len() > MAX_ENSEMBLE_SIZE as usize {
+            return Err(anyhow!(
+                "An ensemble holds at most {MAX_ENSEMBLE_SIZE} members, not {}",
+                parameters.len()
+            ));
+        }
+        for (member, value) in parameters.iter().enumerate() {
+            let valid = |v: f32| v.is_nan() || (v.is_finite() && v >= 0.0);
+            if !valid(value.friction_coefficient) || !valid(value.drag_coefficient) {
+                return Err(anyhow!(
+                    "Ensemble member {member} has invalid friction parameters {value:?}"
+                ));
+            }
+        }
+        self.ensemble = parameters;
+        Ok(())
+    }
+
+    /// [`SimInfo`] of every ensemble member, in member order.
+    pub async fn get_ensemble_sim_info(&self) -> Result<Vec<SimInfo>> {
+        let mut sim_info = self.read_buffer::<SimInfo>(BufferName::SimInfo).await?;
+        sim_info.truncate(self.ensemble_size() as usize);
+        Ok(sim_info)
+    }
+
+    /// Reads the slice of ensemble member `member` of a buffer with one slice
+    /// of `len` elements per member (a grid, particle or record buffer).
+    pub async fn read_member_buffer<T: bytemuck::Pod + Send + Sync>(
+        &self,
+        name: BufferName,
+        member: u32,
+        len: usize,
+    ) -> Result<Vec<T>> {
+        if member >= self.ensemble_size() {
+            return Err(anyhow!(
+                "Ensemble member {member} does not exist; the ensemble has {} members",
+                self.ensemble_size()
+            ));
+        }
+        let size = (len * size_of::<T>()) as u64;
+        self.resources
+            .read_buffer_range(
+                &self.device,
+                &self.queue,
+                name,
+                u64::from(member) * size,
+                size,
+            )
+            .await
+    }
+
+    /// Sizes the buffers with one slice per ensemble member
+    /// ([`MEMBER_PARTICLE_BUFFERS`], [`MEMBER_GRID_BUFFERS`] and the
+    /// AtomicValues) for [`Self::ensemble_size`] members of `particles`
+    /// particles. A buffer sized for another member count is replaced by one
+    /// whose every slice is a copy of member 0's, so the bind groups that
+    /// captured it must be created again (as the preparation does).
+    fn ensure_member_buffers(&mut self, particles: u32) -> Result<()> {
+        let members = u64::from(self.ensemble_size());
+        let nodes = u64::from(self.texture_size.width) * u64::from(self.texture_size.height);
+        let slices = MEMBER_PARTICLE_BUFFERS
+            .iter()
+            .map(|(name, bytes)| (name.clone(), bytes * u64::from(particles)))
+            .chain(
+                MEMBER_GRID_BUFFERS
+                    .iter()
+                    .map(|(name, bytes)| (name.clone(), bytes * nodes)),
+            )
+            .chain([(BufferName::AtomicValues, size_of::<AtomicValues>() as u64)]);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("Ensemble member buffers"),
+            });
+        let mut replaced = Vec::new();
+        for (name, slice) in slices {
+            let Some(buffer) = self.resources.get_buffer(&name) else {
+                continue;
+            };
+            let holds = |count: u64| {
+                buffer.size() == slice * count
+                    || buffer.size() == (slice * count).next_multiple_of(16)
+            };
+            if slice == 0 || holds(members) || buffer.size() < slice {
+                continue;
+            }
+            // a single run only shrinks what an ensemble left
+            if members == 1 && buffer.size() < 2 * slice {
+                continue;
+            }
+            let size = slice
+                .checked_mul(members)
+                .filter(|size| *size <= self.max_storage_buffer_binding_size)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "{members} ensemble members do not fit in the {name} buffer: the GPU \
+                         binds at most {} bytes, which hold {} members",
+                        self.max_storage_buffer_binding_size,
+                        self.max_storage_buffer_binding_size / slice
+                    )
+                })?;
+            let replacement = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("{name} Buffer")),
+                size,
+                usage: buffer.usage(),
+                mapped_at_creation: false,
+            });
+            if buffer.usage().contains(BufferUsages::COPY_SRC) {
+                for member in 0..members {
+                    encoder.copy_buffer_to_buffer(buffer, 0, &replacement, member * slice, slice);
+                }
+            }
+            replaced.push((name, replacement));
+        }
+        if replaced.is_empty() {
+            return Ok(());
+        }
+        self.queue.submit(Some(encoder.finish()));
+        for (name, buffer) in replaced {
+            debug!(
+                "Resized the {name} buffer to {members} ensemble members ({:.1} MB)",
+                buffer.size() as f64 / 1024.0 / 1024.0
+            );
+            self.resources.insert_buffer(name, buffer);
+        }
+        self.tiles_marked = false;
+        Ok(())
+    }
+
     /// Whether [`Self::store_initial_particles`] holds particles for a restore.
     pub fn has_initial_particles(&self) -> bool {
         self.initial_particles.is_some()
@@ -3601,7 +4172,8 @@ impl ComputeOrchestrator {
     /// Keeps the freshly initialized particles for later runs: GPU copies of
     /// their positions and masses (and elevations for the models that read
     /// them before writing), plus the release counters. Must run after
-    /// [`Self::run_initialize_particles`] and before the first step.
+    /// [`Self::run_initialize_particles`] and before the first step. Keeps
+    /// member 0's particles, which a restore copies to every ensemble member.
     pub async fn store_initial_particles(
         &mut self,
         sim_model: u32,
@@ -3627,18 +4199,27 @@ impl ComputeOrchestrator {
                 .resources
                 .get_buffer(&name)
                 .ok_or_else(|| anyhow!("{name} buffer not found"))?;
+            let size = member_particle_bytes(&name, number_particles)
+                .ok_or_else(|| anyhow!("{name} is no particle buffer"))?;
+            if source.size() < size {
+                return Err(anyhow!(
+                    "The {name} buffer holds fewer than {number_particles} particles"
+                ));
+            }
             let copy = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("initial {name}")),
-                size: source.size(),
+                size,
                 usage: BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            encoder.copy_buffer_to_buffer(source, 0, &copy, 0, source.size());
+            encoder.copy_buffer_to_buffer(source, 0, &copy, 0, size);
             buffers.push((name, copy));
         }
         self.queue.submit(Some(encoder.finish()));
 
-        let mass = self.read_buffer::<f32>(BufferName::ParticlesMass).await?;
+        let mass = self
+            .read_member_buffer::<f32>(BufferName::ParticlesMass, 0, number_particles as usize)
+            .await?;
         let atomic_values = *self
             .read_buffer::<AtomicValues>(BufferName::AtomicValues)
             .await?
@@ -3659,13 +4240,21 @@ impl ComputeOrchestrator {
     /// velocities, states and the per-run grid accumulators are zeroed.
     /// `mass_scale` multiplies the particle masses and `volume_scale` the
     /// release volume, which is how density and release thickness enter the
-    /// particle initialization.
+    /// particle initialization. Every ensemble member ([`Self::set_ensemble`])
+    /// gets the same particles.
     pub async fn restore_initial_particles(
         &mut self,
         mass_scale: f32,
         volume_scale: f32,
     ) -> Result<()> {
         self.tiles_marked = false;
+        let number_particles = self
+            .initial_particles
+            .as_ref()
+            .ok_or_else(|| anyhow!("No initial particles stored"))?
+            .number_particles;
+        self.ensure_member_buffers(number_particles)?;
+        let members = u64::from(self.ensemble_size());
         let initial = self
             .initial_particles
             .as_ref()
@@ -3683,12 +4272,14 @@ impl ComputeOrchestrator {
                 .resources
                 .get_buffer(name)
                 .ok_or_else(|| anyhow!("{name} buffer not found"))?;
-            if target.size() != copy.size() {
+            if target.size() < copy.size() * members {
                 return Err(anyhow!(
                     "{name} buffer was resized since the initial particles were stored"
                 ));
             }
-            encoder.copy_buffer_to_buffer(copy, 0, target, 0, copy.size());
+            for member in 0..members {
+                encoder.copy_buffer_to_buffer(copy, 0, target, member * copy.size(), copy.size());
+            }
         }
         for name in RUN_STATE_BUFFERS {
             if let Some(buffer) = self.resources.get_buffer(&name)
@@ -3709,11 +4300,21 @@ impl ComputeOrchestrator {
                 .map(|m| m * mass_scale)
                 .collect::<Vec<f32>>()
         });
-        self.resources
-            .write_buffer(&self.queue, BufferName::AtomicValues, &[atomic_values])?;
+        self.resources.write_buffer(
+            &self.queue,
+            BufferName::AtomicValues,
+            &vec![atomic_values; members as usize],
+        )?;
         if let Some(mass) = mass {
-            self.resources
-                .write_buffer(&self.queue, BufferName::ParticlesMass, &mass)?;
+            let buffer = self
+                .resources
+                .get_buffer(&BufferName::ParticlesMass)
+                .ok_or_else(|| anyhow!("ParticlesMass buffer not found"))?;
+            let bytes: &[u8] = bytemuck::cast_slice(&mass);
+            for member in 0..members {
+                self.queue
+                    .write_buffer(buffer, member * bytes.len() as u64, bytes);
+            }
         }
         Ok(())
     }

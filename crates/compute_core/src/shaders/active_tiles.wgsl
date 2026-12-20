@@ -1,59 +1,63 @@
-// Active-tile list of the DAMPM global model, rebuilt at the start of every
-// step (see active_tile_index.wgsl):
+// Active-tile lists of the DAMPM global model, rebuilt at the start of every
+// step, one per ensemble member (see active_tile_index.wgsl):
 // - mark_active_tiles: every particle flags the tiles within
 //   TILE_MARK_RADIUS cells of its cell as holding particles. A particle
 //   deposits on the nodes of cells c-1..c+1 and gathers from them, so the
 //   radius of 2 leaves a cell of margin. The flag is a plain store of 1, no
-//   read-modify-write, as most particles share their tiles.
+//   read-modify-write, as most particles share their tiles. The particles of
+//   a stopped member flag no tiles, so its list empties.
 // - build_active_tiles: appends every tile that holds particles now or held
-//   them in the last step to active_tiles, counting them in the x of the
-//   indirect dispatch arguments, and moves the flag of this step to the last
-//   step. A tile stays active for one step after its particles left, so the
-//   grid reset clears what they deposited there before the tile drops out;
-//   nodes outside the active tiles therefore always hold no mass or momentum.
+//   them in the last step to the member's list, raises the x of the indirect
+//   dispatch arguments to the longest list, and moves the flag of this step to
+//   the last step. A tile stays active for one step after its particles left,
+//   so the grid reset clears what they deposited there before the tile drops
+//   out; nodes outside the active tiles therefore always hold no mass or
+//   momentum.
 // Without the center of mass, g2p_3d_mark (g2p_terrain_following.wgsl) marks
 // the tiles at the end of the previous step instead of mark_active_tiles, and
 // build_active_tiles_update also ends the previous step on the SimInfo in
-// place of the update_sim_info pass.
+// place of the update_sim_info pass. Every pass runs the member of its
+// workgroup z coordinate.
 
-@group(0) @binding(1) var<storage, read_write> sim_info: SimInfo;
+@group(0) @binding(1) var<storage, read_write> sim_info: array<SimInfo>;
 @group(0) @binding(2) var<storage> particles_position: array<vec2<f32>>;
-// [0, tiles): the tile holds particles this step; [tiles, 2 tiles): it held
-// them in the last step
+// per member: [0, tiles) the tile holds particles this step; [tiles, 2 tiles)
+// it held them in the last step
 @group(0) @binding(3) var<storage, read_write> tile_flags: array<atomic<u32>>;
-@group(0) @binding(4) var<storage, read_write> active_tiles: array<u32>;
-// x = number of active tiles, y = z = 1: the indirect dispatch arguments
-@group(0) @binding(5) var<storage, read_write> active_tile_args: array<atomic<u32>, 3>;
+// the indirect dispatch arguments of the tiled passes and every member's tile
+// list (active_tile_index.wgsl)
+@group(0) @binding(4) var<storage, read_write> active_tiles: array<atomic<u32>>;
 // build_active_tiles_update only: the step end of advance_sim_info.wgsl
-@group(0) @binding(6) var<storage, read_write> atomic_values: AtomicValues;
-@group(0) @binding(7) var<storage, read_write> new_cells_rolling_window: array<u32>;
+@group(0) @binding(5) var<storage, read_write> atomic_values: array<AtomicValues>;
+@group(0) @binding(6) var<storage, read_write> new_cells_rolling_window: array<u32>;
 
 override WG_SIZE_1D: u32 = 1u;
 
 @compute @workgroup_size(WG_SIZE_1D, 1, 1)
 fn mark_active_tiles(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) li: u32) {
+    member = id.z;
     clear_tile_set(li);
     workgroupBarrier();
     // build_active_tiles counts from zero; the previous step's indirect
-    // dispatches have read the count already
-    if id.x == 0u {
-        atomicStore(&active_tile_args[0], 0u);
-    }
-    if id.x >= sim_info.number_particles {
+    // dispatches have read the counts already
+    restart_tile_lists(id.x);
+    if id.x >= sim_info[member].number_particles || member_stopped() {
         return;
     }
-    mark_particle_tiles(particles_position[id.x]);
+    mark_particle_tiles(particles_position[particle_index(id.x)]);
 }
 
 @compute @workgroup_size(WG_SIZE_1D, 1, 1)
 fn build_active_tiles(@builtin(global_invocation_id) id: vec3u) {
+    member = id.z;
     build_tile_entry(id.x);
 }
 
-// build_active_tiles, with the update_sim_info of the previous step in its
-// first invocation: no other invocation reads the SimInfo
+// build_active_tiles, with the update_sim_info of the previous step in the
+// first invocation of every member: no other invocation reads the SimInfo
 @compute @workgroup_size(WG_SIZE_1D, 1, 1)
 fn build_active_tiles_update(@builtin(global_invocation_id) id: vec3u) {
+    member = id.z;
     if id.x == 0u {
         advance_sim_info();
     }
@@ -65,13 +69,19 @@ fn build_tile_entry(tile: u32) {
     if tile >= tiles {
         return;
     }
-    let has_particles = atomicLoad(&tile_flags[tile]);
-    let had_particles = atomicLoad(&tile_flags[tiles + tile]);
+    let flags = member_tile_flags();
+    let has_particles = atomicLoad(&tile_flags[flags + tile]);
+    let had_particles = atomicLoad(&tile_flags[flags + tiles + tile]);
     if (has_particles | had_particles) != 0u {
-        active_tiles[atomicAdd(&active_tile_args[0], 1u)] = tile;
+        let list = active_tile_list();
+        let entry = atomicAdd(&active_tiles[list], 1u);
+        atomicStore(&active_tiles[list + 1u + entry], tile);
+        if entry + 1u > atomicLoad(&active_tiles[0]) {
+            atomicMax(&active_tiles[0], entry + 1u);
+        }
     }
-    atomicStore(&tile_flags[tiles + tile], has_particles);
-    atomicStore(&tile_flags[tile], 0u);
+    atomicStore(&tile_flags[flags + tiles + tile], has_particles);
+    atomicStore(&tile_flags[flags + tile], 0u);
 }
 
 // import tile_marking.wgsl;
@@ -82,9 +92,13 @@ fn build_tile_entry(tile: u32) {
 // deposits on the nodes of cells c-1..c+1 and gathers from them, so the radius
 // of 2 leaves a cell of margin. The flag is a plain store of 1, no
 // read-modify-write, as most particles share their tiles.
-// Pure library module: the importing shader declares tile_flags
-// (array<atomic<u32>>) and the WG_SIZE_1D override, and imports constants.wgsl
-// and sim_settings.wgsl.
+// Every ensemble member has its own 2 * number_of_tiles() flags in tile_flags
+// ([0, tiles) this step, [tiles, 2 tiles) the last step) and its own tile list
+// in active_tiles (active_tile_index.wgsl).
+// Pure library module: the importing shader declares tile_flags and
+// active_tiles (both array<atomic<u32>>) and the WG_SIZE_1D override, and
+// imports constants.wgsl, sim_settings.wgsl, sim_info.wgsl and
+// active_tile_index.wgsl.
 
 const TILE_MARK_RADIUS: i32 = 2;
 // Neighbouring particles mostly share their tiles, and thousands of threads
@@ -95,6 +109,24 @@ const TILE_SET_SIZE: u32 = 128u;
 const NO_TILE: u32 = 0xFFFFFFFFu;
 
 var<workgroup> tile_set: array<atomic<u32>, TILE_SET_SIZE>;
+
+// first tile flag of this invocation's member
+fn member_tile_flags() -> u32 {
+    return member * 2u * number_of_tiles();
+}
+
+// Starts the tile lists of the next step, as the indirect dispatches of this
+// step have read them: invocation `local` 0 of every member zeroes the
+// member's tile count, that of member 0 also the dispatch width x, which
+// build_active_tiles raises to the longest list again.
+fn restart_tile_lists(local: u32) {
+    if local == 0u {
+        atomicStore(&active_tiles[active_tile_list()], 0u);
+        if member == 0u {
+            atomicStore(&active_tiles[0], 0u);
+        }
+    }
+}
 
 // Empties the workgroup's tile set; a workgroupBarrier must follow before
 // the first mark_particle_tiles.
@@ -116,13 +148,13 @@ fn mark_particle_tiles(position: vec2f) {
     let high = clamp(cell + vec2i(TILE_MARK_RADIUS), vec2i(0), shape - vec2i(1));
     let first = vec2u(low) / WG_SIZE_2D;
     let last = vec2u(high) / WG_SIZE_2D;
-    // tiles per grid row, as active_tiles_per_row of active_tile_index.wgsl
-    let per_row = (sim_settings.grid_shape.x + WG_SIZE_2D - 1u) / WG_SIZE_2D;
+    let per_row = active_tiles_per_row();
+    let flags = member_tile_flags();
     for (var y = first.y; y <= last.y; y++) {
         for (var x = first.x; x <= last.x; x++) {
             let tile = y * per_row + x;
             if add_to_tile_set(tile) {
-                atomicStore(&tile_flags[tile], 1u);
+                atomicStore(&tile_flags[flags + tile], 1u);
             }
         }
     }
@@ -161,56 +193,57 @@ fn add_to_tile_set(tile: u32) -> bool {
 // The end of a simulation step on the SimInfo: advances the time, sets the
 // stop flags and computes the dt of the next step. Run by one invocation
 // after g2p: update_sim_info.wgsl, or build_active_tiles_update
-// (active_tiles.wgsl) at the start of the next step. Pure library module:
-// the importing shader declares sim_info, atomic_values and
-// new_cells_rolling_window and imports constants.wgsl, sim_settings.wgsl,
-// sim_info.wgsl and float_checks.wgsl.
+// (active_tiles.wgsl) at the start of the next step, for the ensemble member
+// `member`. Pure library module: the importing shader declares sim_info,
+// atomic_values and new_cells_rolling_window and imports constants.wgsl,
+// sim_settings.wgsl, sim_info.wgsl, float_checks.wgsl, grid_index.wgsl and
+// ensemble.wgsl.
 
 // relative tolerance of the max_time stop, ~10 f32 ulps
 const MAX_TIME_TOLERANCE: f32 = 1e-6;
 
 fn advance_sim_info() {
-    if (sim_info.flags & SIM_INFO_STOPPED) != 0u {
+    if (sim_info[member].flags & SIM_INFO_STOPPED) != 0u {
         return;
     }
-    sim_info.grid_elapsed_time = sim_info.elapsed_time;
-    sim_info.elapsed_time = sim_info.elapsed_time + sim_info.dt;
+    sim_info[member].grid_elapsed_time = sim_info[member].elapsed_time;
+    sim_info[member].elapsed_time = sim_info[member].elapsed_time + sim_info[member].dt;
     // The last step is shortened to land on max_time (see the dt below); the
     // tolerance absorbs the f32 rounding of elapsed_time + (max_time - elapsed_time).
-    if max_time_enabled() && sim_info.elapsed_time >= sim_settings.max_time * (1.0 - MAX_TIME_TOLERANCE) {
-        sim_info.flags = sim_info.flags | SIM_INFO_MAX_TIME;
-        sim_info.flags = sim_info.flags | SIM_INFO_STOPPED;
+    if max_time_enabled() && sim_info[member].elapsed_time >= sim_settings.max_time * (1.0 - MAX_TIME_TOLERANCE) {
+        sim_info[member].flags = sim_info[member].flags | SIM_INFO_MAX_TIME;
+        sim_info[member].flags = sim_info[member].flags | SIM_INFO_STOPPED;
         return;
     }
-    if atomicLoad(&atomic_values.stopped_particles) == sim_info.number_particles {
-        sim_info.flags = sim_info.flags | SIM_INFO_ALL_PARTICLES_STOPPED;
-        sim_info.flags = sim_info.flags | SIM_INFO_STOPPED;
+    if atomicLoad(&atomic_values[member].stopped_particles) == sim_info[member].number_particles {
+        sim_info[member].flags = sim_info[member].flags | SIM_INFO_ALL_PARTICLES_STOPPED;
+        sim_info[member].flags = sim_info[member].flags | SIM_INFO_STOPPED;
         return;
     }
     // Grid flow models (terrain-following, curvilinear, 3D)
     let grid_flow_model = sim_settings.model_type <= 1u || sim_settings.model_type == 4u;
     // Stop once 99% of the particles rest or are stopped; the remaining few
     // moving particles do not change the outline materially.
-    let resting = atomicLoad(&atomic_values.resting_particles);
-    atomicStore(&atomic_values.resting_particles, 0u);
-    let settled = atomicLoad(&atomic_values.stopped_particles) + resting;
-    if grid_flow_model && f32(settled) >= 0.99 * f32(sim_info.number_particles) {
-        sim_info.flags = sim_info.flags | SIM_INFO_AT_REST;
-        sim_info.flags = sim_info.flags | SIM_INFO_STOPPED;
+    let resting = atomicLoad(&atomic_values[member].resting_particles);
+    atomicStore(&atomic_values[member].resting_particles, 0u);
+    let settled = atomicLoad(&atomic_values[member].stopped_particles) + resting;
+    if grid_flow_model && f32(settled) >= 0.99 * f32(sim_info[member].number_particles) {
+        sim_info[member].flags = sim_info[member].flags | SIM_INFO_AT_REST;
+        sim_info[member].flags = sim_info[member].flags | SIM_INFO_STOPPED;
         return;
     }
     // Optional: stop once the total momentum of this step falls
     // below momentum_stop_fraction of the largest total momentum so far.
-    let momentum = f32(atomicLoad(&atomic_values.momentum_hi)) * 4294967296.0
-        + f32(atomicLoad(&atomic_values.momentum_lo));
-    atomicStore(&atomic_values.momentum_lo, 0u);
-    atomicStore(&atomic_values.momentum_hi, 0u);
+    let momentum = f32(atomicLoad(&atomic_values[member].momentum_hi)) * 4294967296.0
+        + f32(atomicLoad(&atomic_values[member].momentum_lo));
+    atomicStore(&atomic_values[member].momentum_lo, 0u);
+    atomicStore(&atomic_values[member].momentum_hi, 0u);
     if grid_flow_model && sim_settings.momentum_stop_fraction > 0.0 {
-        let peak_momentum = max(bitcast<f32>(atomicLoad(&atomic_values.peak_momentum)), momentum);
-        atomicStore(&atomic_values.peak_momentum, bitcast<u32>(peak_momentum));
+        let peak_momentum = max(bitcast<f32>(atomicLoad(&atomic_values[member].peak_momentum)), momentum);
+        atomicStore(&atomic_values[member].peak_momentum, bitcast<u32>(peak_momentum));
         if peak_momentum > 0.0 && momentum < sim_settings.momentum_stop_fraction * peak_momentum {
-            sim_info.flags = sim_info.flags | SIM_INFO_LOW_MOMENTUM;
-            sim_info.flags = sim_info.flags | SIM_INFO_STOPPED;
+            sim_info[member].flags = sim_info[member].flags | SIM_INFO_LOW_MOMENTUM;
+            sim_info[member].flags = sim_info[member].flags | SIM_INFO_STOPPED;
             return;
         }
     }
@@ -218,53 +251,53 @@ fn advance_sim_info() {
     // holds the running sum of every slot except the current step's, which the
     // grid shaders fill during this step.
     if no_new_cells_enabled() {
-        let window = sim_info.no_new_cells_window;
-        let sum_new_cells = new_cells_rolling_window[window]
-            + new_cells_rolling_window[sim_info.timestep % window];
+        let window = sim_info[member].no_new_cells_window;
+        let sum_new_cells = new_cells_rolling_window[new_cells_slot(window)]
+            + new_cells_rolling_window[new_cells_slot(sim_info[member].timestep % window)];
         if sum_new_cells < 4u {
-            sim_info.flags = sim_info.flags | SIM_INFO_NO_NEW_CELLS;
-            sim_info.flags = sim_info.flags | SIM_INFO_STOPPED;
+            sim_info[member].flags = sim_info[member].flags | SIM_INFO_NO_NEW_CELLS;
+            sim_info[member].flags = sim_info[member].flags | SIM_INFO_STOPPED;
             return;
         }
         // the oldest step leaves the window; its slot counts the next step from 0
-        let next_slot = (sim_info.timestep + 1u) % window;
-        new_cells_rolling_window[window] = sum_new_cells - new_cells_rolling_window[next_slot];
-        new_cells_rolling_window[next_slot] = 0u;
+        let next_slot = (sim_info[member].timestep + 1u) % window;
+        new_cells_rolling_window[new_cells_slot(window)] = sum_new_cells - new_cells_rolling_window[new_cells_slot(next_slot)];
+        new_cells_rolling_window[new_cells_slot(next_slot)] = 0u;
     }
 
-    let max_flow_thickness = bitcast<f32>(atomicLoad(&atomic_values.peak_flow_thickness));
-    sim_info.timestep = sim_info.timestep + 1u;
-    sim_info.max_velocity = bitcast<f32>(atomicLoad(&atomic_values.peak_velocity));
+    let max_flow_thickness = bitcast<f32>(atomicLoad(&atomic_values[member].peak_flow_thickness));
+    sim_info[member].timestep = sim_info[member].timestep + 1u;
+    sim_info[member].max_velocity = bitcast<f32>(atomicLoad(&atomic_values[member].peak_velocity));
     // MPM case
-    var expected_max_velocity = bitcast<f32>(atomicLoad(&atomic_values.expected_max_velocity));
+    var expected_max_velocity = bitcast<f32>(atomicLoad(&atomic_values[member].expected_max_velocity));
     // Particle case: no grid shader tracks the CFL speed of the sliding block,
     // so its run maximum is kept here
     if sim_settings.model_type == 3u || expected_max_velocity < 1e-6 {
-        expected_max_velocity = max(expected_max_velocity, sim_info.max_velocity + sqrt(g * max_flow_thickness));
-        atomicStore(&atomic_values.expected_max_velocity, bitcast<u32>(expected_max_velocity));
+        expected_max_velocity = max(expected_max_velocity, sim_info[member].max_velocity + sqrt(g * max_flow_thickness));
+        atomicStore(&atomic_values[member].expected_max_velocity, bitcast<u32>(expected_max_velocity));
     }
     let expected_dt = sim_settings.cfl * sim_settings.cell_size / expected_max_velocity;
     if !is_finite(expected_dt) {
-        sim_info.dt = 0.05;
+        sim_info[member].dt = 0.05;
     } else {
-        sim_info.dt = expected_dt;
+        sim_info[member].dt = expected_dt;
     }
     // End exactly at max_time; within two steps of it, split the rest in
     // halves so the final step is not a tiny remainder.
     if max_time_enabled() {
-        let remaining = sim_settings.max_time - sim_info.elapsed_time;
-        if remaining <= sim_info.dt {
-            sim_info.dt = remaining;
-        } else if remaining < 2.0 * sim_info.dt {
-            sim_info.dt = 0.5 * remaining;
+        let remaining = sim_settings.max_time - sim_info[member].elapsed_time;
+        if remaining <= sim_info[member].dt {
+            sim_info[member].dt = remaining;
+        } else if remaining < 2.0 * sim_info[member].dt {
+            sim_info[member].dt = 0.5 * remaining;
         }
     }
     // The CFL speed follows the current flow instead of the run's all-time
     // maximum, so dt grows again once the flow slows down.
     if grid_flow_model {
-        atomicStore(&atomic_values.expected_max_velocity, 0u);
+        atomicStore(&atomic_values[member].expected_max_velocity, 0u);
     }
-    sim_info.max_flow_thickness = max_flow_thickness;
+    sim_info[member].max_flow_thickness = max_flow_thickness;
 }
 
 // END advance_sim_info.wgsl
@@ -292,10 +325,17 @@ fn is_finite(x: f32) -> bool {
 // BEGIN active_tile_index.wgsl
 // Active tiles: the grid passes of the DAMPM global model run only on the
 // WG_SIZE_2D x WG_SIZE_2D tiles that hold particles
-// (or held them in the last step), one workgroup per entry of active_tiles,
-// dispatched indirectly with the tile count that active_tiles.wgsl builds.
-// Pure library module: the importing shader declares active_tiles and imports
-// constants.wgsl and sim_settings.wgsl.
+// (or held them in the last step), one workgroup per entry of a member's
+// tile list, dispatched indirectly with the counts that active_tiles.wgsl
+// builds. The ActiveTiles buffer holds the indirect dispatch arguments in its
+// first ACTIVE_TILE_LISTS words (x = the largest tile count of the ensemble
+// members, y = 1, z = the number of members), then one list per member: its
+// tile count followed by number_of_tiles() slots for its tiles.
+// Pure library module: the importing shader imports constants.wgsl,
+// sim_settings.wgsl and sim_info.wgsl (member).
+
+// words of the indirect dispatch arguments ahead of the tile lists
+const ACTIVE_TILE_LISTS: u32 = 3u;
 
 // tiles per grid row
 fn active_tiles_per_row() -> u32 {
@@ -314,10 +354,10 @@ fn tile_coordinates(tile: u32) -> vec2u {
     return vec2u(tile % per_row, tile / per_row);
 }
 
-// grid cell of invocation `local` in the workgroup of active tile entry
-// `workgroup`; cells beyond the grid edge belong to partial edge tiles
-fn active_tile_cell(workgroup: u32, local: vec2u) -> vec2u {
-    return tile_coordinates(active_tiles[workgroup]) * WG_SIZE_2D + local;
+// word of this invocation's member's tile count in ActiveTiles; its tiles
+// follow it
+fn active_tile_list() -> u32 {
+    return ACTIVE_TILE_LISTS + member * (number_of_tiles() + 1u);
 }
 
 // END active_tile_index.wgsl
@@ -409,6 +449,8 @@ struct SimSettings {
     k_epsilon_contact_production: f32,
     // simulated time (s) at which the run ends; 0 disables it
     max_time: f32,
+    // seed of the random particle positions (SimSettings::particle_seed)
+    particle_seed: u32,
 };
 
 @group(0) @binding(0) var<uniform> sim_settings: SimSettings;
@@ -472,6 +514,14 @@ fn no_new_cells_enabled() -> bool {
 // BEGIN sim_info.wgsl
 // Simulation state shared between the passes: the SimInfo buffer with its
 // status flags and the atomic accumulators. Must mirror the Rust layouts.
+// Both buffers hold one entry per ensemble member (ensemble.wgsl), bound as
+// array<SimInfo> and array<AtomicValues> and read at [member].
+
+// Ensemble member of this invocation: the entry points of the ensemble passes
+// set it from the workgroup z coordinate before anything else; every other
+// pass works on member 0. A private variable counts as non-uniform, so no
+// branch ahead of a barrier may depend on it.
+var<private> member: u32 = 0u;
 
 struct SimInfo {
     timestep: u32,
@@ -498,7 +548,10 @@ struct SimInfo {
     // (SimSettings::no_new_cells_window), which also sizes the buffer:
     // travel / cfl on the GPU may round the other way on a tie
     no_new_cells_window: u32,
-    _pad1: u32,
+    // particles per ensemble member: member k's particles start at
+    // k * particle_stride in every particle buffer (ensemble.wgsl); set by the
+    // CPU, equal in all members
+    particle_stride: u32,
 };
 
 const SIM_INFO_OUT_OF_BOUNDS: u32 = 1u << 0u;
@@ -545,3 +598,106 @@ struct AtomicValues {
 };
 
 // END sim_info.wgsl
+// import grid_index.wgsl;
+// BEGIN grid_index.wgsl
+// Conversions between world positions, cells, uv coordinates and flat grid
+// indices. Needs sim_settings.
+
+fn cell_to_uv(cell: vec2u) -> vec2f {
+    return (vec2f(cell) + 0.5) / vec2f(sim_settings.grid_shape);
+}
+
+fn position_to_cell(position: vec2f) -> vec2u {
+    return vec2u(
+        floor(position.xy / sim_settings.cell_size)
+    );
+}
+
+fn cell_center_xy(cell: vec2u) -> vec2f {
+    return (vec2f(cell) + 0.5) * sim_settings.cell_size;
+}
+
+fn position_to_uv(position: vec2f) -> vec2f {
+    return (position.xy) / (vec2f(sim_settings.world_size)); // add some padding to ensure particles outside the world bounds are still captured in the simulation info
+}
+
+fn position_to_idx(position: vec2f) -> u32 {
+    let uv = position_to_uv(position);
+    return uv_to_idx(uv);
+}
+
+fn uv_to_cell(uv: vec2f) -> vec2u {
+    let epsilon = 1e-5f; // A tiny offset to counteract negative rounding bias
+    let scaled_uv = uv * vec2f(sim_settings.grid_shape) + epsilon;
+    let max_bound = vec2f(sim_settings.grid_shape - 1u);
+
+    return vec2u(clamp(scaled_uv, vec2f(0.0), max_bound));
+}
+
+fn uv_to_idx(uv: vec2f) -> u32 {
+    let cell = uv_to_cell(uv);
+    // return cell.x * sim_settings.grid_shape.y + cell.y;
+    return (cell.y % sim_settings.grid_shape.y * sim_settings.grid_shape.x +
+              (cell.x % sim_settings.grid_shape.x));
+}
+
+fn x_y_to_idx(x: u32, y: u32) -> u32 {
+    return y * sim_settings.grid_shape.x + x;
+}
+
+fn xy_to_idx(xy: vec2<u32>) -> u32 {
+    return xy.y * sim_settings.grid_shape.x + xy.x;
+}
+
+fn idx_to_xy(idx: u32) -> vec2<u32> {
+    let x = idx % sim_settings.grid_shape.x;
+    let y = idx / sim_settings.grid_shape.x;
+    return vec2u(x, y);
+}
+
+// END grid_index.wgsl
+// import ensemble.wgsl;
+// BEGIN ensemble.wgsl
+// Ensemble members: K runs of the DAMPM global model share the DEM, its
+// textures and the seeded release, and are integrated in the same dispatches
+// with the member index in the workgroup z coordinate (see
+// ComputeOrchestrator::set_ensemble). Every per-run buffer holds one slice per
+// member, member-major: node buffers grid_shape.x * grid_shape.y nodes,
+// particle buffers SimInfo.particle_stride particles, SimInfo and
+// AtomicValues one entry each. A single run is an ensemble of one.
+// Pure library module: the importing shader declares sim_info and imports
+// sim_settings.wgsl, sim_info.wgsl (member) and grid_index.wgsl.
+
+// nodes of one member's grid
+fn nodes_per_member() -> u32 {
+    return sim_settings.grid_shape.x * sim_settings.grid_shape.y;
+}
+
+// index of node xy of this invocation's member in a node buffer
+fn node_index(xy: vec2u) -> u32 {
+    return member * nodes_per_member() + xy_to_idx(xy);
+}
+
+// index of node (x, y) of this invocation's member in a node buffer
+fn node_index_xy(x: u32, y: u32) -> u32 {
+    return member * nodes_per_member() + x_y_to_idx(x, y);
+}
+
+// index of particle `local` of this invocation's member in a particle buffer
+fn particle_index(local: u32) -> u32 {
+    return member * sim_info[member].particle_stride + local;
+}
+
+// whether this invocation's member has stopped: its passes leave its grid,
+// particles and records as they are
+fn member_stopped() -> bool {
+    return (sim_info[member].flags & SIM_INFO_STOPPED) != 0u;
+}
+
+// index of slot `slot` of this invocation's member in the no-new-cells
+// rolling window: no_new_cells_window step slots and the running sum per member
+fn new_cells_slot(slot: u32) -> u32 {
+    return member * (sim_info[member].no_new_cells_window + 1u) + slot;
+}
+
+// END ensemble.wgsl

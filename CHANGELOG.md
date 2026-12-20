@@ -4,6 +4,51 @@ All notable changes to this project might be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Ensembles (DAMPM global model): `set_ensemble(friction_coefficient=[...], drag_coefficient=[...])`
+  runs K members with their own mu and xi on one DEM, in the same GPU dispatches, with the member
+  index as the workgroup z coordinate. Each member has its own grid, particles, time step, stop
+  criteria and center-of-mass travel, and ends as the single run with its parameters would, bit
+  for bit with integer atomics. Read a member's results with `sim.member(k)` (`sim_info`,
+  `peak_*`, `particles_*`, `evaluate`, `run_summary`, `save`) or all members with
+  `ensemble_sim_info` and `ensemble_peak_*` as (K, height, width) arrays; the single-run getters
+  raise for K > 1. Not available with entrainment, the forest model, the weak-form pressure, the
+  biggest-blob center of mass or `enable_timestep_data`. See
+  [docs/model_conventions.md](docs/model_conventions.md#ensembles).
+- `particle_seed` setting (CLI `--particle-seed`, default 42): seed of the random particle
+  positions in the release cells, until now fixed to 42 in the seeding shader. The default gives
+  the same particles, results and result hashes as before. Changing it seeds the particles again
+  on `restore_initial_state`. `verification/run_placement_noise_test.py` runs avaWog with ten
+  seeds to measure the run-to-run noise of the particle placement.
+- Voellmy verification test (`verification/run_voellmy_test.py`, also `voellmy` in
+  `run_all_tests.py`): a slab of uniform thickness slides down a 30° plane with the pressure term
+  off, and the speed and travel of its core are compared with the block solution
+  u(t) = u_inf tanh(A t / u_inf). It runs three combinations of xi and h (two with the same xi h)
+  and a CFL sweep. At CFL 0.8 the core is 2.6 to 4.8 % slower at 15 s, because the friction step
+  evaluates the drag at the predictor speed, which settles near u_inf - dt g sin(theta). The
+  error falls to 0.3 % at CFL 0.2.
+- `verification/run_cfl_convergence_test.py` uses CFL 0.2 as reference (was 0.05) and lists the
+  runs at CFL 0.1 and 0.05 below it (`--finer-cfl`), since the results drift rather than converge
+  for smaller steps. The table and CSV gain the size of the affected area.
+
+### Changed
+- `validation/brienz_benchmark2.py` runs its parameter grid as ensembles (`--ensemble-size`,
+  default 250) instead of DEM copies side by side; `--batch-size` and `--gutter` are gone.
+  `runs.csv` has one row per run with its own time steps, flags and DEM-edge stop, the travel
+  length with `--center-of-mass`, and `--check-sequential N` reruns N members alone and checks
+  that their peak fields match.
+- The tiled grid physics and the grid-to-particle pass that marks the tiles bind 16 storage
+  buffers (one more, for the per-member friction parameters). GPUs that allow only 15 per stage
+  run these passes on the whole grid.
+
+### Fixed
+- The no-new-cells stop criterion counted the newly reached cells with a non-atomic
+  read-modify-write in the grid physics shaders, so concurrent increments were lost. When the
+  count in the window was near the threshold of 4, runs stopped one step early at random, and
+  repeated runs on the integer grid did not always match (e.g. calibration avalanche 16894: 5 of 40
+  runs stopped at step 823 instead of 824). The count now uses `atomicAdd`. Results of runs that
+  ended through this criterion can change by the extra steps.
+
 ## [0.4.3] - 2026-12-13
 
 ### Added
@@ -107,6 +152,18 @@ All notable changes to this project might be documented in this file.
   (25) as tiles of one grid, separated by gutters of missing DEM data and with their own mu and xi
   from the friction map, which shares the fixed per-step GPU overhead between them. `--sequential`
   keeps one run at a time.
+- `validation/brienz_benchmark2.py` reports the setup, simulate and write time of the ensembles
+  and saves into the zarr store by default, with ensembles too: each member is queued with
+  `member(k).save_in_background` while the next ensemble runs. `--npy` writes the uncompressed .npy
+  files instead (`--zarr` is gone; `--check-sequential` needs `--npy`). After the timed attempts it
+  saves `ensemble.png`, the share of runs reaching `--thickness-threshold` (0.1 m) and
+  `--velocity-threshold` (1 m/s) per cell (`--no-plot` skips it).
+- Ensemble heatmaps in the Python module: `avalanchers.ensemble_exceedance(scenario,
+  thickness_threshold=0.1, velocity_threshold=1.0, runs=None, label=None)` gives per cell the
+  share of the runs of a stored scenario whose peak flow thickness and velocity reach the
+  thresholds (read 64 runs at a time); `avalanchers.plot_ensemble(scenario, ...)` draws both as
+  heatmaps over the hillshaded DEM with the release area and outline, and
+  `avalanchers.plot_exceedance(x, y, dem, shares, ...)` draws shares computed elsewhere.
 - `max_time` setting (CLI `--max-time`): the simulated time in s at which a run ends, with stop
   flag `MAX_TIME` (1 << 26). The last time step is shortened to land on it (within two steps of the
   end the rest is split in halves, so the final step is never a tiny remainder), so a run ends at
@@ -138,6 +195,37 @@ All notable changes to this project might be documented in this file.
     `advance_sim_info.wgsl`.
   - The grid reset clears the grid forces only for MPMDAC and the weak pressure pass, which alone
     deposit them (`SIM_FLAG_WEAK_PRESSURE` in `sim_settings.wgsl`); -30 % reset time.
+- Cheaper saves for ensembles: the simulation caches the release areas with their scenario hash
+  and the DEM copy for the store, and a save shares them with the background writer (`Arc` in
+  `RunToSave` and `GatheredSave`) instead of reading back, hashing and copying them each time.
+  `restore_initial_state` keeps the cached release areas, and a changed release thickness
+  replaces them with the rescaled values. The DEM hash that names the site is computed once per
+  DEM instead of on every save.
+- A background save no longer reads the results back before it returns: it queues GPU copies of
+  the peak fields, the center-of-mass record and the particle masses into staging buffers
+  (`ComputeOrchestrator::stage_buffers`, `StagedBuffers`), and the writer thread waits for the
+  copies and makes the record (`RunData::Deferred` in `RunToSave`). The copies run before anything
+  submitted later, so the next run can start at once. Results already fetched are used as they
+  are. A background save of an ensemble member stages only the member's slices, its run info
+  included (`ComputeOrchestrator::stage_member_buffers`). A save call of Benchmark 2 takes 0.2 instead of 26 ms, and the batched zarr write phase
+  0.1 s instead of 0.5 s for the `.npy` output, at 1/13 of the size.
+- Ensembles are saved in one go: `PySimulation.save_ensemble(path, labels=None)` and
+  `save_ensemble_in_background` (Rust `Simulation::save_ensemble_labeled[_in_background]`) store
+  every member as a run of its scenario with its friction parameters, with consecutive run ids in
+  member order (`result["runs"]`), and either all members or none. The results of all members are
+  staged in one GPU submission (`ComputeOrchestrator::stage_member_buffers` takes a member range,
+  `StagedBuffers::read_slice`), and `Output::add_runs` writes the runs as one save: the scenario is
+  opened, its `run_values` rows written and `number_of_runs` committed once, and the chunks of the
+  runs are compressed side by side on the rayon threads (`add_run` is a batch of one). Benchmark 2
+  with ensembles of 1000: write phase 1.5 s instead of 5.8 s for a `member(k).save_in_background`
+  per member (npy: 0.8 s); with ensembles of 250 the write overlaps the next ensemble and zarr
+  ends before npy (9.7 s against 10.1 s). The float16 conversion of the peak fields uses the
+  CPU's float16 instructions (8x faster).
+- Result stores are compressed with zstd level 1 instead of 3 (blosc, byte shuffle): about 3x
+  faster to compress for 2-3 % more bytes, and compression is most of the CPU time of a save.
+  Benchmark 2 with ensembles of 1000: write phase 1.0 s instead of 1.5 s, the store 40 instead of
+  39 MB. The level is part of an array's metadata, so scenarios created before keep level 3
+  for the runs added to them; all stores stay readable.
 - The live viewer drapes orthophotos up to 8192 px per side instead of 4096 (or the GPU's texture
   limit, if lower), so DEMs up to about 2 km across get native SWISSIMAGE / basemap.at resolution.
   It keeps two orthophotos in memory instead of four, so the cache holds at most 512 MB of RGBA
@@ -187,6 +275,17 @@ All notable changes to this project might be documented in this file.
   opening and locking a file per save on network filesystems.
 
 ### Fixed
+- Sliding-block particles that reach missing DEM data are stopped with `out_of_dem_data` again on
+  NVIDIA GPUs, where the crown line detection run found no particle entering the outline
+  ("No particle of the crown line detection run reached the outline"). The NVIDIA compiler drops
+  NaN checks of computed values: the check of the normalized normal and the `is_finite` check of
+  the curvature in `arc_step` never fired, and the particles went on with NaN friction and
+  positions and were flagged `is_nan`. `compute_particles.wgsl` now checks the sampled normal
+  and curvature, as the terrain-following G2P does (lavapipe, used in CI, kept the NaN checks).
+- Tests: `test_curvilinear_diagnostic_avawog` and `test_trajectory` read the avaWog data from a
+  path relative to the crate instead of `C:/git/avalanchers`. The Python active tiles test
+  compares bit for bit only on the integer-atomic grid and within the tolerance of the Rust test
+  with float atomics; the Python float-atomic determinism test leaves out MPMDAC like the Rust one.
 - Repeated runs of every model on the integer-atomic grid give identical results again
   (`tests/determinism.rs`), which changes results slightly (benchmark 2: mean peak thickness
   difference 0.0016 m, reached cells -0.003 %):

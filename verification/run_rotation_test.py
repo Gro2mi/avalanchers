@@ -76,7 +76,8 @@ ROTATION_TEST_CFG = {
     "resample_distance_cells": 3.0,  # path resampling [cells]
     "cross_section_step_cells": 1.0,  # sampling step across the path [cells]
     "cross_section_half_width_cells": 40.0,  # half width of the sections [cells]
-    "peak_flow_thickness_threshold": 0.1,
+    "peak_flow_thickness_threshold": 0.25,
+    "peak_velocity_threshold": 1.0,
 }
 
 # SimInfo flag bit (must match crates/compute_core/src/shaders/utils.wgsl)
@@ -317,8 +318,8 @@ def main():
             ),
         }
         masks[angle] = (
-            back[angle]["pft"] > ROTATION_TEST_CFG["peak_flow_thickness_threshold"]
-        )
+            back[angle]["pft"] >= ROTATION_TEST_CFG["peak_flow_thickness_threshold"]
+        ) & (back[angle]["pfv"] >= ROTATION_TEST_CFG["peak_velocity_threshold"])
         if angle == rotations[0]:
             ref_mask = masks[angle]
     for row in results:

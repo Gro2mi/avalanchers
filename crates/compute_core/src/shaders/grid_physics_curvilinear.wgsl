@@ -3,11 +3,11 @@
 @group(0) @binding(2) var terrain_geometry_texture: texture_2d<f32>;
 @group(0) @binding(3) var curvature_texture: texture_2d<f32>;
 @group(0) @binding(4) var<storage, read_write> peak_flow_thickness: array<f32>;
-@group(0) @binding(5) var<storage, read_write> atomic_values: AtomicValues;
+@group(0) @binding(5) var<storage, read_write> atomic_values: array<AtomicValues>;
 @group(0) @binding(6) var<storage> grid_momentum_atomic: array<i32>; // no_atomic_float
 // atomic_float @group(0) @binding(6) var<storage> grid_momentum_atomic: array<f32>; // Combined u, v
-@group(0) @binding(7) var<storage, read_write> new_cells_rolling_window: array<u32>;
-@group(0) @binding(8) var<storage, read_write> sim_info: SimInfo;
+@group(0) @binding(7) var<storage, read_write> new_cells_rolling_window: array<atomic<u32>>; // atomic: many cells count into one slot per step
+@group(0) @binding(8) var<storage, read_write> sim_info: array<SimInfo>;
 @group(0) @binding(9) var<storage, read_write> grid_velocity: array<vec2f>;
 @group(0) @binding(10) var<storage, read_write> grid_peak_velocity: array<f32>;
 
@@ -27,7 +27,7 @@ fn grid_physics_curvilinear(@builtin(global_invocation_id) id: vec3u) {
     if id.x < 1 || id.x >= (sim_settings.grid_shape.x - 1) || id.y < 1 || id.y >= (sim_settings.grid_shape.y - 1) {
         return;
     }
-    if (sim_info.flags & SIM_INFO_STOPPED) != 0u {
+    if (sim_info[member].flags & SIM_INFO_STOPPED) != 0u {
         return;
     }
 
@@ -91,13 +91,13 @@ fn grid_physics_curvilinear(@builtin(global_invocation_id) id: vec3u) {
     if current_peak_flow_thickness < h {
         // only if previously cell was empty, we count it as a new cell for diagnostics
         if no_new_cells_enabled() && current_peak_flow_thickness < 1e-5 {
-            new_cells_rolling_window[sim_info.timestep % sim_info.no_new_cells_window] = new_cells_rolling_window[sim_info.timestep % sim_info.no_new_cells_window] + 1u; // update new cell count for diagnostics
+            atomicAdd(&new_cells_rolling_window[sim_info[member].timestep % sim_info[member].no_new_cells_window], 1u); // update new cell count for diagnostics
         }
         peak_flow_thickness[idx] = h;
     }
-    if bitcast<u32>(h) > atomicLoad(&atomic_values.peak_flow_thickness) {
+    if bitcast<u32>(h) > atomicLoad(&atomic_values[member].peak_flow_thickness) {
         if !is_nan(h) {
-            atomicMax(&atomic_values.peak_flow_thickness, bitcast<u32>(h));
+            atomicMax(&atomic_values[member].peak_flow_thickness, bitcast<u32>(h));
         }
     }
 
@@ -134,8 +134,8 @@ fn grid_physics_curvilinear(@builtin(global_invocation_id) id: vec3u) {
 
     // 1. Calculate velocity update from gravity alone first
     // var proposed_u = u + sim_info.dt * g  * sin(degrees(34f));//g_x;
-    var proposed_u = u + sim_info.dt * (gravity_acceleration.x + curvature_acceleration.x - hydrostatic_pressure_acceleration.x);
-    var proposed_v = v + sim_info.dt * (gravity_acceleration.y + curvature_acceleration.y - hydrostatic_pressure_acceleration.y);
+    var proposed_u = u + sim_info[member].dt * (gravity_acceleration.x + curvature_acceleration.x - hydrostatic_pressure_acceleration.x);
+    var proposed_v = v + sim_info[member].dt * (gravity_acceleration.y + curvature_acceleration.y - hydrostatic_pressure_acceleration.y);
     var proposed_V_mag = surface_speed(slope, vec2f(proposed_u, proposed_v));
 
     let g_eff = g_normal;
@@ -155,12 +155,12 @@ fn grid_physics_curvilinear(@builtin(global_invocation_id) id: vec3u) {
     let friction_acceleration = basal_friction_acceleration(g_eff * wall_load_factor, sim_settings.snow_density, friction_speed, h, sim_settings.friction_model, settings_friction_parameters());
 
     // If friction would reverse or completely zero out the momentum this step
-    if (friction_acceleration * sim_info.dt) >= proposed_V_mag {
+    if (friction_acceleration * sim_info[member].dt) >= proposed_V_mag {
         u = 0.0;
         v = 0.0;
     } else {
         // Apply friction cleanly as a scaling factor
-        let friction_scale = 1.0 - (friction_acceleration * sim_info.dt / proposed_V_mag);
+        let friction_scale = 1.0 - (friction_acceleration * sim_info[member].dt / proposed_V_mag);
         u = proposed_u * friction_scale;
         v = proposed_v * friction_scale;
     }
@@ -170,8 +170,8 @@ fn grid_physics_curvilinear(@builtin(global_invocation_id) id: vec3u) {
     grid_velocity[idx] = vec2f(u, v);
 
     let v_mag = surface_speed(slope, vec2f(u, v));
-    if !is_nan(v_mag) && h > 1e-3 && bitcast<u32>(v_mag) > atomicLoad(&atomic_values.peak_velocity) {
-        atomicMax(&atomic_values.peak_velocity, bitcast<u32>(v_mag));
+    if !is_nan(v_mag) && h > 1e-3 && bitcast<u32>(v_mag) > atomicLoad(&atomic_values[member].peak_velocity) {
+        atomicMax(&atomic_values[member].peak_velocity, bitcast<u32>(v_mag));
     }
     if !is_nan(v_mag) && h > 1e-3 {
         grid_peak_velocity[idx] = max(grid_peak_velocity[idx], v_mag);
@@ -180,9 +180,9 @@ fn grid_physics_curvilinear(@builtin(global_invocation_id) id: vec3u) {
         // total momentum in kg m/s as a 64-bit sum of two u32 atomics
         let node_momentum = u32(round(mass * v_mag));
         if node_momentum > 0u {
-            let previous = atomicAdd(&atomic_values.momentum_lo, node_momentum);
+            let previous = atomicAdd(&atomic_values[member].momentum_lo, node_momentum);
             if previous > 0xFFFFFFFFu - node_momentum {
-                atomicAdd(&atomic_values.momentum_hi, 1u);
+                atomicAdd(&atomic_values[member].momentum_hi, 1u);
             }
         }
     }
@@ -190,8 +190,8 @@ fn grid_physics_curvilinear(@builtin(global_invocation_id) id: vec3u) {
     // gravity waves travel at sqrt(g cos(theta) h) on the inclined bed;
     // cos(theta) = 1 / J
     let expected_cell_velocity = v_mag + sqrt(g * h / J);
-    if !is_nan(expected_cell_velocity) && h > 1e-3 && bitcast<u32>(expected_cell_velocity) > atomicLoad(&atomic_values.expected_max_velocity) {
-        atomicMax(&atomic_values.expected_max_velocity, bitcast<u32>(expected_cell_velocity));
+    if !is_nan(expected_cell_velocity) && h > 1e-3 && bitcast<u32>(expected_cell_velocity) > atomicLoad(&atomic_values[member].expected_max_velocity) {
+        atomicMax(&atomic_values[member].expected_max_velocity, bitcast<u32>(expected_cell_velocity));
     }
     // if !is_nan(V_mag) {
     //     grid_peak_velocity[idx] = max(grid_peak_velocity[idx], V_mag);
@@ -239,8 +239,8 @@ fn minmod(a: f32, b: f32) -> f32 {
 // physics of the depth-averaged models.
 // Pure library module: it is textually imported and relies on the importing
 // module providing grid_mass_atomic, grid_momentum_atomic, sim_settings.wgsl,
-// grid_index.wgsl (x_y_to_idx) and quantization.wgsl (inv_mass_factor(),
-// inv_momentum_factor()).
+// grid_index.wgsl and ensemble.wgsl (node_index_xy) and quantization.wgsl
+// (inv_mass_factor(), inv_momentum_factor()).
 
 struct EarthPressure {
     // pressure gradient weighted with k_x along the fall line, k_y across it
@@ -271,7 +271,7 @@ fn earth_pressure(xy: vec2u, slope: vec2f, q: vec2f, grad_h: vec2f) -> EarthPres
 // z = 1 when the node holds mass, 0 when it holds none (on the integer grid:
 // below the p2g mass quantum, where q is meaningless).
 fn node_velocity(x: u32, y: u32) -> vec3f {
-    let idx = x_y_to_idx(x, y);
+    let idx = node_index_xy(x, y);
     let mass = f32(grid_mass_atomic[idx]) * inv_mass_factor(); // no_atomic_float
     // atomic_float let mass = grid_mass_atomic[idx];
     let node_is_empty = mass < min_node_mass(); // no_atomic_float
@@ -471,10 +471,15 @@ fn settings_friction_parameters() -> FrictionParameters {
 // The friction map value of a cell (x = mu, y = xi) where it is set, the
 // settings elsewhere: a NaN channel falls back to its setting.
 fn friction_parameters_from_map(map_value: vec2f) -> FrictionParameters {
-    let settings = settings_friction_parameters();
+    return friction_parameters_or(map_value, settings_friction_parameters());
+}
+
+// `value` (x = mu, y = xi) where it is set, `fallback` elsewhere: a NaN
+// channel falls back to the channel of `fallback`.
+fn friction_parameters_or(value: vec2f, fallback: FrictionParameters) -> FrictionParameters {
     return FrictionParameters(
-        select(map_value.x, settings.friction_coefficient, is_nan(map_value.x)),
-        select(map_value.y, settings.drag_coefficient, is_nan(map_value.y)),
+        select(value.x, fallback.friction_coefficient, is_nan(value.x)),
+        select(value.y, fallback.drag_coefficient, is_nan(value.y)),
     );
 }
 
@@ -630,6 +635,8 @@ struct SimSettings {
     k_epsilon_contact_production: f32,
     // simulated time (s) at which the run ends; 0 disables it
     max_time: f32,
+    // seed of the random particle positions (SimSettings::particle_seed)
+    particle_seed: u32,
 };
 
 @group(0) @binding(0) var<uniform> sim_settings: SimSettings;
@@ -693,6 +700,14 @@ fn no_new_cells_enabled() -> bool {
 // BEGIN sim_info.wgsl
 // Simulation state shared between the passes: the SimInfo buffer with its
 // status flags and the atomic accumulators. Must mirror the Rust layouts.
+// Both buffers hold one entry per ensemble member (ensemble.wgsl), bound as
+// array<SimInfo> and array<AtomicValues> and read at [member].
+
+// Ensemble member of this invocation: the entry points of the ensemble passes
+// set it from the workgroup z coordinate before anything else; every other
+// pass works on member 0. A private variable counts as non-uniform, so no
+// branch ahead of a barrier may depend on it.
+var<private> member: u32 = 0u;
 
 struct SimInfo {
     timestep: u32,
@@ -719,7 +734,10 @@ struct SimInfo {
     // (SimSettings::no_new_cells_window), which also sizes the buffer:
     // travel / cfl on the GPU may round the other way on a tie
     no_new_cells_window: u32,
-    _pad1: u32,
+    // particles per ensemble member: member k's particles start at
+    // k * particle_stride in every particle buffer (ensemble.wgsl); set by the
+    // CPU, equal in all members
+    particle_stride: u32,
 };
 
 const SIM_INFO_OUT_OF_BOUNDS: u32 = 1u << 0u;
@@ -896,10 +914,10 @@ fn reference_node_mass() -> f32 {
 }
 // largest node mass (kg) and momentum component (kg m/s) the integers hold
 fn max_node_mass() -> f32 {
-    return sim_info.mass_scale * reference_node_mass();
+    return sim_info[member].mass_scale * reference_node_mass();
 }
 fn max_node_momentum() -> f32 {
-    return sim_info.momentum_scale * reference_node_mass() * MAX_FLOW_VELOCITY;
+    return sim_info[member].momentum_scale * reference_node_mass() * MAX_FLOW_VELOCITY;
 }
 // integer units per kg
 fn mass_factor() -> f32 {
@@ -910,7 +928,7 @@ fn inv_mass_factor() -> f32 {
 }
 // kg per unit of the last step's grid mass (MPMDAC's grid_mass_previous)
 fn previous_inv_mass_factor() -> f32 {
-    return sim_info.previous_mass_scale * reference_node_mass() / QUANTIZATION_U32_RANGE;
+    return sim_info[member].previous_mass_scale * reference_node_mass() / QUANTIZATION_U32_RANGE;
 }
 // integer units per kg m/s
 fn momentum_factor() -> f32 {
@@ -949,14 +967,59 @@ fn record_quantization_fill(mass_units: u32, momentum_units: vec3<i32>) {
     if mass_units == 0u && all(momentum_units == vec3i(0)) {
         return;
     }
-    if mass_units > atomicLoad(&atomic_values.max_mass_units) {
-        atomicMax(&atomic_values.max_mass_units, mass_units);
+    if mass_units > atomicLoad(&atomic_values[member].max_mass_units) {
+        atomicMax(&atomic_values[member].max_mass_units, mass_units);
     }
     // i32 -> u32 keeps the bits, so abs(i32 min) still reads as 2^31
     let momentum = u32(max(max(abs(momentum_units.x), abs(momentum_units.y)), abs(momentum_units.z)));
-    if momentum > atomicLoad(&atomic_values.max_momentum_units) {
-        atomicMax(&atomic_values.max_momentum_units, momentum);
+    if momentum > atomicLoad(&atomic_values[member].max_momentum_units) {
+        atomicMax(&atomic_values[member].max_momentum_units, momentum);
     }
 }
 
 // END quantization_fill.wgsl
+// import ensemble.wgsl;
+// BEGIN ensemble.wgsl
+// Ensemble members: K runs of the DAMPM global model share the DEM, its
+// textures and the seeded release, and are integrated in the same dispatches
+// with the member index in the workgroup z coordinate (see
+// ComputeOrchestrator::set_ensemble). Every per-run buffer holds one slice per
+// member, member-major: node buffers grid_shape.x * grid_shape.y nodes,
+// particle buffers SimInfo.particle_stride particles, SimInfo and
+// AtomicValues one entry each. A single run is an ensemble of one.
+// Pure library module: the importing shader declares sim_info and imports
+// sim_settings.wgsl, sim_info.wgsl (member) and grid_index.wgsl.
+
+// nodes of one member's grid
+fn nodes_per_member() -> u32 {
+    return sim_settings.grid_shape.x * sim_settings.grid_shape.y;
+}
+
+// index of node xy of this invocation's member in a node buffer
+fn node_index(xy: vec2u) -> u32 {
+    return member * nodes_per_member() + xy_to_idx(xy);
+}
+
+// index of node (x, y) of this invocation's member in a node buffer
+fn node_index_xy(x: u32, y: u32) -> u32 {
+    return member * nodes_per_member() + x_y_to_idx(x, y);
+}
+
+// index of particle `local` of this invocation's member in a particle buffer
+fn particle_index(local: u32) -> u32 {
+    return member * sim_info[member].particle_stride + local;
+}
+
+// whether this invocation's member has stopped: its passes leave its grid,
+// particles and records as they are
+fn member_stopped() -> bool {
+    return (sim_info[member].flags & SIM_INFO_STOPPED) != 0u;
+}
+
+// index of slot `slot` of this invocation's member in the no-new-cells
+// rolling window: no_new_cells_window step slots and the running sum per member
+fn new_cells_slot(slot: u32) -> u32 {
+    return member * (sim_info[member].no_new_cells_window + 1u) + slot;
+}
+
+// END ensemble.wgsl

@@ -1,7 +1,10 @@
 // Counting sort of particle indices by 8x8-cell tiles. Only an index
 // permutation is written, so particle buffers and identities stay unchanged.
 // Passes: sort_clear_bins -> sort_count_particles -> sort_scan_bins -> sort_scatter_particles.
-@group(0) @binding(1) var<storage, read_write> sim_info: SimInfo;
+// Every ensemble member (workgroup z) sorts its own particles into its own
+// bins and its own segment of sorted_particle_index, which holds global
+// particle indices (ensemble.wgsl).
+@group(0) @binding(1) var<storage, read_write> sim_info: array<SimInfo>;
 @group(0) @binding(2) var<storage> particles_position: array<vec2<f32>>;
 @group(0) @binding(3) var<storage, read_write> sort_bins: array<atomic<u32>>;
 @group(0) @binding(4) var<storage, read_write> particle_bin_rank: array<u32>;
@@ -19,6 +22,11 @@ fn number_sort_bins() -> u32 {
     return shape.x * shape.y;
 }
 
+// first bin of this invocation's member in sort_bins
+fn member_sort_bins() -> u32 {
+    return member * number_sort_bins();
+}
+
 fn particle_sort_bin(p_idx: u32) -> u32 {
     let position = particles_position[p_idx];
     // NaN or out-of-grid positions (terminally stopped particles) go to a valid bin
@@ -28,38 +36,44 @@ fn particle_sort_bin(p_idx: u32) -> u32 {
         cell = vec2u(clamp(floor(position / sim_settings.cell_size), vec2f(0.0), max_cell));
     }
     let tile = cell / SORT_TILE;
-    return tile.y * sort_bins_shape().x + tile.x;
+    return member_sort_bins() + tile.y * sort_bins_shape().x + tile.x;
 }
 
 override WG_SIZE_1D: u32 = 1u;
 
 @compute @workgroup_size(WG_SIZE_1D, 1, 1)
 fn sort_clear_bins(@builtin(global_invocation_id) id: vec3u) {
+    member = id.z;
     if id.x < number_sort_bins() {
-        atomicStore(&sort_bins[id.x], 0u);
+        atomicStore(&sort_bins[member_sort_bins() + id.x], 0u);
     }
 }
 
 @compute @workgroup_size(WG_SIZE_1D, 1, 1)
 fn sort_count_particles(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= sim_info.number_particles {
+    member = id.z;
+    if id.x >= sim_info[member].number_particles || member_stopped() {
         return;
     }
-    particle_bin_rank[id.x] = atomicAdd(&sort_bins[particle_sort_bin(id.x)], 1u);
+    let p_idx = particle_index(id.x);
+    particle_bin_rank[p_idx] = atomicAdd(&sort_bins[particle_sort_bin(p_idx)], 1u);
 }
 
 var<workgroup> scan_sums: array<u32, SCAN_WG_SIZE>;
 
-// exclusive prefix sum of the bin counts in place, in a single workgroup
+// exclusive prefix sum of the bin counts of the member in place, one
+// workgroup per member
 @compute @workgroup_size(SCAN_WG_SIZE, 1, 1)
-fn sort_scan_bins(@builtin(local_invocation_id) lid: vec3u) {
+fn sort_scan_bins(@builtin(local_invocation_id) lid: vec3u, @builtin(workgroup_id) wid: vec3u) {
+    member = wid.z;
+    let first_bin = member_sort_bins();
     let bins = number_sort_bins();
     let chunk = (bins + SCAN_WG_SIZE - 1u) / SCAN_WG_SIZE;
     let start = min(lid.x * chunk, bins);
     let end = min(start + chunk, bins);
     var sum = 0u;
     for (var i = start; i < end; i++) {
-        sum += atomicLoad(&sort_bins[i]);
+        sum += atomicLoad(&sort_bins[first_bin + i]);
     }
     scan_sums[lid.x] = sum;
     workgroupBarrier();
@@ -75,19 +89,21 @@ fn sort_scan_bins(@builtin(local_invocation_id) lid: vec3u) {
     }
     var running = scan_sums[lid.x] - sum;
     for (var i = start; i < end; i++) {
-        let count = atomicLoad(&sort_bins[i]);
-        atomicStore(&sort_bins[i], running);
+        let count = atomicLoad(&sort_bins[first_bin + i]);
+        atomicStore(&sort_bins[first_bin + i], running);
         running += count;
     }
 }
 
 @compute @workgroup_size(WG_SIZE_1D, 1, 1)
 fn sort_scatter_particles(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= sim_info.number_particles {
+    member = id.z;
+    if id.x >= sim_info[member].number_particles || member_stopped() {
         return;
     }
-    let offset = atomicLoad(&sort_bins[particle_sort_bin(id.x)]);
-    sorted_particle_index[offset + particle_bin_rank[id.x]] = id.x;
+    let p_idx = particle_index(id.x);
+    let offset = atomicLoad(&sort_bins[particle_sort_bin(p_idx)]);
+    sorted_particle_index[particle_index(offset + particle_bin_rank[p_idx])] = p_idx;
 }
 
 // import sim_settings.wgsl;
@@ -170,6 +186,8 @@ struct SimSettings {
     k_epsilon_contact_production: f32,
     // simulated time (s) at which the run ends; 0 disables it
     max_time: f32,
+    // seed of the random particle positions (SimSettings::particle_seed)
+    particle_seed: u32,
 };
 
 @group(0) @binding(0) var<uniform> sim_settings: SimSettings;
@@ -233,6 +251,14 @@ fn no_new_cells_enabled() -> bool {
 // BEGIN sim_info.wgsl
 // Simulation state shared between the passes: the SimInfo buffer with its
 // status flags and the atomic accumulators. Must mirror the Rust layouts.
+// Both buffers hold one entry per ensemble member (ensemble.wgsl), bound as
+// array<SimInfo> and array<AtomicValues> and read at [member].
+
+// Ensemble member of this invocation: the entry points of the ensemble passes
+// set it from the workgroup z coordinate before anything else; every other
+// pass works on member 0. A private variable counts as non-uniform, so no
+// branch ahead of a barrier may depend on it.
+var<private> member: u32 = 0u;
 
 struct SimInfo {
     timestep: u32,
@@ -259,7 +285,10 @@ struct SimInfo {
     // (SimSettings::no_new_cells_window), which also sizes the buffer:
     // travel / cfl on the GPU may round the other way on a tie
     no_new_cells_window: u32,
-    _pad1: u32,
+    // particles per ensemble member: member k's particles start at
+    // k * particle_stride in every particle buffer (ensemble.wgsl); set by the
+    // CPU, equal in all members
+    particle_stride: u32,
 };
 
 const SIM_INFO_OUT_OF_BOUNDS: u32 = 1u << 0u;
@@ -306,3 +335,106 @@ struct AtomicValues {
 };
 
 // END sim_info.wgsl
+// import grid_index.wgsl;
+// BEGIN grid_index.wgsl
+// Conversions between world positions, cells, uv coordinates and flat grid
+// indices. Needs sim_settings.
+
+fn cell_to_uv(cell: vec2u) -> vec2f {
+    return (vec2f(cell) + 0.5) / vec2f(sim_settings.grid_shape);
+}
+
+fn position_to_cell(position: vec2f) -> vec2u {
+    return vec2u(
+        floor(position.xy / sim_settings.cell_size)
+    );
+}
+
+fn cell_center_xy(cell: vec2u) -> vec2f {
+    return (vec2f(cell) + 0.5) * sim_settings.cell_size;
+}
+
+fn position_to_uv(position: vec2f) -> vec2f {
+    return (position.xy) / (vec2f(sim_settings.world_size)); // add some padding to ensure particles outside the world bounds are still captured in the simulation info
+}
+
+fn position_to_idx(position: vec2f) -> u32 {
+    let uv = position_to_uv(position);
+    return uv_to_idx(uv);
+}
+
+fn uv_to_cell(uv: vec2f) -> vec2u {
+    let epsilon = 1e-5f; // A tiny offset to counteract negative rounding bias
+    let scaled_uv = uv * vec2f(sim_settings.grid_shape) + epsilon;
+    let max_bound = vec2f(sim_settings.grid_shape - 1u);
+
+    return vec2u(clamp(scaled_uv, vec2f(0.0), max_bound));
+}
+
+fn uv_to_idx(uv: vec2f) -> u32 {
+    let cell = uv_to_cell(uv);
+    // return cell.x * sim_settings.grid_shape.y + cell.y;
+    return (cell.y % sim_settings.grid_shape.y * sim_settings.grid_shape.x +
+              (cell.x % sim_settings.grid_shape.x));
+}
+
+fn x_y_to_idx(x: u32, y: u32) -> u32 {
+    return y * sim_settings.grid_shape.x + x;
+}
+
+fn xy_to_idx(xy: vec2<u32>) -> u32 {
+    return xy.y * sim_settings.grid_shape.x + xy.x;
+}
+
+fn idx_to_xy(idx: u32) -> vec2<u32> {
+    let x = idx % sim_settings.grid_shape.x;
+    let y = idx / sim_settings.grid_shape.x;
+    return vec2u(x, y);
+}
+
+// END grid_index.wgsl
+// import ensemble.wgsl;
+// BEGIN ensemble.wgsl
+// Ensemble members: K runs of the DAMPM global model share the DEM, its
+// textures and the seeded release, and are integrated in the same dispatches
+// with the member index in the workgroup z coordinate (see
+// ComputeOrchestrator::set_ensemble). Every per-run buffer holds one slice per
+// member, member-major: node buffers grid_shape.x * grid_shape.y nodes,
+// particle buffers SimInfo.particle_stride particles, SimInfo and
+// AtomicValues one entry each. A single run is an ensemble of one.
+// Pure library module: the importing shader declares sim_info and imports
+// sim_settings.wgsl, sim_info.wgsl (member) and grid_index.wgsl.
+
+// nodes of one member's grid
+fn nodes_per_member() -> u32 {
+    return sim_settings.grid_shape.x * sim_settings.grid_shape.y;
+}
+
+// index of node xy of this invocation's member in a node buffer
+fn node_index(xy: vec2u) -> u32 {
+    return member * nodes_per_member() + xy_to_idx(xy);
+}
+
+// index of node (x, y) of this invocation's member in a node buffer
+fn node_index_xy(x: u32, y: u32) -> u32 {
+    return member * nodes_per_member() + x_y_to_idx(x, y);
+}
+
+// index of particle `local` of this invocation's member in a particle buffer
+fn particle_index(local: u32) -> u32 {
+    return member * sim_info[member].particle_stride + local;
+}
+
+// whether this invocation's member has stopped: its passes leave its grid,
+// particles and records as they are
+fn member_stopped() -> bool {
+    return (sim_info[member].flags & SIM_INFO_STOPPED) != 0u;
+}
+
+// index of slot `slot` of this invocation's member in the no-new-cells
+// rolling window: no_new_cells_window step slots and the running sum per member
+fn new_cells_slot(slot: u32) -> u32 {
+    return member * (sim_info[member].no_new_cells_window + 1u) + slot;
+}
+
+// END ensemble.wgsl

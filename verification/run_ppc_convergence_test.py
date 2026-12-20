@@ -10,7 +10,7 @@ the reference. Every other run is compared with it by
 
 - the relative L2 error ||f - f_ref||_2 / ||f_ref||_2 of the peak flow
   thickness and the peak velocity fields,
-- the IoU of the affected area (peak flow thickness > 0.1 m), release cells
+- the IoU of the affected area (peak flow thickness >= 0.25 m and peak velocity >= 1 m/s), release cells
   excluded,
 - the center-of-mass travel angle and 3D travel length (along the bed),
 - the avalanche length s (straight horizontal distance between the highest
@@ -73,7 +73,7 @@ SETTINGS = {
 PPC_CFG = {
     "ppc": (1, 2, 4, 8, 16, 32, 64, 128, 256),
     "quick_ppc": (1, 4, 16, 64),
-    "affected_threshold": 0.1,  # m, peak flow thickness of the affected area
+    "affected_threshold": (0.25, 1.0),  # m and m/s, footprint as in the calibration
     "default_ppc": 4,  # thesis default (Table tab:flow-parameters)
     "min_iou_default": 0.9,
     "footprint_ppc": (1, 4, 32),  # outlines drawn next to the reference
@@ -139,10 +139,17 @@ def cell_centres(r):
     return np.meshgrid(x, y)
 
 
+def footprint(r, threshold):
+    """Cells whose peak flow thickness and peak velocity both reach the
+    thresholds (h_th, u_th), as in the calibration footprint."""
+    h_th, u_th = threshold
+    return (r["pft"] >= h_th) & (r["pfv"] >= u_th)
+
+
 def avalanche_length(r, threshold):
     """Straight horizontal distance and angle between the highest and the
     lowest cell of the affected area (release included)."""
-    mask = (r["pft"] > threshold) | r["release"]
+    mask = footprint(r, threshold) | r["release"]
     x, y = cell_centres(r)
     z = np.where(mask, r["dem"], np.nan)
     top, low = np.nanargmax(z), np.nanargmin(z)
@@ -184,7 +191,7 @@ def compare(r, ref, cfg):
         "l2_pft": rel_l2(r["pft"], ref["pft"]),
         "l2_pfv": rel_l2(r["pfv"], ref["pfv"]),
         "iou": iou(
-            (r["pft"] > thr) & ~r["release"], (ref["pft"] > thr) & ~ref["release"]
+            footprint(r, thr) & ~r["release"], footprint(ref, thr) & ~ref["release"]
         ),
     }
 
@@ -271,7 +278,7 @@ def write_tex(rows, path):
         ),
         r"\toprule",
         (
-            r"{$N_{\mathrm{ppc}}$} & {Particles} & {$L_2$, $h_{\max}$} & {$L_2$, $v_{\max}$}"
+            r"{$N_{\mathrm{ppc}}$} & {Particles} & {$e_2$, $h_{\max}$} & {$e_2$, $u_{\max}$}"
             r" & {IoU} & {$\alpha$ (\si{\degree})} & {$s_{\mathrm{3D}}$ (m)}"
             r" & {$t_{\mathrm{sim}}$ (s)} \\"
         ),
@@ -321,7 +328,7 @@ def plot_errors(rows, out_dir, noise=None):
             "o-",
             color=ts.VARIABLE_COLORS["h"],
             markersize=3,
-            label=r"$L_2$, $h_{\max}$",
+            label=r"$e_2$, $h_{\max}$",
         )
         ax.plot(
             n,
@@ -329,7 +336,7 @@ def plot_errors(rows, out_dir, noise=None):
             "s-",
             color=ts.VARIABLE_COLORS["speed"],
             markersize=3,
-            label=r"$L_2$, $v_{\max}$",
+            label=r"$e_2$, $u_{\max}$",
         )
         ax.plot(
             n,
@@ -473,7 +480,7 @@ def plot_footprints(results, out_dir, threshold, which):
     # window around the union of the footprints
     union = np.zeros_like(ref["release"])
     for r in chosen:
-        union |= r["pft"] > threshold
+        union |= footprint(r, threshold)
     rows_, cols_ = np.nonzero(union | ref["release"])
     pad = 15
     r0, r1 = max(rows_.min() - pad, 0), min(rows_.max() + pad, union.shape[0] - 1)
@@ -497,7 +504,7 @@ def plot_footprints(results, out_dir, threshold, which):
             ax.contour(
                 x,
                 y,
-                (r["pft"] > threshold).astype(float),
+                footprint(r, threshold).astype(float),
                 levels=[0.5],
                 colors=[color],
                 linewidths=lw,

@@ -1,4 +1,4 @@
-@group(0) @binding(1) var<storage, read_write> sim_info: SimInfo;
+@group(0) @binding(1) var<storage, read_write> sim_info: array<SimInfo>;
 @group(0) @binding(2) var normals_texture: texture_2d<f32>;
 @group(0) @binding(3) var curvature_texture: texture_2d<f32>;
 @group(0) @binding(4) var<storage> grid_mass_atomic: array<u32>; // no_atomic_float
@@ -7,8 +7,8 @@
 // atomic_float @group(0) @binding(5) var<storage> grid_momentum_atomic: array<f32>;
 @group(0) @binding(6) var<storage, read_write> grad_h_buffer: array<vec2f>;
 @group(0) @binding(7) var<storage, read_write> peak_flow_thickness: array<f32>;
-@group(0) @binding(8) var<storage, read_write> atomic_values: AtomicValues;
-@group(0) @binding(9) var<storage, read_write> new_cells_rolling_window: array<u32>;
+@group(0) @binding(8) var<storage, read_write> atomic_values: array<AtomicValues>;
+@group(0) @binding(9) var<storage, read_write> new_cells_rolling_window: array<atomic<u32>>; // atomic: many cells count into one slot per step
 @group(0) @binding(10) var<storage, read_write> velocity_buffer: array<vec2f>;
 
 @compute @workgroup_size(WG_SIZE_2D, WG_SIZE_2D, 1)
@@ -16,14 +16,14 @@ fn grid_physics(@builtin(global_invocation_id) id: vec3u) {
     if id.x >= sim_settings.grid_shape.x || id.y >= sim_settings.grid_shape.y {
         return;
     }
-    if (sim_info.flags & SIM_INFO_STOPPED) != 0u {
+    if (sim_info[member].flags & SIM_INFO_STOPPED) != 0u {
         return;
     }
 
     let use_particle_interaction: bool = (sim_settings.flags & (1u << 1u)) != 0u;
     if !use_particle_interaction {
         if no_new_cells_enabled() {
-            new_cells_rolling_window[sim_info.timestep % sim_info.no_new_cells_window] = new_cells_rolling_window[sim_info.timestep % sim_info.no_new_cells_window] + 1u; // update new cell count for diagnostics
+            atomicAdd(&new_cells_rolling_window[sim_info[member].timestep % sim_info[member].no_new_cells_window], 1u); // update new cell count for diagnostics
         }
         return;
     }
@@ -48,12 +48,12 @@ fn grid_physics(@builtin(global_invocation_id) id: vec3u) {
     if h > sim_settings.peak_flow_thickness_threshold && h > peak_flow_thickness[idx] {
         // new cell reached
         if no_new_cells_enabled() {
-            new_cells_rolling_window[sim_info.timestep % sim_info.no_new_cells_window] = new_cells_rolling_window[sim_info.timestep % sim_info.no_new_cells_window] + 1u; // update new cell count for diagnostics
+            atomicAdd(&new_cells_rolling_window[sim_info[member].timestep % sim_info[member].no_new_cells_window], 1u); // update new cell count for diagnostics
         }
         
         peak_flow_thickness[idx] = h;
         if is_finite(h) {
-            atomicMax(&atomic_values.peak_flow_thickness, bitcast<u32>(h));
+            atomicMax(&atomic_values[member].peak_flow_thickness, bitcast<u32>(h));
         }
     }
     if mass < 1e-6 {
@@ -313,6 +313,8 @@ struct SimSettings {
     k_epsilon_contact_production: f32,
     // simulated time (s) at which the run ends; 0 disables it
     max_time: f32,
+    // seed of the random particle positions (SimSettings::particle_seed)
+    particle_seed: u32,
 };
 
 @group(0) @binding(0) var<uniform> sim_settings: SimSettings;
@@ -376,6 +378,14 @@ fn no_new_cells_enabled() -> bool {
 // BEGIN sim_info.wgsl
 // Simulation state shared between the passes: the SimInfo buffer with its
 // status flags and the atomic accumulators. Must mirror the Rust layouts.
+// Both buffers hold one entry per ensemble member (ensemble.wgsl), bound as
+// array<SimInfo> and array<AtomicValues> and read at [member].
+
+// Ensemble member of this invocation: the entry points of the ensemble passes
+// set it from the workgroup z coordinate before anything else; every other
+// pass works on member 0. A private variable counts as non-uniform, so no
+// branch ahead of a barrier may depend on it.
+var<private> member: u32 = 0u;
 
 struct SimInfo {
     timestep: u32,
@@ -402,7 +412,10 @@ struct SimInfo {
     // (SimSettings::no_new_cells_window), which also sizes the buffer:
     // travel / cfl on the GPU may round the other way on a tie
     no_new_cells_window: u32,
-    _pad1: u32,
+    // particles per ensemble member: member k's particles start at
+    // k * particle_stride in every particle buffer (ensemble.wgsl); set by the
+    // CPU, equal in all members
+    particle_stride: u32,
 };
 
 const SIM_INFO_OUT_OF_BOUNDS: u32 = 1u << 0u;
@@ -564,10 +577,10 @@ fn reference_node_mass() -> f32 {
 }
 // largest node mass (kg) and momentum component (kg m/s) the integers hold
 fn max_node_mass() -> f32 {
-    return sim_info.mass_scale * reference_node_mass();
+    return sim_info[member].mass_scale * reference_node_mass();
 }
 fn max_node_momentum() -> f32 {
-    return sim_info.momentum_scale * reference_node_mass() * MAX_FLOW_VELOCITY;
+    return sim_info[member].momentum_scale * reference_node_mass() * MAX_FLOW_VELOCITY;
 }
 // integer units per kg
 fn mass_factor() -> f32 {
@@ -578,7 +591,7 @@ fn inv_mass_factor() -> f32 {
 }
 // kg per unit of the last step's grid mass (MPMDAC's grid_mass_previous)
 fn previous_inv_mass_factor() -> f32 {
-    return sim_info.previous_mass_scale * reference_node_mass() / QUANTIZATION_U32_RANGE;
+    return sim_info[member].previous_mass_scale * reference_node_mass() / QUANTIZATION_U32_RANGE;
 }
 // integer units per kg m/s
 fn momentum_factor() -> f32 {
@@ -617,13 +630,13 @@ fn record_quantization_fill(mass_units: u32, momentum_units: vec3<i32>) {
     if mass_units == 0u && all(momentum_units == vec3i(0)) {
         return;
     }
-    if mass_units > atomicLoad(&atomic_values.max_mass_units) {
-        atomicMax(&atomic_values.max_mass_units, mass_units);
+    if mass_units > atomicLoad(&atomic_values[member].max_mass_units) {
+        atomicMax(&atomic_values[member].max_mass_units, mass_units);
     }
     // i32 -> u32 keeps the bits, so abs(i32 min) still reads as 2^31
     let momentum = u32(max(max(abs(momentum_units.x), abs(momentum_units.y)), abs(momentum_units.z)));
-    if momentum > atomicLoad(&atomic_values.max_momentum_units) {
-        atomicMax(&atomic_values.max_momentum_units, momentum);
+    if momentum > atomicLoad(&atomic_values[member].max_momentum_units) {
+        atomicMax(&atomic_values[member].max_momentum_units, momentum);
     }
 }
 

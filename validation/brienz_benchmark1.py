@@ -59,6 +59,7 @@ def run_once(
     t_start = time.perf_counter()
     sim = avalanchers.PySimulation.new(gpu)
     sim.create(base_settings(data_dir, RESOLUTION, active_tiles))
+    t_loaded = time.perf_counter()
     sim.prepare()
     t_prepared = time.perf_counter()
     info = run_to_end_time(sim)
@@ -69,7 +70,8 @@ def run_once(
     t_end = time.perf_counter()
     return {
         "total": t_end - t_start,
-        "load_prepare": t_prepared - t_start,
+        "load": t_loaded - t_start,
+        "prepare": t_prepared - t_loaded,
         "simulate": t_simulated - t_prepared,
         "write": t_end - t_simulated,
         "info": info,
@@ -124,8 +126,8 @@ def main() -> None:
         results.append(result)
         print(
             f"  attempt {attempt + 1}: {format_duration(result['total'])} "
-            f"(load + prepare {result['load_prepare']:.1f} s, simulate {result['simulate']:.1f} s, "
-            f"write {result['write']:.1f} s)"
+            f"(load {result['load']:.2f} s, prepare {result['prepare']:.2f} s, "
+            f"simulate {result['simulate']:.2f} s, write {result['write']:.2f} s)"
         )
 
     best = min(results, key=lambda r: r["total"])
