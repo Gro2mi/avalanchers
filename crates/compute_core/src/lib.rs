@@ -3874,7 +3874,13 @@ impl ComputeOrchestrator {
         let count = u64::from(members.end - members.start);
         let ranges: Vec<_> = slices
             .iter()
-            .map(|(name, bytes)| (name.clone(), u64::from(members.start) * bytes, count * bytes))
+            .map(|(name, bytes)| {
+                (
+                    name.clone(),
+                    u64::from(members.start) * bytes,
+                    count * bytes,
+                )
+            })
             .collect();
         self.stage_buffer_ranges(&ranges)
     }

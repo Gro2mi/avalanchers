@@ -6,8 +6,10 @@ the bar is split side by side, with widths proportional to the two times.
 Speed-up factors are given relative to the avalanchers total.
 
 Usage:
-    python plot_brienz_benchmarks.py [--b1 1.7] [--b1-io 0.4] [--b2 14.8] [--b2-io 1.7]
-                                     [--out figures/brienz_benchmarks.png]
+    python plot_brienz_benchmarks.py [--b1 1.7] [--b1-io 0.4] [--b2 9.1] [--b2-io 0.4]
+                                     [--out figures/brienz_benchmarks]
+
+The figure is written as both PDF and PNG; any suffix on --out is replaced.
 """
 
 from __future__ import annotations
@@ -166,18 +168,21 @@ def plot(b1: float, b2: float, b1_io: float, b2_io: float, out: Path) -> None:
     fig.text(0.55, 0.045, HARDWARE_NOTE, ha="center", va="bottom", fontsize=11, color="#555555")
 
     out.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out, dpi=200)
-    print(f"Saved {out}")
+    for suffix in (".pdf", ".png"):
+        path = out.with_suffix(suffix)
+        fig.savefig(path, dpi=200)
+        print(f"Saved {path}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--b1", type=float, default=1.7, help="avalanchers total time, Benchmark 1 (s)")
     parser.add_argument("--b1-io", type=float, default=0.4, help="I/O part of --b1 (s)")
-    parser.add_argument("--b2", type=float, default=14.8, help="avalanchers total time, Benchmark 2 (s)")
-    parser.add_argument("--b2-io", type=float, default=1.7, help="I/O part of --b2 (s)")
+    parser.add_argument("--b2", type=float, default=9.1, help="avalanchers total time, Benchmark 2 (s)")
+    parser.add_argument("--b2-io", type=float, default=0.4, help="I/O part of --b2 (s)")
     parser.add_argument("--out", type=Path,
-                        default=Path(__file__).parent / "figures" / "brienz_benchmarks.png")
+                        default=Path(__file__).parent / "figures" / "brienz_benchmarks",
+                        help="output path; written as .pdf and .png")
     args = parser.parse_args()
     plot(args.b1, args.b2, args.b1_io, args.b2_io, args.out)
 

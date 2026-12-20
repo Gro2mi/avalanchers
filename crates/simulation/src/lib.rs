@@ -2282,8 +2282,14 @@ impl Simulation {
         let mut slices = vec![
             (BufferName::SimInfo, bytes(1, size_of::<SimInfo>())),
             (BufferName::GridPeakVelocity, bytes(cells, size_of::<f32>())),
-            (BufferName::GridPeakFlowThickness, bytes(cells, size_of::<f32>())),
-            (BufferName::ParticlesMass, bytes(particles, size_of::<f32>())),
+            (
+                BufferName::GridPeakFlowThickness,
+                bytes(cells, size_of::<f32>()),
+            ),
+            (
+                BufferName::ParticlesMass,
+                bytes(particles, size_of::<f32>()),
+            ),
         ];
         if center_of_mass {
             slices.push((
@@ -9296,10 +9302,12 @@ fn test_trajectory() {
         sim.set_ensemble(
             members
                 .iter()
-                .map(|&(friction_coefficient, drag_coefficient)| MemberParameters {
-                    friction_coefficient,
-                    drag_coefficient,
-                })
+                .map(
+                    |&(friction_coefficient, drag_coefficient)| MemberParameters {
+                        friction_coefficient,
+                        drag_coefficient,
+                    },
+                )
                 .collect(),
         )
         .unwrap();
@@ -9327,12 +9335,9 @@ fn test_trajectory() {
             .expect("Failed to save the ensemble");
         assert_eq!(saved.run_ids, 0..3);
         for (member, label) in labels.iter().enumerate() {
-            let saved = block_on(sim.save_member_with_path_labeled(
-                member as u32,
-                &members_path,
-                label,
-            ))
-            .unwrap();
+            let saved =
+                block_on(sim.save_member_with_path_labeled(member as u32, &members_path, label))
+                    .unwrap();
             assert_eq!(saved.run_id, member as u64);
         }
         let mut pending =
@@ -9358,7 +9363,11 @@ fn test_trajectory() {
         for member in 0..3u64 {
             for array in ["peak_flow", "trajectory"] {
                 let expected = chunk(&members_path, array, member);
-                assert_eq!(chunk(&ensemble_path, array, member), expected, "{array} {member}");
+                assert_eq!(
+                    chunk(&ensemble_path, array, member),
+                    expected,
+                    "{array} {member}"
+                );
                 assert_eq!(
                     chunk(&ensemble_path, array, 3 + member),
                     expected,
@@ -9391,10 +9400,12 @@ fn test_trajectory() {
                 .map(|member| block_on(sim.collect_run(Some(member), "member")).unwrap())
                 .collect();
             let gathers: Vec<_> = (0..2)
-                .map(|member| match block_on(sim.stage_run(Some(member), "member")) {
-                    Ok(RunData::Deferred(gather)) => gather,
-                    _ => panic!("a member is always staged"),
-                })
+                .map(
+                    |member| match block_on(sim.stage_run(Some(member), "member")) {
+                        Ok(RunData::Deferred(gather)) => gather,
+                        _ => panic!("a member is always staged"),
+                    },
+                )
                 .collect();
             assert!(block_on(sim.stage_run(Some(2), "member")).is_err());
 
@@ -9404,10 +9415,19 @@ fn test_trajectory() {
             for (member, (gather, expected)) in gathers.into_iter().zip(&expected).enumerate() {
                 let what = format!("member {member}, center of mass {center_of_mass}");
                 let staged = single(std::thread::spawn(gather).join().unwrap().unwrap());
-                assert!(staged.final_timestep > 3, "{what}: the record of the first run");
+                assert!(
+                    staged.final_timestep > 3,
+                    "{what}: the record of the first run"
+                );
                 assert_eq!(staged.final_timestep, expected.final_timestep, "{what}");
-                assert_eq!(staged.peak_flow_velocity, expected.peak_flow_velocity, "{what}");
-                assert_eq!(staged.peak_flow_thickness, expected.peak_flow_thickness, "{what}");
+                assert_eq!(
+                    staged.peak_flow_velocity, expected.peak_flow_velocity,
+                    "{what}"
+                );
+                assert_eq!(
+                    staged.peak_flow_thickness, expected.peak_flow_thickness,
+                    "{what}"
+                );
                 let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
                 assert_eq!(
                     bits(&staged.center_of_mass_x),
@@ -9415,16 +9435,17 @@ fn test_trajectory() {
                     "{what}"
                 );
                 assert_eq!(bits(&staged.time), bits(&expected.time), "{what}");
-                assert_eq!(staged.release_volume_m3, expected.release_volume_m3, "{what}");
+                assert_eq!(
+                    staged.release_volume_m3, expected.release_volume_m3,
+                    "{what}"
+                );
                 assert_eq!(staged.stop_flags, expected.stop_flags, "{what}");
                 assert_eq!(
-                    staged.settings.friction_coefficient,
-                    expected.settings.friction_coefficient,
+                    staged.settings.friction_coefficient, expected.settings.friction_coefficient,
                     "{what}"
                 );
                 assert_eq!(
-                    staged.settings.drag_coefficient,
-                    expected.settings.drag_coefficient,
+                    staged.settings.drag_coefficient, expected.settings.drag_coefficient,
                     "{what}"
                 );
             }

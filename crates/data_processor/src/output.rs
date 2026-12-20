@@ -584,10 +584,8 @@ impl Output {
                     vec![1, 2, height, width],
                 )?;
                 peak_flow.store_array_subset(&subset, run.peak_flow())?;
-                let subset = ArraySubset::new_with_start_shape(
-                    vec![run_id, 0, 0],
-                    vec![1, 3, track_width],
-                )?;
+                let subset =
+                    ArraySubset::new_with_start_shape(vec![run_id, 0, 0], vec![1, 3, track_width])?;
                 trajectory.store_array_subset(&subset, run.trajectory(track_width as usize))?;
                 Ok(())
             })?;
@@ -1268,13 +1266,23 @@ mod tests {
         let (_batch_dir, _, mut batched) = store("batch.zarr");
         batched.run_block = 2;
         add(&batched, &first);
-        assert_eq!(add_batch(&batched, &batch).unwrap(), 1, "the first id of the batch");
+        assert_eq!(
+            add_batch(&batched, &batch).unwrap(),
+            1,
+            "the first id of the batch"
+        );
         assert_eq!(number_of_runs(&batched), 5);
         assert_eq!(shape(&batched, PEAK_FLOW)[0], 6, "grown past the capacity");
 
         assert_eq!(scenario_contents(&batched), scenario_contents(&single));
-        assert_eq!(column(&batched, "friction_coefficient")[..5], [1.0, 2.0, 3.0, 4.0, 5.0]);
-        assert_eq!(column(&batched, "run_label")[..5], [0.0, 1.0, 2.0, 1.0, 0.0]);
+        assert_eq!(
+            column(&batched, "friction_coefficient")[..5],
+            [1.0, 2.0, 3.0, 4.0, 5.0]
+        );
+        assert_eq!(
+            column(&batched, "run_label")[..5],
+            [0.0, 1.0, 2.0, 1.0, 0.0]
+        );
     }
 
     /// A batch is one save: with an invalid run none of them is stored, and
@@ -1289,7 +1297,10 @@ mod tests {
         let result = add_batch(&output, &[run(2.0, 3), bad]);
         assert!(matches!(result, Err(OutputError::InvalidData(_))));
         assert_eq!(number_of_runs(&output), 1);
-        assert!(matches!(add_batch(&output, &[]), Err(OutputError::InvalidData(_))));
+        assert!(matches!(
+            add_batch(&output, &[]),
+            Err(OutputError::InvalidData(_))
+        ));
         assert_eq!(add(&output, &run(4.0, 3)), 1);
     }
 

@@ -1237,13 +1237,12 @@ fn outline_margin_box(
 /// (`Settings::outlines_crop_margin`), by default `DEFAULT_CROP_MARGIN_CELLS`
 /// cells.
 #[cfg(not(target_arch = "wasm32"))]
-async fn crop_outline_domain(
+fn crop_outline_domain(
     outline: &mut RasterGrid,
     dem: Dem,
     crop_height: f32,
     crop_angle: f32,
     crop_margin: Option<f32>,
-    tile_manager: &TileManager,
 ) -> Result<Dem, DataProcessorError> {
     let crop_margin = crop_margin.unwrap_or(DEFAULT_CROP_MARGIN_CELLS * outline.cell_size as f32);
     if !(crop_height.is_finite() && crop_height >= 0.0) {
@@ -1298,8 +1297,14 @@ async fn crop_outline_domain(
         "Cropped the domain from {width} x {height} to {} x {} cells (energy line from {:.1} m at {crop_angle} deg)",
         outline.width, outline.height, line.top
     );
-    // The tiles are cached by the first read, so this only reads the cache.
-    Ok(tile_manager.get_dem(&outline.get_bbox()).await?)
+    // The padded DEM holds the cropped box: cut it out instead of reading the
+    // tile cache again (the same cells, bounds and coordinates).
+    dem.crop(x0, y0, x1, y1).ok_or_else(|| {
+        DataProcessorError::DemError(format!(
+            "crop {x0}..{x1} x {y0}..{y1} lies outside the DEM of {} x {} cells",
+            dem.width, dem.height
+        ))
+    })
 }
 
 pub async fn create_sim_settings_and_dem_from_path(
@@ -1341,9 +1346,7 @@ pub async fn create_sim_settings_and_dem(
                     settings.outlines_crop_height.unwrap_or(0.0),
                     settings.outlines_crop_angle.unwrap_or(0.0),
                     settings.outlines_crop_margin,
-                    &tile_manager,
-                )
-                .await?;
+                )?;
             }
             if dem.width != outline.width || dem.height != outline.height {
                 return Err(DataProcessorError::DemError(format!(
