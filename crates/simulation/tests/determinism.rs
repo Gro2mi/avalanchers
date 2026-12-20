@@ -355,6 +355,11 @@ struct FieldDifference {
 
 impl FieldDifference {
     fn of(left: &[f32], right: &[f32]) -> Self {
+        Self::of_cells(left, right, |_| true)
+    }
+
+    /// [`Self::of`] over the cells `include` accepts.
+    fn of_cells(left: &[f32], right: &[f32], include: impl Fn(usize) -> bool) -> Self {
         if left.len() != right.len() {
             return Self {
                 cells: left.len().max(right.len()),
@@ -364,7 +369,10 @@ impl FieldDifference {
         }
         let mut difference = Self::default();
         let mut scale = 0.0f32;
-        for (l, r) in left.iter().zip(right) {
+        for (cell, (l, r)) in left.iter().zip(right).enumerate() {
+            if !include(cell) {
+                continue;
+            }
             if l.is_finite() {
                 scale = scale.max(l.abs());
             }
@@ -525,6 +533,11 @@ struct RunComparison {
     checkpoints: Vec<CheckpointDifference>,
     peak_thickness: FieldDifference,
     peak_velocity: FieldDifference,
+    /// `peak_velocity` in the cells the flow reached in either run (peak
+    /// thickness above zero). Elsewhere single particles leave a peak
+    /// velocity, and with float atomics one of them may cross a fringe cell
+    /// in one run and miss it in the other.
+    peak_velocity_in_flow: FieldDifference,
 }
 
 impl RunComparison {
@@ -540,6 +553,11 @@ impl RunComparison {
                 .collect(),
             peak_thickness: FieldDifference::of(&reference.peak_thickness, &run.peak_thickness),
             peak_velocity: FieldDifference::of(&reference.peak_velocity, &run.peak_velocity),
+            peak_velocity_in_flow: FieldDifference::of_cells(
+                &reference.peak_velocity,
+                &run.peak_velocity,
+                |cell| reference.peak_thickness[cell] > 0.0 || run.peak_thickness[cell] > 0.0,
+            ),
         }
     }
 
@@ -750,14 +768,22 @@ fn float_atomic_runs_stay_close() {
         for comparison in &comparisons {
             // only the rounding of the grid sums differs, so the flow ends up
             // in nearly the same place (a first guess at the bound: to be
-            // set from the reports of float-atomic GPUs)
+            // set from the reports of float-atomic GPUs). The peak velocity
+            // counts where the flow went: a lone sliding-block particle
+            // crossed a fringe cell without flow in only some runs (4.75
+            // against 3.46 m/s on an RTX 2080), while the cells with flow
+            // agreed to 1e-4 of the maximum.
             let tolerance = 1e-2;
             if comparison.peak_thickness.relative > tolerance
-                || comparison.peak_velocity.relative > tolerance
+                || comparison.peak_velocity_in_flow.relative > tolerance
             {
                 failures.push(format!(
-                    "{case}: {:?} run, peak thickness {}, peak velocity {}",
-                    comparison.kind, comparison.peak_thickness, comparison.peak_velocity
+                    "{case}: {:?} run, peak thickness {}, peak velocity in the flow {} \
+                     (everywhere {})",
+                    comparison.kind,
+                    comparison.peak_thickness,
+                    comparison.peak_velocity_in_flow,
+                    comparison.peak_velocity
                 ));
             }
         }

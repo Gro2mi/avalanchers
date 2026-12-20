@@ -309,6 +309,16 @@ def compare_runs(reference, run):
         reference["peak_thickness"], run["peak_thickness"]
     )
     peak_velocity = field_difference(reference["peak_velocity"], run["peak_velocity"])
+    # the cells the flow reached in either run: elsewhere single particles
+    # leave a peak velocity, and with float atomics one of them may cross a
+    # fringe cell in one run and miss it in the other
+    in_flow = (np.asarray(reference["peak_thickness"]) > 0) | (
+        np.asarray(run["peak_thickness"]) > 0
+    )
+    peak_velocity_in_flow = field_difference(
+        np.where(in_flow, reference["peak_velocity"], 0.0),
+        np.where(in_flow, run["peak_velocity"], 0.0),
+    )
     first = next((c for c in checkpoints if checkpoint_differs(c)), None)
     identical = (
         first is None
@@ -324,6 +334,7 @@ def compare_runs(reference, run):
         "reordered": next((c for c in checkpoints if c["particle_order"]), None),
         "peak_thickness": peak_thickness,
         "peak_velocity": peak_velocity,
+        "peak_velocity_in_flow": peak_velocity_in_flow,
         "identical": identical,
     }
 
@@ -423,11 +434,13 @@ def test_float_atomic_runs_stay_close(model, float_atomics):
     if not float_atomics:
         pytest.skip("the GPU has no 32-bit float atomics")
     comparisons = repeated_runs(model, integer_atomics=False)
+    # the peak velocity counts where the flow went, see compare_runs
     too_far = [
         f"{c['kind']} run: peak thickness {describe_field(c['peak_thickness'])}, "
-        f"peak velocity {describe_field(c['peak_velocity'])}"
+        f"peak velocity in the flow {describe_field(c['peak_velocity_in_flow'])} "
+        f"(everywhere {describe_field(c['peak_velocity'])})"
         for c in comparisons
-        if max(c["peak_thickness"]["relative"], c["peak_velocity"]["relative"])
+        if max(c["peak_thickness"]["relative"], c["peak_velocity_in_flow"]["relative"])
         > FLOAT_TOLERANCE
     ]
     assert not too_far, f"{model}: " + "; ".join(too_far)

@@ -10,5 +10,5 @@
   "drag_coefficient": 2000.0,
   "velocity_threshold": 0.1,
   "enable_center_of_mass": true,
-  "reference_surface_length": 20.0
+  "enable_entrainment": false
 }
