@@ -27,6 +27,8 @@ use tile_manager::TileManager;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod background_writer;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod buffered_store;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod orthophoto;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod output;

@@ -326,6 +326,80 @@ def export_calibration_parameters(
     return frame
 
 
+def main_deposit(sim, min_thickness=0.25, density=200.0):
+    """Center of mass and cells of the main deposit in the current state.
+
+    The main deposit is the connected area (8 neighbors) with the most mass
+    among the cells whose flow thickness, normal to the bed, reaches
+    ``min_thickness``. Unlike ``center_of_mass_x`` / ``_y`` it leaves out
+    detached patches and thin layers that stayed behind on the slope.
+
+    Args:
+        sim (PySimulation): Simulation, usually finished.
+        min_thickness (float): Smallest flow thickness of the deposit in m.
+        density (float): Flow density of the run in kg/m^3 (the ``density``
+            setting), converts the grid mass to a thickness.
+
+    Returns:
+        dict: ``x``, ``y`` (m, coordinates of the DEM, as ``dem_bounds``) and
+        ``z`` (m, mean bed elevation) of the center of mass, ``mass`` (kg),
+        ``mass_fraction`` of the total mass, and ``mask``, a (height, width)
+        bool array of its cells.
+
+    Raises:
+        ValueError: If no cell reaches ``min_thickness``.
+    """
+    dem = np.asarray(sim.dem, dtype=float)
+    mass = np.asarray(sim.grid_mass, dtype=float).reshape(dem.shape)
+    cell_size = float(sim.cell_size)
+    xmin, _, ymin, _ = (float(v) for v in sim.dem_bounds)
+    # the solver's thickness: normal to the bed, hence the cosine of the slope
+    dz_dy, dz_dx = np.gradient(dem, cell_size)
+    normal_z = 1.0 / np.sqrt(1.0 + dz_dx**2 + dz_dy**2)
+    thickness = mass / (density * cell_size**2) * normal_z
+
+    mask = _heaviest_connected_area(thickness >= min_thickness, mass)
+    if not mask.any():
+        raise ValueError(f"No cell has a flow thickness of {min_thickness} m or more")
+    rows, cols = np.nonzero(mask)
+    weights = mass[mask]
+    total = weights.sum()
+    return {
+        "x": xmin + float((cols + 0.5) @ weights / total) * cell_size,
+        "y": ymin + float((rows + 0.5) @ weights / total) * cell_size,
+        "z": float(dem[mask] @ weights / total),
+        "mass": float(total),
+        "mass_fraction": float(total / mass.sum()),
+        "mask": mask,
+    }
+
+
+def _heaviest_connected_area(candidates, weights):
+    """Mask of the 8-connected area of ``candidates`` with the largest sum of
+    ``weights`` (empty if there are no candidates)."""
+    ny, nx = candidates.shape
+    left = candidates.copy()
+    best_cells, best_weight = [], -np.inf
+    for start in zip(*np.nonzero(candidates)):
+        if not left[start]:
+            continue
+        left[start] = False
+        cells = [start]
+        for row, col in cells:  # grows while it is read
+            for r in range(max(row - 1, 0), min(row + 2, ny)):
+                for c in range(max(col - 1, 0), min(col + 2, nx)):
+                    if left[r, c]:
+                        left[r, c] = False
+                        cells.append((r, c))
+        weight = weights[tuple(np.transpose(cells))].sum()
+        if weight > best_weight:
+            best_cells, best_weight = cells, weight
+    mask = np.zeros_like(candidates)
+    if best_cells:
+        mask[tuple(np.transpose(best_cells))] = True
+    return mask
+
+
 def create_mesh(sim):
     dem = sim.dem
     dem_mask = dem < sim.elevation_threshold

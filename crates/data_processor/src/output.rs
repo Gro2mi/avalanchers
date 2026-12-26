@@ -8,6 +8,7 @@
 //! one saving to its sites can skip the site locks, see
 //! [`Output::without_site_locks`].
 
+use crate::buffered_store::BufferedStore;
 use crate::store_schema::{
     self, Attributes, FORMAT_VERSION, Outline, PEAK_FLOW, RUN_VALUES, RUN_VALUES_COLUMNS,
     RunRecord, SOFTWARE_VERSION, TRAJECTORY,
@@ -31,8 +32,7 @@ use zarrs::array::{
 };
 use zarrs::group::{Group, GroupBuilder};
 use zarrs::metadata::ChunkKeySeparator;
-use zarrs::storage::StorageError;
-use zarrs_filesystem::FilesystemStore;
+use zarrs::storage::{ReadableStorageTraits, StorageError};
 
 use zarrs_data_type::DataType;
 
@@ -99,7 +99,7 @@ pub enum OutputError {
 
 pub struct Output {
     path: PathBuf,
-    store: Arc<FilesystemStore>,
+    store: Arc<BufferedStore>,
     run_block: u64,
     site_locks: bool,
 }
@@ -117,7 +117,7 @@ impl Output {
         };
         fs::create_dir_all(&path)?;
         let output = Self {
-            store: Arc::new(FilesystemStore::new(&path)?),
+            store: Arc::new(BufferedStore::new(&path)?),
             path,
             run_block: RUN_BLOCK,
             site_locks: true,
@@ -352,7 +352,7 @@ impl Output {
         typesize: usize,
         dimension_names: &[&str],
         attributes: Attributes,
-    ) -> Result<Array<FilesystemStore>, OutputError> {
+    ) -> Result<Array<BufferedStore>, OutputError> {
         let mut array = ArrayBuilder::new(shape, chunks, data_type, fill_value)
             .chunk_key_encoding_default_separator(ChunkKeySeparator::Dot)
             .bytes_to_bytes_codecs(Self::blosc(typesize)?)
@@ -716,7 +716,7 @@ impl Output {
         &self,
         scenario: &str,
         steps: usize,
-    ) -> Result<Array<FilesystemStore>, OutputError> {
+    ) -> Result<Array<BufferedStore>, OutputError> {
         let mut array = Array::open(self.store.clone(), &format!("/{scenario}/{TRAJECTORY}"))?;
         let mut shape = array.shape().to_vec();
         if (steps as u64) > shape[2] {
@@ -728,7 +728,7 @@ impl Output {
     }
 
     /// Replaces the metadata of `group` atomically; this is what commits a run.
-    fn commit_group(&self, node: &str, group: &Group<FilesystemStore>) -> Result<(), OutputError> {
+    fn commit_group(&self, node: &str, group: &Group<BufferedStore>) -> Result<(), OutputError> {
         let target = self.node_path(node).join("zarr.json");
         let temporary = target.with_extension("json.tmp");
         fs::write(&temporary, serde_json::to_vec_pretty(group.metadata())?)?;
@@ -739,8 +739,8 @@ impl Output {
 
 /// Errors unless the store at `path` has one of the `accepted` formats:
 /// [`FORMAT_VERSION`] to write, [`store_schema::READABLE_FORMATS`] to read.
-pub(crate) fn check_format(
-    store: &Arc<FilesystemStore>,
+pub(crate) fn check_format<S: ReadableStorageTraits + 'static>(
+    store: &Arc<S>,
     path: &Path,
     accepted: &[&str],
 ) -> Result<(), OutputError> {

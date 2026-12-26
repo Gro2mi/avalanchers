@@ -2,6 +2,21 @@
 
 All notable changes to this project might be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- `avalanchers.main_deposit(sim, min_thickness=0.25, density=200.0)`: center of mass, mass and
+  cells of the main deposit, the heaviest connected area with at least this flow thickness.
+
+### Fixed
+
+- Saving runs no longer waits until every file is on the disk. zarrs_filesystem 0.3.13 and later,
+  as in the 0.4.4 wheels, flush each file they write: on an RTX 5090 this took 1.9 of the 4.0 s of
+  the 1000 Brienz runs. The operating system now writes the files in the background, as before.
+  Runs saved in the last seconds before a power cut can be lost; a crash of the program loses
+  nothing.
+
 ## [0.4.4] - 2026-12-20
 
 ### Added
