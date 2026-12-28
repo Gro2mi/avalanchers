@@ -5837,7 +5837,6 @@ fn test_trajectory() {
         let width = 401usize;
         let x = 900usize;
         let count_above_1 = peak_velocity
-            .as_slice()
             .chunks(width)
             .nth(x)
             .map(|row| row.iter().filter(|&&v| v > 1.0).count())
