@@ -1018,7 +1018,9 @@ const NO_RUN_STATE_BUFFERS: [BufferName; 13] = [
 ];
 
 /// State of a run between two steps, see
-/// [`ComputeOrchestrator::save_checkpoint`]. The copies stay on the GPU.
+/// [`ComputeOrchestrator::save_checkpoint`]. The copies stay on the GPU; clones
+/// share them.
+#[derive(Clone)]
 pub struct RunCheckpoint {
     buffers: Vec<(BufferName, wgpu::Buffer)>,
     sim_model: u32,

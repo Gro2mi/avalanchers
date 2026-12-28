@@ -46,8 +46,9 @@ const STEPS_PER_FRAME: u32 = 1;
 const DEFAULT_SIM_SPEED: f32 = 4.0;
 /// Minimum time between rendered frames while the simulation runs. Stepping is
 /// decoupled from presenting, so fast runs are not throttled to the display rate
-/// and the GPU renders at most ~33 fps instead of once per step.
-const MIN_RENDER_INTERVAL: Duration = Duration::from_millis(30);
+/// and the GPU renders at most 40 fps instead of once per step. Timers wake up some
+/// milliseconds late, which leaves a little over 30 fps.
+const MIN_RENDER_INTERVAL: Duration = Duration::from_millis(25);
 /// Step batches drained per wake when catching up between render slots.
 const MAX_STEP_BATCHES_PER_WAKE: usize = 16;
 /// Steps per GPU submission while jumping along the timeline; small enough to keep
@@ -464,6 +465,16 @@ impl Scrub {
     }
 }
 
+/// The buffers show the run between two of its steps, see
+/// [`SimulationView::show_between_steps`].
+struct Between {
+    /// State of the last step, from which the run continues.
+    step: Checkpoint,
+    /// Shown share of the next step, 0 to 1.
+    phase: f32,
+    info: SimInfo,
+}
+
 /// The simulation and cloned handles to its GPU state. wgpu resources are reference
 /// counted, so the renderer observes the buffers `run_n_steps` keeps writing to.
 struct SimulationView {
@@ -481,7 +492,9 @@ struct SimulationView {
     /// Radius of a sphere holding the mean particle volume, in metres; the
     /// rendered particle size at a size scale of 1.
     particle_volume_radius: f32,
+    /// Info of the last step of the run; [`Self::shown_info`] is that of the buffers.
     info: SimInfo,
+    between: Option<Between>,
     exaggeration: f32,
     failed: bool,
     /// Stepping is suspended by the panel's pause button; restarts clear it.
@@ -515,7 +528,7 @@ impl SimulationView {
         let mass_factor = if is_f32 {
             1.0
         } else {
-            self.info.mass_factor(settings)
+            self.shown_info().mass_factor(settings)
         };
         let thickness =
             1.0 / (mass_factor * settings.density * settings.cell_size * settings.cell_size);
@@ -525,12 +538,20 @@ impl SimulationView {
     /// kg m/s per step of the quantized `GridMomentum` of the integer-atomic
     /// grid, for the momentum overlay.
     fn momentum_unit(&self) -> f32 {
-        1.0 / self.info.momentum_factor(&self.simulation.settings)
+        1.0 / self.shown_info().momentum_factor(&self.simulation.settings)
     }
 
-    /// The adaptive integer-atomic grid ranges of the last step.
+    /// The adaptive integer-atomic grid ranges of the shown state.
     fn quantization_scales(&self) -> (f32, f32) {
-        (self.info.mass_scale, self.info.momentum_scale)
+        let info = self.shown_info();
+        (info.mass_scale, info.momentum_scale)
+    }
+
+    /// Info of the state the buffers hold, which can lie between two steps.
+    fn shown_info(&self) -> &SimInfo {
+        self.between
+            .as_ref()
+            .map_or(&self.info, |between| &between.info)
     }
 
     fn grid(&self, name: &BufferName) -> &wgpu::Buffer {
@@ -548,7 +569,7 @@ impl SimulationView {
         if self.paused {
             return false;
         }
-        if self.failed || self.simulation.get_state() >= SimulationState::Finished {
+        if !self.unfinished() {
             self.report_final_info();
             return false;
         }
@@ -560,14 +581,76 @@ impl SimulationView {
         let scheduled_step_at = self.next_step_at;
         self.step(STEPS_PER_FRAME);
         if self.unfinished() {
-            let interval = (self.info.dt / self.sim_speed).max(0.001);
-            self.next_step_at = scheduled_step_at + Duration::from_secs_f32(interval);
+            self.next_step_at = scheduled_step_at + self.step_interval();
         }
         true
     }
 
+    /// Time the next step takes on the screen.
+    fn step_interval(&self) -> Duration {
+        Duration::from_secs_f32((self.info.dt / self.sim_speed).max(0.001))
+    }
+
+    /// Continues playback from the shown state, now.
+    fn schedule_next_step(&mut self) {
+        let phase = self.between.as_ref().map_or(0.0, |between| between.phase);
+        self.next_step_at = Instant::now() + self.step_interval().mul_f32(1.0 - phase);
+    }
+
+    /// Whether playback is so slow that the steps alone would stutter.
+    fn needs_frames_between_steps(&self) -> bool {
+        !self.paused
+            && self.seek.is_none()
+            && self.unfinished()
+            && self.step_interval() > MIN_RENDER_INTERVAL
+    }
+
+    /// Brings the buffers to the current time between the last and the next step.
+    /// Returns `true` when they changed.
+    fn advance_between_steps(&mut self) -> bool {
+        let remaining = self.next_step_at.saturating_duration_since(Instant::now());
+        if !self.needs_frames_between_steps() || remaining.is_zero() {
+            return false;
+        }
+        let phase = 1.0 - remaining.div_duration_f32(self.step_interval());
+        let shown = self.between.as_ref().map_or(0.0, |between| between.phase);
+        if phase <= shown {
+            return false;
+        }
+        if let Err(error) = self.show_between_steps(phase) {
+            self.failed = true;
+            tracing::error!("Could not show the time between two steps: {error}");
+        }
+        true
+    }
+
+    /// Computes the share `phase` of the next step, for display only: the run itself
+    /// continues from its last step. Taking shorter steps in the run instead would
+    /// make its result, the stop criteria and the timeline, which count steps, depend
+    /// on the playback speed.
+    fn show_between_steps(&mut self, phase: f32) -> anyhow::Result<()> {
+        let step = match self.between.take() {
+            Some(between) => {
+                self.simulation.restore_checkpoint(&between.step)?;
+                between.step
+            }
+            None => self.simulation.save_checkpoint()?,
+        };
+        self.simulation.shorten_next_step(self.info.dt * phase)?;
+        let info = pollster::block_on(self.simulation.run_n_steps(1))?;
+        self.between = Some(Between { step, phase, info });
+        Ok(())
+    }
+
     /// Runs one batch of steps right away.
     fn step(&mut self, steps: u32) {
+        if let Some(between) = self.between.take()
+            && let Err(error) = self.simulation.restore_checkpoint(&between.step)
+        {
+            self.failed = true;
+            tracing::error!("Could not return to the last step: {error}");
+            return;
+        }
         let previous_timestep = self.info.timestep;
         let started = Instant::now();
         match pollster::block_on(self.simulation.run_n_steps(steps)) {
@@ -591,7 +674,11 @@ impl SimulationView {
         if self.checkpoint.as_ref().map(Checkpoint::timestep) == Some(timestep) {
             return;
         }
-        match self.simulation.save_checkpoint() {
+        let checkpoint = match &self.between {
+            Some(between) => Ok(between.step.clone()),
+            None => self.simulation.save_checkpoint(),
+        };
+        match checkpoint {
             Ok(checkpoint) => self.checkpoint = Some(checkpoint),
             // only slower: jumps back start from a keyframe
             Err(error) => tracing::warn!("Could not save step {timestep}: {error}"),
@@ -675,7 +762,7 @@ impl SimulationView {
             target,
             hidden: back,
         });
-        self.next_step_at = Instant::now();
+        self.schedule_next_step();
         Ok(replaced)
     }
 
@@ -693,7 +780,7 @@ impl SimulationView {
             }
         }
         // Normal playback continues from here instead of catching up.
-        self.next_step_at = Instant::now();
+        self.schedule_next_step();
     }
 
     /// Last timestep on the timeline: the end of the run once it is known, an
@@ -710,7 +797,9 @@ impl SimulationView {
 
     /// Whether steps remain to be computed, paused or not.
     fn unfinished(&self) -> bool {
-        !self.failed && self.simulation.get_state() < SimulationState::Finished
+        // a state between two steps can already meet a stop criterion of the next one
+        !self.failed
+            && (self.between.is_some() || self.simulation.get_state() < SimulationState::Finished)
     }
 
     fn toggle_pause(&mut self) {
@@ -722,7 +811,7 @@ impl SimulationView {
             self.paused = !self.paused;
         }
         // Continue from now instead of catching up on the time spent paused.
-        self.next_step_at = Instant::now();
+        self.schedule_next_step();
         tracing::info!(
             "Simulation {} at step {}",
             if self.paused { "paused" } else { "resumed" },
@@ -732,7 +821,7 @@ impl SimulationView {
 
     fn adjust_speed(&mut self, factor: f32) {
         self.sim_speed = (self.sim_speed * factor).clamp(0.25, 256.0);
-        self.next_step_at = Instant::now();
+        self.schedule_next_step();
         tracing::info!("Simulation speed: {:.2}x", self.sim_speed);
     }
 
@@ -765,9 +854,10 @@ impl SimulationView {
     fn reset_progress(&mut self) {
         self.failed = false;
         self.seek = None;
+        self.between = None;
         self.final_info_reported = false;
         self.step_timings.clear();
-        self.next_step_at = Instant::now();
+        self.schedule_next_step();
     }
 
     fn restart(&mut self) -> anyhow::Result<()> {
@@ -996,6 +1086,7 @@ fn start_simulation(settings: Settings, exaggeration: f32) -> anyhow::Result<Sim
         particle_count: info.number_particles,
         particle_volume_radius,
         info,
+        between: None,
         exaggeration,
         failed: false,
         paused: false,
@@ -1012,6 +1103,7 @@ fn start_simulation(settings: Settings, exaggeration: f32) -> anyhow::Result<Sim
         next_step_at: Instant::now(),
     };
     view.save_keyframe();
+    view.schedule_next_step();
     Ok(view)
 }
 
@@ -1318,7 +1410,10 @@ struct Viewer {
     dirty: bool,
     /// Simulation state changed since the last rendered frame.
     pending_render: bool,
+    /// Start of the last rendered frame.
     last_render_at: Instant,
+    /// When the buffers were last brought between two steps.
+    between_steps_at: Instant,
     ortho: OrthoState,
 }
 
@@ -1343,6 +1438,7 @@ impl Viewer {
             dirty: true,
             pending_render: false,
             last_render_at: Instant::now(),
+            between_steps_at: Instant::now(),
             ortho: OrthoState::new(),
         }
     }
@@ -1487,6 +1583,12 @@ impl Viewer {
         if let Some(view) = self.window.as_ref() {
             view.window.request_redraw();
         }
+    }
+
+    /// Earliest time to compute the next state between two steps. Independent of the
+    /// drawn frames: input redraws the window at any time, and a hidden one never.
+    fn next_frame_between_steps(&self) -> Instant {
+        self.between_steps_at + MIN_RENDER_INTERVAL
     }
 
     /// Whether an open popup or a focused text field needs the keyboard.
@@ -1947,6 +2049,7 @@ impl ApplicationHandler for Viewer {
                     return;
                 }
 
+                let render_started_at = Instant::now();
                 let device = self.sim.device.clone();
                 let queue = self.sim.queue.clone();
 
@@ -1968,7 +2071,7 @@ impl ApplicationHandler for Viewer {
                 let overlay = self.overlay.label();
                 let title = if self.sim.failed {
                     format!("Avalanchers - Simulation Failed - overlay: {overlay}")
-                } else if self.sim.simulation.get_state() < SimulationState::Finished {
+                } else if self.sim.unfinished() {
                     let mode = match self.sim.seek {
                         Some(seek) => format!("Fast-forward to step {} - ", seek.target),
                         None if self.sim.paused => "Paused - ".to_string(),
@@ -1976,7 +2079,9 @@ impl ApplicationHandler for Viewer {
                     };
                     format!(
                         "Avalanchers - {mode}step {} - {:.2} s - {:.2}x - overlay: {overlay}",
-                        self.sim.info.timestep, self.sim.info.elapsed_time, self.sim.sim_speed
+                        self.sim.info.timestep,
+                        self.sim.shown_info().elapsed_time,
+                        self.sim.sim_speed
                     )
                 } else {
                     format!(
@@ -1991,7 +2096,8 @@ impl ApplicationHandler for Viewer {
                 view.renderer.render(&device, &queue, &target);
 
                 // Settings panel, painted over the scene in the same frame.
-                let (timestep, elapsed) = (self.sim.info.timestep, self.sim.info.elapsed_time);
+                let timestep = self.sim.info.timestep;
+                let elapsed = self.sim.shown_info().elapsed_time;
                 let base = &self.base;
                 let cases = &self.testcases;
                 let testcase_dir = testcase_dir(base);
@@ -2557,7 +2663,7 @@ impl ApplicationHandler for Viewer {
                 // The button label and title above still show the previous state.
                 self.dirty = particle_size_changed || pause_clicked || egui_animating;
                 self.pending_render = false;
-                self.last_render_at = Instant::now();
+                self.last_render_at = render_started_at;
                 if self.dirty {
                     view.window.request_redraw();
                 }
@@ -2595,13 +2701,19 @@ impl ApplicationHandler for Viewer {
             stepped = true;
         } else if self.scrub.is_some() {
             // Hold the run, and do not catch up on the wait afterwards.
-            self.sim.next_step_at = Instant::now();
+            self.sim.schedule_next_step();
         } else {
             for _ in 0..MAX_STEP_BATCHES_PER_WAKE {
                 match self.sim.advance_frame() {
                     true => stepped = true,
                     false => break,
                 }
+            }
+            // Slow motion: every frame shows its own time between the steps.
+            let now = Instant::now();
+            if now >= self.next_frame_between_steps() && self.sim.advance_between_steps() {
+                self.between_steps_at = now;
+                stepped = true;
             }
         }
         if stepped {
@@ -2638,6 +2750,9 @@ impl ApplicationHandler for Viewer {
             let mut wake = self.sim.next_step_at;
             if self.pending_render {
                 wake = wake.min(render_slot);
+            }
+            if playing && self.sim.needs_frames_between_steps() {
+                wake = wake.min(self.next_frame_between_steps());
             }
             event_loop.set_control_flow(ControlFlow::WaitUntil(wake.max(Instant::now())));
         } else {
@@ -2833,6 +2948,7 @@ mod tests {
             1.0,
         )
         .unwrap();
+        view.next_step_at = Instant::now();
         assert!(view.advance_frame());
         let timestep = view.info.timestep;
         assert!(timestep > 0);
@@ -2845,13 +2961,90 @@ mod tests {
         assert!(view.unfinished());
 
         view.toggle_pause();
+        view.next_step_at = Instant::now();
         assert!(view.advance_frame());
         assert!(view.info.timestep > timestep);
 
         view.toggle_pause();
         view.restart().unwrap();
         assert_eq!(view.info.timestep, 0);
+        view.next_step_at = Instant::now();
         assert!(view.advance_frame());
+    }
+
+    /// In slow motion the frames between two steps must show the time in between
+    /// without changing the run, whatever is done with it meanwhile.
+    #[test]
+    fn frames_between_steps_leave_the_run_unchanged() {
+        let avaframe = avaframe_dir();
+        let mut view = start_simulation(
+            Settings {
+                dem_path: Some(format!("{avaframe}/avaParabola.png")),
+                release_areas_path: Some(format!("{avaframe}/avaParabolareleaseTexture.png")),
+                max_steps: Some(40),
+                ..Settings::default()
+            },
+            1.0,
+        )
+        .unwrap();
+        let state = |view: &SimulationView| {
+            [
+                BufferName::SimInfo,
+                BufferName::ParticlesPosition,
+                BufferName::ParticlesVelocity,
+                BufferName::GridPeakVelocity,
+                BufferName::GridPeakFlowThickness,
+            ]
+            .map(|name| {
+                pollster::block_on(view.simulation.orchestrator().read_buffer::<u32>(name)).unwrap()
+            })
+        };
+        view.step(20);
+        let before = state(&view);
+        view.step(1);
+        let next = state(&view);
+        view.step(100);
+        let end = state(&view);
+        assert!(!view.unfinished());
+
+        view.seek(20).unwrap();
+        while view.seek.is_some() {
+            view.advance_seek();
+        }
+        view.sim_speed = 0.25;
+        assert!(view.needs_frames_between_steps());
+        let (start, dt) = (view.info.elapsed_time, view.info.dt);
+        for phase in [0.25, 0.5, 0.75] {
+            view.show_between_steps(phase).unwrap();
+            assert_eq!(view.info.timestep, 20);
+            let shown = (view.shown_info().elapsed_time - start) / dt;
+            assert!((shown - phase).abs() < 1e-3, "{shown} instead of {phase}");
+            assert!(state(&view) != before && state(&view) != next);
+        }
+
+        // pausing keeps the shown state, and resuming continues from its time
+        view.toggle_pause();
+        assert!(!view.advance_between_steps());
+        view.toggle_pause();
+        let remaining = (view.next_step_at - Instant::now()).div_duration_f32(view.step_interval());
+        assert!((0.1..=0.25).contains(&remaining), "{remaining}");
+
+        // a state saved now is that of the step, not the one on the screen
+        view.save_checkpoint();
+        view.step(1);
+        assert!(view.between.is_none());
+        assert!(state(&view) == next, "the next step differs");
+        view.seek(20).unwrap();
+        assert!(state(&view) == before, "the saved step differs");
+
+        // up to the end, where the time between two steps can already be the last
+        while view.unfinished() {
+            view.show_between_steps(0.5).unwrap();
+            assert!(view.unfinished());
+            view.step(1);
+        }
+        assert!(state(&view) == end, "the end differs");
+        assert!(!view.advance_between_steps(), "nothing moves after the end");
     }
 
     /// Jumping back must reproduce the state the run had at that step, and jumping

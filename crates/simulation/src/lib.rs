@@ -117,7 +117,8 @@ struct ReleaseConfig {
 }
 
 /// State of a run between two steps, kept on the GPU; see
-/// [`Simulation::save_checkpoint`].
+/// [`Simulation::save_checkpoint`]. Clones share the GPU memory.
+#[derive(Clone)]
 pub struct Checkpoint {
     run: RunCheckpoint,
     settings: SimSettings,
@@ -1870,6 +1871,35 @@ impl Simulation {
         self.gpu_cache.reset_simulation_result();
         self.sim_info = checkpoint.sim_info;
         self.state = checkpoint.state;
+        Ok(())
+    }
+
+    /// Shortens the next step of a started run to at most `dt` seconds; the
+    /// steps after it follow the CFL condition again. The stop criteria that
+    /// count steps (`max_steps`, no new cells) count it as a full one.
+    pub fn shorten_next_step(&mut self, dt: f32) -> Result<()> {
+        if self.state < SimulationState::Running {
+            bail!("Only a started run has a next step; call run_n_steps first");
+        }
+        if self.ensemble_size() > 1 {
+            bail!("The members of an ensemble take steps of their own length");
+        }
+        if dt.is_nan() || dt <= 0.0 {
+            bail!("The step must take longer than 0 s, not {dt} s");
+        }
+        if dt < self.sim_info.dt {
+            let buffer = self
+                .orchestrator
+                .resources
+                .get_buffer(&BufferName::SimInfo)
+                .ok_or_else(|| anyhow::anyhow!("SimInfo buffer not found"))?;
+            self.orchestrator.queue.write_buffer(
+                buffer,
+                std::mem::offset_of!(SimInfo, dt) as u64,
+                bytemuck::bytes_of(&dt),
+            );
+            self.sim_info.dt = dt;
+        }
         Ok(())
     }
 
@@ -7760,6 +7790,31 @@ fn test_trajectory() {
             assert_eq!(sim.sim_info.timestep, 33);
             assert!(advance(&mut sim, 33) == saved, "{model}: restored state");
             assert!(advance(&mut sim, 80) == later, "{model}: continued run");
+
+            // back from a shortened step
+            sim.restore_checkpoint(&checkpoint)
+                .expect("Failed to restore");
+            let (start, dt) = (sim.sim_info.elapsed_time, sim.sim_info.dt);
+            assert!(sim.shorten_next_step(0.0).is_err());
+            sim.shorten_next_step(2.0 * dt).expect("Failed to shorten");
+            assert_eq!(sim.sim_info.dt, dt, "{model}: a step never gets longer");
+            sim.shorten_next_step(0.25 * dt).expect("Failed to shorten");
+            block_on(sim.run_n_steps(1)).expect("Failed to step");
+            let taken = sim.sim_info.elapsed_time - start;
+            assert!(
+                (taken - 0.25 * dt).abs() < 1e-3 * dt,
+                "{model}: {taken} s instead of a quarter of {dt} s"
+            );
+            assert!(
+                sim.sim_info.dt > 0.5 * dt,
+                "{model}: only one step is short"
+            );
+            sim.restore_checkpoint(&checkpoint)
+                .expect("Failed to restore");
+            assert!(
+                advance(&mut sim, 80) == later,
+                "{model}: after a short step"
+            );
 
             // back from a finished run
             advance(&mut sim, u32::MAX);
