@@ -1764,8 +1764,7 @@ pub struct Settings {
     pub sim_model: Option<SimModel>,
     pub batch_compute_steps: Option<u32>,
     /// Steps between particle sorts for the tile-sorted P2G of the grid flow models (default 25);
-    /// 0 disables it. Only integer-atomic devices sort: devices with float atomics always use the
-    /// direct P2G, which deposits without quantization.
+    /// 0 disables it and every particle adds to the grid with global atomics.
     pub particle_sort_interval: Option<u32>,
     pub friction_model: Option<FrictionModel>,
     pub released_particles_per_cell: Option<u32>,
@@ -2003,10 +2002,35 @@ pub struct Settings {
     pub center_of_mass_biggest_blob: Option<bool>,
 }
 
+/// Replaces the list of all settings in serde's unknown field error with the
+/// one spelled most like the unknown field. `None` for other errors and where
+/// no setting is similar: at most a third of the characters may differ.
+fn suggest_setting(message: &str) -> Option<String> {
+    let (unknown, expected) = message
+        .strip_prefix("unknown field `")?
+        .split_once("`, expected one of `")?;
+    let (settings, position) = expected.rsplit_once('`')?;
+    let normalized = unknown.to_lowercase().replace(['-', ' '], "_");
+    let max_distance = normalized.chars().count().max(3) / 3;
+    let (_, setting) = settings
+        .split("`, `")
+        .map(|setting| (strsim::damerau_levenshtein(&normalized, setting), setting))
+        .filter(|(distance, _)| *distance <= max_distance)
+        .min_by_key(|(distance, _)| *distance)?;
+    Some(format!(
+        "unknown field `{unknown}`, did you mean `{setting}`?{position}"
+    ))
+}
+
 impl Settings {
     pub fn loads(json_str: &str) -> io::Result<Self> {
         let settings: Settings = serde_json::from_str(json_str).map_err(|e| {
-            io::Error::new(io::ErrorKind::InvalidData, format!("Invalid settings: {e}"))
+            let message = e.to_string();
+            let message = suggest_setting(&message).unwrap_or(message);
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid settings: {message}"),
+            )
         })?;
         Ok(settings)
     }
@@ -2418,6 +2442,30 @@ mod tests {
         // an alias would turn a value rasters ignored into an override
         let error = Settings::loads(r#"{"slab_thickness_factor": 1.0}"#).unwrap_err();
         assert!(error.to_string().contains("slab_thickness_factor"));
+    }
+
+    #[test_log::test]
+    fn test_unknown_setting_suggests_the_similar_one() {
+        for (unknown, setting) in [
+            ("integer_atomicss", "integer_atomics"),
+            ("max_step", "max_steps"),
+            ("Friction-Coefficent", "friction_coefficient"),
+            ("clf", "cfl"),
+        ] {
+            let error = Settings::loads(&format!("{{\"{unknown}\": 1}}")).unwrap_err();
+            let expected = format!(
+                "Invalid settings: unknown field `{unknown}`, did you mean `{setting}`? at line 1"
+            );
+            assert!(error.to_string().starts_with(&expected), "{error}");
+        }
+    }
+
+    #[test_log::test]
+    fn test_unknown_setting_without_a_similar_one_lists_all() {
+        let error = Settings::loads(r#"{"wind_speed": 1.0}"#).unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("unknown field `wind_speed`, expected one of `outlines_path`"));
+        assert!(error.contains("`integer_atomics`"));
     }
 
     #[test_log::test]

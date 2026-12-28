@@ -5,10 +5,14 @@
 // each non-zero node sum of its node box with one global atomic (the slots
 // outside the box stay zero); otherwise it falls back to
 // direct global atomics. On the integer-atomic grid both paths give identical
-// grids. Float-atomic devices never run this shader (see prepare_particle_sort):
-// the shared tile quantizes, naga allows atomic<f32> only in storage memory,
-// and an f32 compare-exchange tile was ~3x slower than the direct float P2G.
-// Its float variant still has to compile, because every pipeline is built.
+// grids.
+// The float-atomic variant keeps integer atomics in the shared tile, because
+// naga allows atomic<f32> only in storage memory and an f32 compare-exchange
+// tile was ~3x slower than the direct float P2G. Its fixed point units are
+// those of the workgroup instead of the grid (workgroup_tile_units): sized from
+// the workgroup's heaviest and fastest particle they resolve about an f32
+// epsilon of it, so the tile rounds like the f32 sums it replaces. A deposit
+// too light for them (MIN_TILE_MASS_UNITS) goes straight to the float grid.
 @group(0) @binding(1) var<storage, read_write> sim_info: array<SimInfo>;
 @group(0) @binding(2) var<storage> particles_position: array<vec2<f32>>;
 @group(0) @binding(3) var<storage> particles_velocity: array<vec2<f32>>;
@@ -43,6 +47,23 @@ var<workgroup> tile_momentum_z: array<atomic<i32>, SHARED_TILE_NODES>;
 var<workgroup> box_min: array<atomic<u32>, 2>;
 var<workgroup> box_max: array<atomic<u32>, 2>;
 var<workgroup> box: vec4<u32>;
+// atomic_float // largest particle mass and bound of the momentum components in the workgroup,
+// atomic_float // as f32 bits, which order like u32 for positive numbers
+// atomic_float var<workgroup> range_max: array<atomic<u32>, 2>;
+// atomic_float var<workgroup> shared_units: vec4f;
+// atomic_float // this workgroup's copy of shared_units: tile units per kg (x) and per kg m/s (y),
+// atomic_float // kg (z) and kg m/s (w) per tile unit
+// atomic_float var<private> tile_units: vec4f;
+
+// atomic_float // Largest share of a node in the deposits of a workgroup: all its particles with
+// atomic_float // the largest stencil weight, 0.75^2.
+// atomic_float const MAX_NODE_SHARE: f32 = 0.5625 * f32(P2G_SORTED_WG_SIZE);
+// atomic_float // Lighter deposits (stencil corners, light particles beside heavy ones) skip the
+// atomic_float // tile: rounded to a few units they would give a node that holds little else a
+// atomic_float // wrong velocity.
+// atomic_float const MIN_TILE_MASS_UNITS: f32 = 256.0;
+// atomic_float // smaller units (kg, kg m/s) stand for an empty range and could overflow 1 / unit
+// atomic_float const MIN_TILE_UNIT: f32 = 1e-30;
 
 struct SortedParticle {
     valid: bool,
@@ -57,17 +78,19 @@ fn p2g_2d_sorted(
     @builtin(workgroup_id) wid: vec3u,
 ) {
     let particle = load_sorted_particle(lid.x, wid.x);
+    let deposits = particle.valid; // no_atomic_float
+    // atomic_float let deposits = particle.valid && record_range(particle.p_idx, 0.0);
     let node_box = shared_node_box(lid.x);
     if node_box.x > node_box.z {
         return; // no valid particle in this workgroup
     }
     if !box_fits_tile(node_box) {
-        if particle.valid {
+        if deposits {
             transfer_p2g_with_affine(particle.p_idx, particles_affine_matrix[particle.p_idx]);
         }
         return;
     }
-    if particle.valid {
+    if deposits {
         deposit_to_tile(particle, node_box);
     }
     workgroupBarrier();
@@ -83,13 +106,16 @@ fn p2g_3d_sorted(
 ) {
     member = wid.z;
     let particle = load_sorted_particle(lid.x, wid.x);
+    // a flying particle only widens the node box
+    // atomic_float let state = select(0u, particles_state[particle.p_idx], particle.valid);
+    // atomic_float let deposits = particle.valid && (state & PARTICLE_FLYING) == 0u
+    // atomic_float     && record_range(particle.p_idx, z_velocity_bound(particle.p_idx));
     let node_box = shared_node_box(lid.x);
     if node_box.x > node_box.z {
         return; // no valid particle in this workgroup
     }
-    // a flying particle only widens the node box
-    let state = select(0u, particles_state[particle.p_idx], particle.valid);
-    let deposits = particle.valid && (state & PARTICLE_FLYING) == 0u;
+    let state = select(0u, particles_state[particle.p_idx], particle.valid); // no_atomic_float
+    let deposits = particle.valid && (state & PARTICLE_FLYING) == 0u; // no_atomic_float
     if deposits && (sim_settings.flags & SIM_FLAG_GRID_OCCUPIED) != 0u {
         atomicOr(&grid_occupied[node_index(position_to_cell(particles_position[particle.p_idx]))], 1u);
     }
@@ -106,7 +132,7 @@ fn p2g_3d_sorted(
     flush_tile_3d(lid.x, node_box);
 }
 
-// Must be called in uniform control flow, it contains barriers.
+// Must be called in uniform control flow, it contains a barrier.
 fn load_sorted_particle(lane: u32, group: u32) -> SortedParticle {
     if lane == 0u {
         atomicStore(&box_min[0], 0xFFFFFFFFu);
@@ -133,17 +159,21 @@ fn load_sorted_particle(lane: u32, group: u32) -> SortedParticle {
         atomicMax(&box_max[0], particle.base_node.x);
         atomicMax(&box_max[1], particle.base_node.y);
     }
-    workgroupBarrier();
     return particle;
 }
 
-// Node range of the workgroup, identical in all invocations.
+// Node range of the workgroup, identical in all invocations; on the float grid
+// it also sets the units of the tile.
 fn shared_node_box(lane: u32) -> vec4u {
+    workgroupBarrier();
     if lane == 0u {
+        // atomic_float shared_units = workgroup_tile_units();
         box = vec4u(atomicLoad(&box_min[0]), atomicLoad(&box_min[1]),
                     atomicLoad(&box_max[0]), atomicLoad(&box_max[1]));
     }
-    return workgroupUniformLoad(&box);
+    let node_box = workgroupUniformLoad(&box); // a barrier, so shared_units is complete too
+    // atomic_float tile_units = shared_units;
+    return node_box;
 }
 
 fn box_fits_tile(node_box: vec4u) -> bool {
@@ -156,6 +186,61 @@ fn box_extent(node_box: vec4u) -> vec2u {
     return node_box.zw + vec2u(3u) - node_box.xy;
 }
 
+// atomic_float // Adds the particle to the range of the workgroup, with a bound of its speed in z.
+// atomic_float // False for a non-finite particle, which deposits nothing: it would leave every
+// atomic_float // deposit of the workgroup without units. Compares bits, because the NVIDIA compiler
+// atomic_float // drops NaN checks. Call before shared_node_box, which reads the range.
+// atomic_float fn record_range(p_idx: u32, z_bound: f32) -> bool {
+// atomic_float     let p_mass = particles_mass[p_idx];
+// atomic_float     let affine_matrix = particles_affine_matrix[p_idx];
+// atomic_float     // the stencil reaches 1.5 cells per axis
+// atomic_float     let bound = abs(particles_velocity[p_idx]) + 1.5 * (abs(affine_matrix[0]) + abs(affine_matrix[1]));
+// atomic_float     let mass_bits = bitcast<u32>(p_mass);
+// atomic_float     let momentum_bits = bitcast<u32>(p_mass * max(max(bound.x, bound.y), z_bound));
+// atomic_float     let sum_bits = bitcast<u32>(p_mass * (bound.x + bound.y + z_bound));
+// atomic_float     // also false for negative numbers, whose sign is the top bit
+// atomic_float     if max(max(mass_bits, momentum_bits), sum_bits) >= 0x7F800000u {
+// atomic_float         return false;
+// atomic_float     }
+// atomic_float     atomicMax(&range_max[0], mass_bits);
+// atomic_float     atomicMax(&range_max[1], momentum_bits);
+// atomic_float     return true;
+// atomic_float }
+
+// atomic_float fn z_velocity_bound(p_idx: u32) -> f32 {
+// atomic_float     let affine_z = abs(particles_affine_z[p_idx]);
+// atomic_float     return abs(particles_velocity_z[p_idx]) + 1.5 * (affine_z.x + affine_z.y);
+// atomic_float }
+
+// atomic_float // Fixed point units of the workgroup's tile (tile_units): as fine as they can be with
+// atomic_float // no node sum overflowing.
+// atomic_float fn workgroup_tile_units() -> vec4f {
+// atomic_float     let units = vec2f(
+// atomic_float         bitcast<f32>(atomicLoad(&range_max[0])) * (MAX_NODE_SHARE / QUANTIZATION_U32_RANGE),
+// atomic_float         bitcast<f32>(atomicLoad(&range_max[1])) * (MAX_NODE_SHARE / QUANTIZATION_I32_RANGE),
+// atomic_float     );
+// atomic_float     let per_unit = 1.0 / max(units, vec2f(MIN_TILE_UNIT));
+// atomic_float     return vec4f(select(vec2f(0.0), per_unit, units > vec2f(MIN_TILE_UNIT)), units);
+// atomic_float }
+
+// atomic_float // Adds mass and xy momentum of one particle on one node to the tile, or to the grid
+// atomic_float // when they are too light for the tile; returns whether the tile took them.
+// atomic_float fn deposit_node(tile_idx: u32, node: vec2u, node_mass: f32, momentum: vec2f) -> bool {
+// atomic_float     let mass_units = node_mass * tile_units.x;
+// atomic_float     if mass_units < MIN_TILE_MASS_UNITS {
+// atomic_float         let idx = node_index(node);
+// atomic_float         if node_mass != 0.0 { atomicAdd(&grid_mass_atomic[idx], node_mass); }
+// atomic_float         if momentum.x != 0.0 { atomicAdd(&grid_momentum_atomic[idx * 2u], momentum.x); }
+// atomic_float         if momentum.y != 0.0 { atomicAdd(&grid_momentum_atomic[idx * 2u + 1u], momentum.y); }
+// atomic_float         return false;
+// atomic_float     }
+// atomic_float     atomicAdd(&tile_mass[tile_idx], u32(round(mass_units)));
+// atomic_float     let momentum_units = vec2i(round(momentum * tile_units.y));
+// atomic_float     if momentum_units.x != 0 { atomicAdd(&tile_momentum_x[tile_idx], momentum_units.x); }
+// atomic_float     if momentum_units.y != 0 { atomicAdd(&tile_momentum_y[tile_idx], momentum_units.y); }
+// atomic_float     return true;
+// atomic_float }
+
 fn deposit_to_tile(particle: SortedParticle, node_box: vec4u) {
     let p_mass = particles_mass[particle.p_idx];
     let p_velocity = particles_velocity[particle.p_idx];
@@ -166,12 +251,14 @@ fn deposit_to_tile(particle: SortedParticle, node_box: vec4u) {
             let distance = calculate_distance_to_node(particle.grid_pos, node_coords);
             let local = node_coords - node_box.xy;
             let tile_idx = local.y * SHARED_TILE + local.x;
-            // the integers of the direct path (transfer_p2g_with_affine)
-            let deposit = quantized_deposit(p_mass, p_velocity, affine_matrix, distance);
-            if deposit.mass == 0u { continue; }
-            atomicAdd(&tile_mass[tile_idx], deposit.mass);
-            if deposit.momentum.x != 0 { atomicAdd(&tile_momentum_x[tile_idx], deposit.momentum.x); }
-            if deposit.momentum.y != 0 { atomicAdd(&tile_momentum_y[tile_idx], deposit.momentum.y); }
+            // the integers of the direct path (transfer_p2g_with_affine) // no_atomic_float
+            let deposit = quantized_deposit(p_mass, p_velocity, affine_matrix, distance); // no_atomic_float
+            if deposit.mass == 0u { continue; } // no_atomic_float
+            atomicAdd(&tile_mass[tile_idx], deposit.mass); // no_atomic_float
+            if deposit.momentum.x != 0 { atomicAdd(&tile_momentum_x[tile_idx], deposit.momentum.x); } // no_atomic_float
+            if deposit.momentum.y != 0 { atomicAdd(&tile_momentum_y[tile_idx], deposit.momentum.y); } // no_atomic_float
+            // atomic_float let node_mass = p_mass * calculate_weight(distance);
+            // atomic_float deposit_node(tile_idx, node_coords, node_mass, node_mass * (p_velocity - affine_matrix * distance));
         }
     }
 }
@@ -195,17 +282,24 @@ fn deposit_3d_to_tile(particle: SortedParticle, node_box: vec4u) {
             let local = node_coords - node_box.xy;
             let tile_idx = local.y * SHARED_TILE + local.x;
             let node_mass = p_mass * weight;
-            let mass = quantize_mass(node_mass);
-            if mass == 0u { continue; } // no momentum without mass, see quantize_mass
+            let mass = quantize_mass(node_mass); // no_atomic_float
+            if mass == 0u { continue; } // no momentum without mass, see quantize_mass // no_atomic_float
             let affine_velocity = p_velocity - affine_matrix * distance;
             let affine_velocity_z = p_velocity_z - dot(affine_z, distance);
-            let momentum_x = quantize_momentum_component(node_mass * affine_velocity.x * momentum_factor());
-            let momentum_y = quantize_momentum_component(node_mass * affine_velocity.y * momentum_factor());
-            let momentum_z = quantize_momentum_component(node_mass * affine_velocity_z * momentum_factor());
-            atomicAdd(&tile_mass[tile_idx], mass);
-            if momentum_x != 0 { atomicAdd(&tile_momentum_x[tile_idx], momentum_x); }
-            if momentum_y != 0 { atomicAdd(&tile_momentum_y[tile_idx], momentum_y); }
-            if momentum_z != 0 { atomicAdd(&tile_momentum_z[tile_idx], momentum_z); }
+            let momentum_x = quantize_momentum_component(node_mass * affine_velocity.x * momentum_factor()); // no_atomic_float
+            let momentum_y = quantize_momentum_component(node_mass * affine_velocity.y * momentum_factor()); // no_atomic_float
+            let momentum_z = quantize_momentum_component(node_mass * affine_velocity_z * momentum_factor()); // no_atomic_float
+            atomicAdd(&tile_mass[tile_idx], mass); // no_atomic_float
+            if momentum_x != 0 { atomicAdd(&tile_momentum_x[tile_idx], momentum_x); } // no_atomic_float
+            if momentum_y != 0 { atomicAdd(&tile_momentum_y[tile_idx], momentum_y); } // no_atomic_float
+            if momentum_z != 0 { atomicAdd(&tile_momentum_z[tile_idx], momentum_z); } // no_atomic_float
+            // atomic_float let momentum_z = node_mass * affine_velocity_z;
+            // atomic_float if deposit_node(tile_idx, node_coords, node_mass, node_mass * affine_velocity) {
+            // atomic_float     let momentum_z_units = i32(round(momentum_z * tile_units.y));
+            // atomic_float     if momentum_z_units != 0 { atomicAdd(&tile_momentum_z[tile_idx], momentum_z_units); }
+            // atomic_float } else if momentum_z != 0.0 {
+            // atomic_float     atomicAdd(&grid_momentum_z_atomic[node_index(node_coords)], momentum_z);
+            // atomic_float }
         }
     }
 }
@@ -234,7 +328,7 @@ fn flush_tile_3d(lane: u32, node_box: vec4u) {
             flush_node(tile_idx, idx);
             let momentum_z = atomicLoad(&tile_momentum_z[tile_idx]);
             if momentum_z != 0 { atomicAdd(&grid_momentum_z_atomic[idx], momentum_z); } // no_atomic_float
-            // atomic_float if momentum_z != 0 { atomicAdd(&grid_momentum_z_atomic[idx], f32(momentum_z) * inv_momentum_factor()); }
+            // atomic_float if momentum_z != 0 { atomicAdd(&grid_momentum_z_atomic[idx], f32(momentum_z) * tile_units.w); }
         }
     }
 }
@@ -247,9 +341,9 @@ fn flush_node(tile_idx: u32, idx: u32) {
     if mass != 0u { atomicAdd(&grid_mass_atomic[idx], mass); } // no_atomic_float
     if momentum_x != 0 { atomicAdd(&grid_momentum_atomic[idx * 2u], momentum_x); } // no_atomic_float
     if momentum_y != 0 { atomicAdd(&grid_momentum_atomic[idx * 2u + 1u], momentum_y); } // no_atomic_float
-    // atomic_float if mass != 0u { atomicAdd(&grid_mass_atomic[idx], f32(mass) * inv_mass_factor()); }
-    // atomic_float if momentum_x != 0 { atomicAdd(&grid_momentum_atomic[idx * 2u], f32(momentum_x) * inv_momentum_factor()); }
-    // atomic_float if momentum_y != 0 { atomicAdd(&grid_momentum_atomic[idx * 2u + 1u], f32(momentum_y) * inv_momentum_factor()); }
+    // atomic_float if mass != 0u { atomicAdd(&grid_mass_atomic[idx], f32(mass) * tile_units.z); }
+    // atomic_float if momentum_x != 0 { atomicAdd(&grid_momentum_atomic[idx * 2u], f32(momentum_x) * tile_units.w); }
+    // atomic_float if momentum_y != 0 { atomicAdd(&grid_momentum_atomic[idx * 2u + 1u], f32(momentum_y) * tile_units.w); }
 }
 
 // import transfer_p2g_z.wgsl;

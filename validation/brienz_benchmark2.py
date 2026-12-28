@@ -16,8 +16,11 @@ the members of one ensemble (``PySimulation.set_ensemble``): they share the DEM,
 analysis and the seeded release, and run in the same GPU dispatches with the member index in the
 workgroup z coordinate. Each member has its own grid, particles, mu and xi, time step and stop
 criteria, so its results are those of a single run with its parameters, bit for bit on the integer
-grid (``--check-sequential N`` reruns N members one at a time and asserts it). Its run info (time
-steps, stop flags, center-of-mass travel with ``--center-of-mass``) is written per run to runs.csv.
+grid. On NVIDIA GPUs with Vulkan this ends after about 3 s of stepping, so later ensembles can
+differ by rounding (docs/model_conventions.md, "Repeatability"). ``--check-sequential N`` therefore
+reruns N members one at a time and asserts that their peak fields agree within 1 %. The run info of
+a member (time steps, stop flags, center-of-mass travel with ``--center-of-mass``) is written per run to
+runs.csv.
 
 The grid passes run only on the 16x16 tiles that hold particles (``enable_active_tiles``;
 ``--no-active-tiles`` runs them on the whole grid, for comparison).
@@ -218,11 +221,17 @@ def run_ensembles(
     return t_end - t_start, rows, phases
 
 
+# Largest difference of a peak field between an ensemble member and its single run, as the L2 norm
+# relative to the single run. Rounding on NVIDIA GPUs stays below 0.3 %, while the peak velocities of
+# two neighbouring runs of the grid differ by at least 1.9 %, so members mixed up still fail.
+SEQUENTIAL_TOLERANCE = 0.01
+
+
 def check_sequential(
     grid, data_dir: Path, out_dir: Path, count: int, gpu, active_tiles: bool
 ) -> None:
     """Reruns ``count`` runs spread over the grid one at a time and asserts that their peak fields
-    equal the ones the ensembles wrote, bit for bit (the integer grid repeats exactly)."""
+    agree with the ones the ensembles wrote within SEQUENTIAL_TOLERANCE."""
     import avalanchers
 
     pft = np.load(out_dir / "peak_flow_thickness.npy", mmap_mode="r")
@@ -231,19 +240,33 @@ def check_sequential(
     sim.create(base_settings(data_dir, RESOLUTION, active_tiles))
     sim.store_initial_state()
     indices = np.unique(np.linspace(0, len(grid) - 1, count).round().astype(int))
+    identical = 0
+    largest = 0.0
     for index in indices:
         mu, xi = grid[index]
         sim.update_settings({"friction_coefficient": mu, "drag_coefficient": xi})
         sim.restore_initial_state()
         run_to_end_time(sim)
-        np.testing.assert_array_equal(
-            sim.peak_flow_thickness, pft[index], f"run {index}: peak flow thickness"
-        )
-        np.testing.assert_array_equal(
-            sim.peak_velocity, pv[index], f"run {index}: peak velocity"
-        )
+        same = True
+        for name, single, member in (
+            ("peak flow thickness", sim.peak_flow_thickness, pft[index]),
+            ("peak velocity", sim.peak_velocity, pv[index]),
+        ):
+            same &= np.array_equal(single, member)
+            difference = float(np.linalg.norm(member - single) / np.linalg.norm(single))
+            # also fails for NaN
+            if not difference <= SEQUENTIAL_TOLERANCE:
+                raise AssertionError(
+                    f"run {index} (mu = {mu:.3f}, xi = {xi:.0f}): the {name} of the ensemble "
+                    f"member differs by {difference:.2%} from its single run, more than "
+                    f"{SEQUENTIAL_TOLERANCE:.0%}"
+                )
+            largest = max(largest, difference)
+        identical += same
     print(
-        f"{len(indices)} runs rerun one at a time match their ensemble members bit for bit"
+        f"{len(indices)} runs rerun one at a time agree with their ensemble members: {identical} "
+        f"bit for bit, the others within {100 * largest:.2g} % (relative L2 norm, "
+        f"{100 * SEQUENTIAL_TOLERANCE:.0f} % allowed)"
     )
 
 
@@ -462,7 +485,8 @@ def main() -> None:
         type=int,
         default=0,
         metavar="N",
-        help="rerun N runs one at a time and assert they equal their ensemble members",
+        help="rerun N runs one at a time and assert that their peak fields agree "
+        "with their ensemble members within 1 %% (L2 norm)",
     )
     parser.add_argument(
         "--sequential",
@@ -523,6 +547,12 @@ def main() -> None:
         default=1.0,
         help="peak flow velocity in m/s a run must reach in a cell, for the plot (default 1)",
     )
+    parser.add_argument(
+        "--float-atomics",
+        action="store_true",
+        help="accumulate the grid with float atomics where the GPU has them (runs no longer "
+        "repeat bit for bit)",
+    )
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     parser.add_argument(
         "--out-dir", type=Path, default=REPO_ROOT / "outputs" / "brienz_benchmark2"
@@ -531,12 +561,16 @@ def main() -> None:
     args.zarr = not args.npy
     if args.profile:
         os.environ["BRIENZ_PROFILE"] = "1"
+    if args.float_atomics:
+        os.environ["BRIENZ_FLOAT_ATOMICS"] = "1"
     if not args.sequential and args.workers != 1:
         parser.error("--workers needs --sequential")
     if args.sequential and (args.center_of_mass or args.check_sequential):
         parser.error("--center-of-mass and --check-sequential need ensembles")
     if args.check_sequential and args.zarr:
         parser.error("--check-sequential compares the .npy outputs, it needs --npy")
+    if args.check_sequential and args.float_atomics:
+        parser.error("--check-sequential needs the integer grid, float runs do not repeat exactly")
     if args.ensemble_size < 1:
         parser.error("--ensemble-size must be at least 1")
 

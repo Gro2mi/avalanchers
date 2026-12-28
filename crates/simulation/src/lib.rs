@@ -6734,28 +6734,37 @@ fn test_trajectory() {
 
     #[test_log::test]
     fn test_sorted_p2g_matches_direct_p2g() {
-        // integer grid sums do not depend on the deposit order, so the
-        // tile-sorted P2G must reproduce the direct P2G up to the rounding of
-        // single contributions (forced with integer_atomics, so this runs on
-        // float-atomic GPUs as well)
+        // the tile-sorted P2G must reproduce the direct P2G up to the rounding
+        // of single contributions, on the integer grid (forced with
+        // integer_atomics, so this runs on float-atomic GPUs as well) and on
+        // the float grid
         for model in [
             SimModel::Curvilinear,
             SimModel::TerrainFollowing,
             SimModel::GlobalCartesian,
         ] {
-            check_sorted_p2g_matches_direct_p2g(model);
+            for integer_atomics in [true, false] {
+                check_sorted_p2g_matches_direct_p2g(model, integer_atomics);
+            }
         }
     }
 
-    fn check_sorted_p2g_matches_direct_p2g(model: SimModel) {
+    fn check_sorted_p2g_matches_direct_p2g(model: SimModel, integer_atomics: bool) {
+        let supported = block_on(Simulation::new())
+            .expect("Failed to create Simulation")
+            .orchestrator
+            .float32_atomic_supported();
+        if !integer_atomics && !supported {
+            info!("{model}: no float atomics, only the integer grid is compared");
+            return;
+        }
         let run = |sort_interval: u32| {
             let mut sim = setup_simple_sim(30.0, 5.0);
-            // the integer grid, also on float-atomic GPUs
             sim.update_settings(&Settings {
-                integer_atomics: Some(true),
+                integer_atomics: Some(integer_atomics),
                 ..Default::default()
             })
-            .expect("Failed to select integer atomics");
+            .expect("Failed to select the atomic variant");
             sim.settings.sim_model = model.as_int();
             sim.particle_placement = ParticlePlacement::Random;
             sim.orchestrator.particle_sort_interval = sort_interval;
@@ -6770,11 +6779,11 @@ fn test_trajectory() {
             sim.set_release_areas(&release)
                 .expect("Failed to set release");
             block_on(sim.run_n_steps(40)).expect("Failed to run");
-            assert!(!sim.orchestrator.has_float32_atomic());
+            assert_eq!(sim.orchestrator.has_float32_atomic(), !integer_atomics);
             assert_eq!(
                 sim.orchestrator.particle_sort_enabled(),
                 sort_interval > 0,
-                "{model}: the integer grid sorts"
+                "{model}: the grid sorts with an interval"
             );
             let positions = block_on(sim.fetch_particles_position())
                 .expect("Failed to fetch positions")
@@ -6794,16 +6803,26 @@ fn test_trajectory() {
         // may contract the weights differently and flip a rounding by one
         // unit, which 40 steps grow to ~1e-5 of the node values.
         let assert_close = |direct: &[u32], sorted: &[u32], signed: bool, name: &str| {
-            let value = |v: u32| if signed { v as i32 as f64 } else { v as f64 };
+            let value = |v: u32| match (integer_atomics, signed) {
+                (false, _) => f32::from_bits(v) as f64,
+                (true, true) => v as i32 as f64,
+                (true, false) => v as f64,
+            };
             let max = direct.iter().map(|&v| value(v).abs()).fold(0.0, f64::max);
             let worst = direct
                 .iter()
                 .zip(sorted)
                 .map(|(&d, &s)| (value(d) - value(s)).abs())
                 .fold(0.0, f64::max);
+            info!(
+                "{model}, integer atomics {integer_atomics}: sorted {name} differs by {:.2e} of \
+                 the maximum",
+                worst / max
+            );
             assert!(
                 worst <= 1e-4 * max,
-                "{model}: sorted {name} differs by {worst} of {max}"
+                "{model}, integer atomics {integer_atomics}: sorted {name} differs by {worst} \
+                 of {max}"
             );
         };
         assert_close(&direct_mass, &sorted_mass, false, "mass");
@@ -8450,10 +8469,32 @@ fn test_trajectory() {
             SimModel::TerrainFollowing,
             SimModel::GlobalCartesian,
         ] {
-            let Some(loss) = light_flow_margin_loss(model, false) else {
+            let Some(loss) = light_flow_margin_loss(model, false, 1.0) else {
                 info!("{model}: no float atomics, the integer grid quantizes light deposits");
                 return;
             };
+            assert!(
+                loss <= 1e-3,
+                "{model}: a particle's velocity changed by {loss} of its uniform speed"
+            );
+        }
+    }
+
+    /// The shared tile of the sorted P2G sizes its fixed point units by the
+    /// heaviest particle of a workgroup. Particles a thousand times lighter at
+    /// the margin beside them must still keep their velocity on the float grid.
+    #[test_log::test]
+    fn test_light_margin_beside_heavy_particles_keeps_its_velocity() {
+        for model in [
+            SimModel::Curvilinear,
+            SimModel::TerrainFollowing,
+            SimModel::GlobalCartesian,
+        ] {
+            let Some(loss) = light_flow_margin_loss(model, false, 1e-3) else {
+                info!("{model}: no float atomics, the integer grid quantizes light deposits");
+                return;
+            };
+            info!("{model}: light margin change {loss:.2e} of the speed");
             assert!(
                 loss <= 1e-3,
                 "{model}: a particle's velocity changed by {loss} of its uniform speed"
@@ -8472,7 +8513,7 @@ fn test_trajectory() {
             SimModel::TerrainFollowing,
             SimModel::GlobalCartesian,
         ] {
-            let loss = light_flow_margin_loss(model, true).expect("integer grid always runs");
+            let loss = light_flow_margin_loss(model, true, 1.0).expect("integer grid always runs");
             info!("{model}: integer grid margin change {loss:.2e} of the speed");
             assert!(
                 loss <= INTEGER_MARGIN_LOSS,
@@ -8491,7 +8532,13 @@ fn test_trajectory() {
     /// Worst relative velocity change of a forceless uniform flow (0.02 m, 64
     /// particles per cell, 1.6 kg particles) after five steps, on the integer
     /// or the float grid; `None` when float atomics are asked for but missing.
-    fn light_flow_margin_loss(model: SimModel, integer_atomics: bool) -> Option<f32> {
+    /// The particles of the downstream release cells get `margin_mass` times
+    /// their mass.
+    fn light_flow_margin_loss(
+        model: SimModel,
+        integer_atomics: bool,
+        margin_mass: f32,
+    ) -> Option<f32> {
         const N: usize = 24;
         const CELL_SIZE: f32 = 5.0;
         const VELOCITY: [f32; 2] = [1.5, 0.5];
@@ -8523,6 +8570,24 @@ fn test_trajectory() {
             .expect("Failed to set release");
         block_on(sim.prepare()).expect("Failed to prepare margin test");
         let count = sim.number_particles as usize;
+        if margin_mass != 1.0 {
+            let positions = block_on(sim.fetch_particles_position())
+                .expect("Failed to read positions")
+                .clone();
+            let mut masses: Vec<f32> =
+                block_on(sim.orchestrator.read_buffer(BufferName::ParticlesMass))
+                    .expect("Failed to read masses");
+            for (mass, position) in masses.iter_mut().zip(&positions) {
+                if position[0] > 14.0 * CELL_SIZE {
+                    *mass *= margin_mass;
+                }
+            }
+            block_on(
+                sim.orchestrator
+                    .write_buffer(BufferName::ParticlesMass, &masses),
+            )
+            .expect("Failed to write the masses");
+        }
         block_on(
             sim.orchestrator
                 .write_buffer(BufferName::ParticlesVelocity, &vec![VELOCITY; count]),
@@ -8546,8 +8611,7 @@ fn test_trajectory() {
             .expect("Failed to seed vertical affine vectors");
         }
         block_on(sim.run_n_steps(5)).expect("Failed to advance margin test");
-        // the sorted tile is for the integer grid only
-        assert_eq!(sim.orchestrator.particle_sort_enabled(), integer_atomics);
+        assert!(sim.orchestrator.particle_sort_enabled());
         let speed = VELOCITY[0].hypot(VELOCITY[1]);
         let velocities =
             block_on(sim.fetch_particles_velocity()).expect("Failed to read velocities");

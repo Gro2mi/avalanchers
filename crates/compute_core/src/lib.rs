@@ -3487,17 +3487,6 @@ impl ComputeOrchestrator {
         if self.particle_sort_interval == 0 {
             return Ok(());
         }
-        // The shared tile of the sorted P2G accumulates in integer atomics,
-        // which quantize every contribution (SimSettings::mass_factor);
-        // float-atomic devices deposit exactly with the direct P2G, which is
-        // also faster there than the tile (no float atomics in workgroup
-        // memory).
-        if self.has_float32_atomic {
-            debug!(
-                "Float atomics available; transferring to the grid without sorting the particles"
-            );
-            return Ok(());
-        }
         // 8x8-cell tiles, see sort_particles.wgsl; bins, ranks and the sorted
         // order per ensemble member, the order holding buffer indices
         let number_bins =

@@ -84,9 +84,10 @@ def base_settings(data_dir: Path, resolution: int, active_tiles: bool = True) ->
         "max_time": END_TIME,
         # not part of the paper's model; costs two passes per step
         "enable_center_of_mass": False,
-        # fixed-point grid even on GPUs with float atomics: the sorted P2G accumulates in
-        # workgroup memory and issues far fewer global atomics (faster on NVIDIA)
-        "integer_atomics": True,
+        # fixed-point grid even on GPUs with float atomics: its runs repeat bit for bit
+        # (on NVIDIA GPUs until the driver recompiles the shaders, see docs/model_conventions.md,
+        # Repeatability; --float-atomics selects the float grid)
+        "integer_atomics": not float_atomics(),
         # grid passes only on the tiles that hold particles (same results)
         "enable_active_tiles": active_tiles,
         # GPU time per pass (--profile); separate compute passes make the run slower
@@ -95,6 +96,12 @@ def base_settings(data_dir: Path, resolution: int, active_tiles: bool = True) ->
         # max_time ends the runs, and run_to_end_time checks that it did
         "max_steps": 10_000,
     }
+
+
+def float_atomics() -> bool:
+    """Whether the runs use the float-atomic grid (``--float-atomics``, inherited by worker
+    processes) instead of the integer one."""
+    return os.environ.get("BRIENZ_FLOAT_ATOMICS") == "1"
 
 
 def profiling() -> bool:
