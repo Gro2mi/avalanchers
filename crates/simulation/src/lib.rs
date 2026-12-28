@@ -36,7 +36,8 @@
 
 use anyhow::{Result, bail};
 use compute_core::{
-    ComputeOrchestrator, GpuCache, ParticleState, SimInfo, SimInfoFlags, TextureRgba, TimestepData,
+    ComputeOrchestrator, GpuCache, ParticleState, RunCheckpoint, SimInfo, SimInfoFlags,
+    TextureRgba, TimestepData,
     buffers::{AtomicValues, BufferName, CenterOfMassResult, MemberParameters, TextureName},
     dem::{Bounds, Dem, StableHasher},
     evaluation::MassMovementEvaluation,
@@ -113,6 +114,27 @@ struct ReleaseConfig {
     release_slope_width: Option<f32>,
     release_slope_smoothing_length: Option<f32>,
     particle_placement: ParticlePlacement,
+}
+
+/// State of a run between two steps, kept on the GPU; see
+/// [`Simulation::save_checkpoint`].
+pub struct Checkpoint {
+    run: RunCheckpoint,
+    settings: SimSettings,
+    sim_info: SimInfo,
+    state: SimulationState,
+}
+
+impl Checkpoint {
+    /// Timestep the checkpoint was saved at.
+    pub fn timestep(&self) -> u32 {
+        self.sim_info.timestep
+    }
+
+    /// GPU memory the checkpoint takes, in bytes.
+    pub fn size(&self) -> u64 {
+        self.run.size()
+    }
 }
 
 /// Settings the stored initial particles were prepared with.
@@ -1817,6 +1839,38 @@ impl Simulation {
     /// Whether [`Self::store_initial_state`] holds particles to restore.
     pub fn has_initial_state(&self) -> bool {
         self.initial_state.is_some()
+    }
+
+    /// Keeps the current state of a started run (see [`Self::run_n_steps`]) on
+    /// the GPU, so that [`Self::restore_checkpoint`] can return to it without
+    /// computing the steps before it again.
+    pub fn save_checkpoint(&self) -> Result<Checkpoint> {
+        if self.state < SimulationState::Running {
+            bail!("A checkpoint needs a started run; call run_n_steps first");
+        }
+        Ok(Checkpoint {
+            run: self.orchestrator.save_checkpoint()?,
+            settings: self.settings,
+            sim_info: self.sim_info,
+            state: self.state,
+        })
+    }
+
+    /// Returns to the state of `checkpoint`, from any later or earlier step of
+    /// a started run on the same terrain and release areas. Fails when the
+    /// settings changed since the checkpoint was saved.
+    pub fn restore_checkpoint(&mut self, checkpoint: &Checkpoint) -> Result<()> {
+        if self.state < SimulationState::Running {
+            bail!("A checkpoint can only be restored into a started run; call run_n_steps first");
+        }
+        if bytemuck::bytes_of(&self.settings) != bytemuck::bytes_of(&checkpoint.settings) {
+            bail!("The settings changed since the checkpoint was saved");
+        }
+        self.orchestrator.restore_checkpoint(&checkpoint.run)?;
+        self.gpu_cache.reset_simulation_result();
+        self.sim_info = checkpoint.sim_info;
+        self.state = checkpoint.state;
+        Ok(())
     }
 
     /// Advances the simulation by up to `steps` steps, automatically running
@@ -7646,6 +7700,87 @@ fn test_trajectory() {
             }
         } else {
             assert_eq!(left, right);
+        }
+    }
+
+    /// A run continued from a checkpoint must repeat the original one bit for
+    /// bit, in every buffer the steps write, no matter where the run was when
+    /// it was restored.
+    #[test_log::test]
+    fn test_checkpoint_continues_the_run_bit_for_bit() {
+        const STATE: [BufferName; 10] = [
+            BufferName::SimInfo,
+            BufferName::ParticlesPosition,
+            BufferName::ParticlesVelocity,
+            BufferName::ParticlesMass,
+            BufferName::ParticlesElevation,
+            BufferName::ParticlesState,
+            BufferName::GridMass,
+            BufferName::GridPeakVelocity,
+            BufferName::GridPeakFlowThickness,
+            BufferName::CenterOfMass,
+        ];
+        fn advance(sim: &mut Simulation, timestep: u32) -> Vec<Vec<u32>> {
+            // uneven batches: the state must not depend on where they end
+            while sim.sim_info.timestep < timestep && sim.state < SimulationState::Finished {
+                let steps = (timestep - sim.sim_info.timestep).min(7);
+                block_on(sim.run_n_steps(steps)).expect("Failed to step");
+            }
+            STATE
+                .iter()
+                .map(|name| {
+                    block_on(sim.orchestrator.read_buffer::<u32>(name.clone()))
+                        .expect("Failed to read the state")
+                })
+                .collect()
+        }
+        for model in [
+            SimModel::GlobalCartesian,
+            SimModel::TerrainFollowing,
+            SimModel::Curvilinear,
+            SimModel::MpmDaC,
+            SimModel::SlidingBlock,
+        ] {
+            let mut sim = setup_restore_sim(model);
+            // only the integer grid repeats exactly
+            sim.orchestrator
+                .set_integer_atomics(true)
+                .expect("Failed to select the integer grid");
+            assert!(sim.save_checkpoint().is_err(), "nothing has run yet");
+            block_on(sim.store_initial_state()).expect("Failed to store initial state");
+            let saved = advance(&mut sim, 33);
+            let checkpoint = sim.save_checkpoint().expect("Failed to save");
+            assert_eq!(checkpoint.timestep(), 33);
+            let later = advance(&mut sim, 80);
+            assert!(saved != later, "{model}: the run stands still");
+
+            // back from a later step
+            sim.restore_checkpoint(&checkpoint)
+                .expect("Failed to restore");
+            assert_eq!(sim.sim_info.timestep, 33);
+            assert!(advance(&mut sim, 33) == saved, "{model}: restored state");
+            assert!(advance(&mut sim, 80) == later, "{model}: continued run");
+
+            // back from a finished run
+            advance(&mut sim, u32::MAX);
+            assert_eq!(sim.state, SimulationState::Finished);
+            sim.restore_checkpoint(&checkpoint)
+                .expect("Failed to restore");
+            assert_eq!(sim.state, SimulationState::Running);
+            assert!(advance(&mut sim, 80) == later, "{model}: after the end");
+
+            // forward from a rewound run
+            block_on(sim.restore_initial_state()).expect("Failed to rewind");
+            advance(&mut sim, 5);
+            sim.restore_checkpoint(&checkpoint)
+                .expect("Failed to restore");
+            assert!(advance(&mut sim, 80) == later, "{model}: after rewinding");
+
+            sim.settings.friction_coefficient += 0.1;
+            assert!(
+                sim.restore_checkpoint(&checkpoint).is_err(),
+                "{model}: other settings"
+            );
         }
     }
 

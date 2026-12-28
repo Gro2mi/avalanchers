@@ -8,6 +8,12 @@ All notable changes to this project might be documented in this file.
 
 - `avalanchers.main_deposit(sim, min_thickness=0.25, density=200.0)`: center of mass, mass and
   cells of the main deposit, the heaviest connected area with at least this flow thickness.
+- `Simulation::save_checkpoint` and `restore_checkpoint` (Rust): keep the state of a running
+  simulation on the GPU and continue from it again. On the integer grid the continued run repeats
+  the original bit for bit.
+- `live_sim`: pause button (`Space`), a timeline slider that shows the run at the handle while it is
+  dragged forward or back, and an info button that lists the shortcuts. The keys `1` and `2` are
+  swapped: `1` shows the peak flow thickness, now the default, and `2` the peak flow velocity.
 
 ### Fixed
 

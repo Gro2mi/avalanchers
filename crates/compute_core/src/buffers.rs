@@ -619,6 +619,11 @@ impl GpuResources {
         self.buffers.insert(name, buffer);
     }
 
+    /// The currently allocated buffers by name.
+    pub fn buffers(&self) -> impl Iterator<Item = (&BufferName, &Buffer)> {
+        self.buffers.iter()
+    }
+
     /// Returns the currently allocated buffers and their GPU allocation sizes.
     pub fn buffer_sizes(&self) -> Vec<(String, u64)> {
         self.buffers

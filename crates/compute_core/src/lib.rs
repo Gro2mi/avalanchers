@@ -997,6 +997,43 @@ const RUN_STATE_BUFFERS: [BufferName; 13] = [
     BufferName::GridVelocityZ,
 ];
 
+/// Copyable buffers a step never writes, so that a [`RunCheckpoint`] leaves
+/// them out: terrain and release inputs, and the scratch and results of the
+/// particle relaxation and the evaluation. Every other copyable buffer counts
+/// as run state.
+const NO_RUN_STATE_BUFFERS: [BufferName; 13] = [
+    BufferName::SlopeAngle,
+    BufferName::SlopeAspect,
+    BufferName::Roughness,
+    BufferName::ReleaseAreas,
+    BufferName::ForestCover,
+    BufferName::ParticlesPositionRelax,
+    BufferName::RelaxGridHead,
+    BufferName::ParticleNext,
+    BufferName::EvaluationResult,
+    BufferName::ChamferNearestRoi,
+    BufferName::ChamferNearestRoiSnapshot,
+    BufferName::ChamferNearestSim,
+    BufferName::ChamferNearestSimSnapshot,
+];
+
+/// State of a run between two steps, see
+/// [`ComputeOrchestrator::save_checkpoint`]. The copies stay on the GPU.
+pub struct RunCheckpoint {
+    buffers: Vec<(BufferName, wgpu::Buffer)>,
+    sim_model: u32,
+    steps_since_particle_sort: u32,
+    sorts_since_particle_reorder: u32,
+    written_step_slots: usize,
+}
+
+impl RunCheckpoint {
+    /// GPU memory the copies take, in bytes.
+    pub fn size(&self) -> u64 {
+        self.buffers.iter().map(|(_, copy)| copy.size()).sum()
+    }
+}
+
 pub struct ComputeOrchestrator {
     pub instance: Instance,
     pub adapter: Adapter,
@@ -4316,6 +4353,81 @@ impl ComputeOrchestrator {
                     .write_buffer(buffer, member * bytes.len() as u64, bytes);
             }
         }
+        Ok(())
+    }
+
+    /// Copies the state of the prepared run on the GPU, so that
+    /// [`Self::restore_checkpoint`] can continue it from here again.
+    pub fn save_checkpoint(&self) -> Result<RunCheckpoint> {
+        let sim_model = self
+            .prepared_model
+            .ok_or_else(|| anyhow!("Simulation has not been prepared"))?;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("Save checkpoint"),
+            });
+        let copyable = BufferUsages::COPY_SRC | BufferUsages::COPY_DST;
+        let buffers = self
+            .resources
+            .buffers()
+            .filter(|(name, buffer)| {
+                buffer.usage().contains(copyable) && !NO_RUN_STATE_BUFFERS.contains(name)
+            })
+            .map(|(name, source)| {
+                let copy = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&format!("checkpoint {name}")),
+                    size: source.size(),
+                    usage: copyable,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_buffer_to_buffer(source, 0, &copy, 0, source.size());
+                (name.clone(), copy)
+            })
+            .collect();
+        self.queue.submit(Some(encoder.finish()));
+        Ok(RunCheckpoint {
+            buffers,
+            sim_model,
+            steps_since_particle_sort: self.steps_since_particle_sort,
+            sorts_since_particle_reorder: self.sorts_since_particle_reorder,
+            written_step_slots: self.written_step_slots,
+        })
+    }
+
+    /// Puts the prepared run back to the state of `checkpoint`. The simulation
+    /// must be prepared with the settings the checkpoint was saved with.
+    pub fn restore_checkpoint(&mut self, checkpoint: &RunCheckpoint) -> Result<()> {
+        if self.prepared_model != Some(checkpoint.sim_model) {
+            return Err(anyhow!(
+                "The simulation is not prepared for the model of the checkpoint"
+            ));
+        }
+        let mut encoder = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("Restore checkpoint"),
+            });
+        for (name, copy) in &checkpoint.buffers {
+            let target = self
+                .resources
+                .get_buffer(name)
+                .ok_or_else(|| anyhow!("{name} buffer not found"))?;
+            if target.size() != copy.size() {
+                return Err(anyhow!(
+                    "{name} buffer was resized since the checkpoint was saved"
+                ));
+            }
+            encoder.copy_buffer_to_buffer(copy, 0, target, 0, copy.size());
+        }
+        self.queue.submit(Some(encoder.finish()));
+        self.steps_since_particle_sort = checkpoint.steps_since_particle_sort;
+        self.sorts_since_particle_reorder = checkpoint.sorts_since_particle_reorder;
+        self.written_step_slots = checkpoint.written_step_slots;
+        // the active tiles belong to the step the run was at: mark them anew,
+        // and clear what that step left on the rest of the grid
+        self.tiles_marked = false;
+        self.full_grid_step_pending = true;
         Ok(())
     }
 
