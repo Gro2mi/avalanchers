@@ -119,7 +119,6 @@ def plot_maps(full, tile, full_again, out_dir):
     import thesis_style as ts
 
     view = window(full)
-    xmin, _, ymin, _ = full["bounds"]
     cs = full["cell_size"]
     # metres from the lower left corner of the window
     ny, nx = full["dem"][view].shape
@@ -274,8 +273,10 @@ def main(argv=None):
     }
 
     lines = [
-        f"avaWog, {args.sim_model}, N_ppc = {args.particles_per_cell}, "
-        f"{full[0]['particles']} particles, {args.runs} runs per variant",
+        (
+            f"avaWog, {args.sim_model}, N_ppc = {args.particles_per_cell}, "
+            f"{full[0]['particles']} particles, {args.runs} runs per variant"
+        ),
         "differences between pairs of runs, median (max):",
     ]
     for key, (name, _, unit) in FIELDS.items():
