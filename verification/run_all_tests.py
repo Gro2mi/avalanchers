@@ -29,7 +29,7 @@ at sharp convex breaks: the double bump test (skipped for the other models)
 checks take-off at the first bump and landing on the second.
 
 Thesis output: every test writes thesis figures (vector PDF + 300 dpi PNG,
-15 cm text width, Computer Modern; see ``thesis_style.py``) to
+15 cm text width, DejaVu Sans; see ``thesis_style.py``) to
 ``<test>/pics/thesis`` - the similarity solution and dam break tests also an
 error CSV. The report lists them first, with captions, ahead of the
 AvaFrame-style quick-look figures, and the run directory gets booktabs
@@ -236,8 +236,7 @@ REPORT_PLOTS = {
             "thesis/simisol_errors.png",
             (
                 "Relative L2 and Lmax errors of flow thickness (a) and momentum (b) over "
-                "time; for the 3D model the momentum error is the 3D vector norm, markers "
-                "show the vertical component h*u_z."
+                "time; for the 3D model the momentum error is the 3D vector norm."
             ),
         ),
         (

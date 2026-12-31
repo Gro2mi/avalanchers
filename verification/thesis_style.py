@@ -1,8 +1,8 @@
 """Shared matplotlib style for the thesis figures of the verification tests.
 
-Matches the thesis layout (12pt book class, Computer Modern, 15 cm text
-width, small captions): figures are sized in centimeters of the text width,
-use Computer Modern for text and math, 9 pt labels and a colour-blind safe
+Matches the thesis layout (12pt book class, 15 cm text width, small
+captions): figures are sized in centimeters of the text width, use DejaVu Sans
+for text and math, 8 pt labels and a colour-blind safe
 palette (Okabe & Ito 2008) with one hue per variable (curves of a variable at
 several times: light-to-dark ramp of that hue, see time_ramp), and are
 written as vector PDF (for LaTeX) plus a 300 dpi PNG (for the markdown
@@ -50,19 +50,24 @@ COMPONENT_COLORS = {k: VARIABLE_COLORS[k] for k in ("norm", "x", "y", "z")}
 NEUTRAL = "0.45"
 # one colour per case (not per time) in multi-line figures, e.g. rotation angles
 SERIES_COLORS = (BLUE, GREEN, ORANGE, VERMILION, PURPLE, SKY, YELLOW)
+# release area outline in the footprint maps of the convergence tests (at most
+# three SERIES_COLORS + black there, so the hue is free)
+RELEASE_COLOR = VERMILION
 
 RC = {
-    "font.family": "serif",
-    "font.serif": ["cmr10", "Computer Modern Roman", "DejaVu Serif"],
-    "mathtext.fontset": "cm",
+    "font.family": "sans-serif",
+    "font.sans-serif": ["DejaVu Sans"],
+    "mathtext.fontset": "dejavusans",
     "axes.formatter.use_mathtext": True,
-    "axes.unicode_minus": False,
-    "font.size": 9,
-    "axes.labelsize": 9,
-    "axes.titlesize": 9,
-    "legend.fontsize": 8,
-    "xtick.labelsize": 8,
-    "ytick.labelsize": 8,
+    "axes.unicode_minus": True,
+    # DejaVu Sans is wide and has a large x-height: 8 / 7 pt read like 9 / 8 pt
+    # Computer Modern
+    "font.size": 8,
+    "axes.labelsize": 8,
+    "axes.titlesize": 8,
+    "legend.fontsize": 7,
+    "xtick.labelsize": 7,
+    "ytick.labelsize": 7,
     "axes.linewidth": 0.6,
     "xtick.major.width": 0.6,
     "ytick.major.width": 0.6,
@@ -179,56 +184,38 @@ def pick_times(times, wanted=(5.0, 10.0, 15.0, 20.0)):
 def error_figure(
     times,
     errors,
-    with_z=False,
     momentum_title=r"momentum $h\,\mathbf{u}$",
     momentum_symbol=r"h\,\mathbf{u}",
 ):
     """Relative L2 / Lmax errors of flow thickness (a) and momentum (b) over
-    time; `errors` holds h_l2rel, h_lmaxrel, vh_l2rel, vh_lmaxrel (and
-    vhz_l2rel, vhz_lmaxrel drawn as markers when with_z)."""
+    time; `errors` holds h_l2rel, h_lmaxrel, vh_l2rel, vh_lmaxrel.
+    Every curve has a marker per sample: circles for e_2, squares for e_max."""
+    l2 = {"linestyle": "-", "marker": "o", "markersize": 2.5}
+    lmax = {"linestyle": "--", "marker": "s", "markersize": 2.5}
     fig, axes = plt.subplots(
         1, 2, figsize=size(1.0, 0.36), sharey=True, layout="constrained"
     )
     blue = VARIABLE_COLORS["h"]
-    axes[0].plot(times, errors["h_l2rel"], color=blue, label=r"$h$, $e_2$")
+    axes[0].plot(times, errors["h_l2rel"], color=blue, label=r"$h$, $e_2$", **l2)
     axes[0].plot(
-        times, errors["h_lmaxrel"], color=blue, linestyle="--", label=r"$h$, $e_{\max}$"
+        times, errors["h_lmaxrel"], color=blue, label=r"$h$, $e_{\max}$", **lmax
     )
     axes[0].set_title(r"flow thickness $h$")
     green = COMPONENT_COLORS["norm"]
     axes[1].plot(
-        times, errors["vh_l2rel"], color=green, label=rf"${momentum_symbol}$, $e_2$"
+        times,
+        errors["vh_l2rel"],
+        color=green,
+        label=rf"${momentum_symbol}$, $e_2$",
+        **l2,
     )
     axes[1].plot(
         times,
         errors["vh_lmaxrel"],
         color=green,
-        linestyle="--",
         label=rf"${momentum_symbol}$, $e_{{\max}}$",
+        **lmax,
     )
-    if with_z:
-        # h u_z nearly coincides with the 3D norm: markers keep both visible
-        z_color = COMPONENT_COLORS["z"]
-        axes[1].plot(
-            times,
-            errors["vhz_l2rel"],
-            color=z_color,
-            linestyle="none",
-            marker="o",
-            markersize=3,
-            markerfacecolor="none",
-            label=r"$h\,u_z$, $e_2$",
-        )
-        axes[1].plot(
-            times,
-            errors["vhz_lmaxrel"],
-            color=z_color,
-            linestyle="none",
-            marker="s",
-            markersize=3,
-            markerfacecolor="none",
-            label=r"$h\,u_z$, $e_{\max}$",
-        )
     axes[1].set_title(momentum_title)
     axes[0].set_ylabel("relative error")
     for label, ax in zip("ab", axes):
@@ -236,6 +223,9 @@ def error_figure(
         ax.set_xlabel(r"$t$ (s)")
         ax.grid(which="minor", alpha=0.15)
         panel_label(ax, label)
+    # headroom so that the panel labels do not cover the curves (shared y axis)
+    bottom, top = axes[0].get_ylim()
+    axes[0].set_ylim(bottom, top * (top / bottom) ** 0.12)
     handles = (
         axes[0].get_legend_handles_labels()[0] + axes[1].get_legend_handles_labels()[0]
     )

@@ -592,7 +592,7 @@ def generate_energy_plot(
 
 
 # ---------------------------------------------------------------------------
-# thesis figures - 15 cm text width, Computer Modern, PDF + PNG
+# thesis figures - 15 cm text width, DejaVu Sans, PDF + PNG
 # ---------------------------------------------------------------------------
 
 
@@ -689,13 +689,18 @@ def thesis_energy_profile(ava_profile_mass, dem, cfg, g, mu):
     z_pad = 0.15 * (z_window.max() - z_window.min() + 1.0)
     inset.set_xlim(s_lo, s_hi)
     inset.set_ylim(z_window.min() - z_pad, z_window.max() + z_pad)
-    inset.tick_params(labelsize=7)
-    inset.set_title(
+    inset.tick_params(labelsize=6)
+    # inside the empty lower part of the zoom, clear of the frame
+    inset.text(
+        0.5,
+        0.06,
         r"runout: ${:+.2f}$ m, $\Delta\alpha = {:+.3f}^\circ$".format(
             info["result"]["runOutSError"], info["result"]["runOutAngleError"]
         ),
-        fontsize=7,
-        pad=3,
+        transform=inset.transAxes,
+        ha="center",
+        va="bottom",
+        fontsize=6,
     )
     ax.indicate_inset_zoom(inset, edgecolor="0.4")
 

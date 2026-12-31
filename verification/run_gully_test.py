@@ -21,7 +21,7 @@ the flow follows; narrower terrain becomes confining basal topography).
    already slosh at about 0.5 m/s without the split).
 
 Plots go to verification/outputs/gully_test/. ``--sim-model`` selects the
-curvilinear (default), terrain-following or dampm-global-cartesian model.
+dampm-global-cartesian (default), curvilinear or terrain-following model.
 """
 
 import argparse
@@ -36,7 +36,7 @@ SIM_INFO_STOPPED = 1 << 31
 
 SETTINGS = {
     "enable_entrainment": False,
-    "sim_model": "curvilinear",
+    "sim_model": "dampm-global-cartesian",
     "friction_model": "coulomb",
     "friction_coefficient": 0.4,
     # pure Coulomb: no turbulent drag
@@ -174,7 +174,7 @@ def fit_acceleration(series, slope_deg, window, surface_velocity=False):
     return float(np.polyfit(series["t"][mask], v[mask], 1)[0])
 
 
-def plot(results, cfg, mu, out_dir, show, sim_model="curvilinear"):
+def plot(results, cfg, mu, out_dir, show, sim_model=SETTINGS["sim_model"]):
     import matplotlib
 
     if not show:
@@ -239,7 +239,7 @@ def main(argv=None):
     parser.add_argument(
         "--sim-model",
         default=SETTINGS["sim_model"],
-        help="curvilinear | terrain-following | dampm-global-cartesian",
+        help="dampm-global-cartesian | curvilinear | terrain-following",
     )
     parser.add_argument("--out-dir", type=pathlib.Path, default=OUT_DIR)
     parser.add_argument("--show", action="store_true")

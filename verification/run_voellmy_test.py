@@ -270,7 +270,7 @@ def plot_thesis(cases, sweep, settings, cfg, out_dir):
             ),
             Line2D([], [], color=ts.BLACK, linestyle="--", label="analytical"),
         ]
-        axes[0].legend(handles=handles, loc="lower right", fontsize=7)
+        axes[0].legend(handles=handles, loc="lower right", fontsize=6)
         # (c) errors over the CFL number
         ax = axes[2]
         c = np.array([r["cfl"] for r in sweep])
@@ -292,7 +292,7 @@ def plot_thesis(cases, sweep, settings, cfg, out_dir):
         ax.minorticks_off()
         ax.set_xlabel(r"$C_{\mathrm{CFL}}$")
         ax.set_ylabel("error (%)")
-        ax.legend(loc="lower left", fontsize=7)
+        ax.legend(loc="lower left", fontsize=6)
         ts.panel_label(ax, "c", loc=(0.88, 0.97))
         return ts.save(fig, pathlib.Path(out_dir) / "pics" / "thesis", "voellmy_speed")
 

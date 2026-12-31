@@ -339,7 +339,7 @@ def _save_fig(fig, out_dir, name):
 
 
 # ---------------------------------------------------------------------------
-# thesis figures - 15 cm text width, Computer Modern, PDF + PNG
+# thesis figures - 15 cm text width, DejaVu Sans, PDF + PNG
 # ---------------------------------------------------------------------------
 
 

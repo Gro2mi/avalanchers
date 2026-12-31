@@ -358,7 +358,7 @@ def _cfl_axis(ax, c):
 
 def plot_errors(rows, out_dir, noise=None):
     """(a) differences to the reference over CFL, (b) center-of-mass travel
-    angle and 3D travel length over CFL."""
+    angle and 3D travel length over CFL, in percent of the reference."""
     import matplotlib.pyplot as plt
     import thesis_style as ts
 
@@ -410,26 +410,35 @@ def plot_errors(rows, out_dir, noise=None):
                     "reference spread ",
                     ha="right",
                     va="top",
-                    fontsize=7,
+                    fontsize=6,
                     color=ts.NEUTRAL,
                 )
         ax.set_ylim(top=0.7)  # room for the legend
         ax.legend(loc="upper left", ncols=2)
         ts.panel_label(ax, "a", loc=(0.88, 0.1))
 
+        # (b) both quantities in percent of the reference on one axis, so
+        # changes below 1 % are not stretched by two separate y ranges
         ax = axes[1]
-        ax.errorbar(
-            c_all,
-            [r["travel_angle"] for r in rows],
-            yerr=[r["travel_angle_std"] for r in rows],
-            fmt="o-",
-            color=ts.VERMILION,
-            markersize=3,
-            capsize=2,
-            label=r"$\alpha$",
-        )
+        ref = rows[-1]
+        for key, fmt, color, label in (
+            ("travel_angle", "o-", ts.VERMILION, r"travel angle $\alpha$"),
+            ("travel_length_3d", "s-", ts.PURPLE, r"travel length $s_{\mathrm{3D}}$"),
+        ):
+            scale = 100.0 / ref[key]
+            ax.errorbar(
+                c_all,
+                [(r[key] - ref[key]) * scale for r in rows],
+                yerr=[r[f"{key}_std"] * scale for r in rows],
+                fmt=fmt,
+                color=color,
+                markersize=3,
+                capsize=2,
+                label=label,
+            )
+        ax.axhline(0.0, color=ts.NEUTRAL, linewidth=0.6)
         _cfl_axis(ax, c_all)
-        ax.set_ylabel(r"travel angle $\alpha$ ($^\circ$)", color=ts.VERMILION)
+        ax.set_ylabel("difference to the reference (%)")
         ax.axvline(
             CFL_CFG["default_cfl"], color=ts.NEUTRAL, linestyle="--", linewidth=0.8
         )
@@ -441,22 +450,8 @@ def plot_errors(rows, out_dir, noise=None):
             ha="right",
             va="top",
         )
-        ax2 = ax.twinx()
-        ax2.errorbar(
-            c_all,
-            [r["travel_length_3d"] for r in rows],
-            yerr=[r["travel_length_3d_std"] for r in rows],
-            fmt="s-",
-            color=ts.PURPLE,
-            markersize=3,
-            capsize=2,
-            label=r"$s_{\mathrm{3D}}$",
-        )
-        ax2.set_ylabel(r"travel length $s_{\mathrm{3D}}$ (m)", color=ts.PURPLE)
-        ax2.grid(False)
-        handles = ax.get_legend_handles_labels()[0] + ax2.get_legend_handles_labels()[0]
-        ax.legend(handles=handles, loc="center left")
-        ts.panel_label(ax, "b", loc=(0.45, 0.97))
+        ax.legend(loc="lower left")
+        ts.panel_label(ax, "b", loc=(0.03, 0.97))
         return ts.save(fig, out_dir, "cfl_convergence_errors")
 
 
@@ -504,8 +499,15 @@ def plot_runtime(rows, out_dir):
         return ts.save(fig, out_dir, "cfl_convergence_runtime")
 
 
+# side of the square deposit zoom of the footprint figure
+ZOOM_SIZE_M = 450.0
+# free space between the top of the footprints and the upper border of the zoom
+ZOOM_MARGIN_M = 30.0
+
+
 def plot_footprints(results, out_dir, threshold, which):
-    """Hillshade with the affected-area outlines of a few runs and the reference."""
+    """Hillshade with the affected-area outlines of a few runs and the
+    reference (a) and a zoom on the deposit (b)."""
     import matplotlib.pyplot as plt
     import thesis_style as ts
     from matplotlib.lines import Line2D
@@ -526,17 +528,35 @@ def plot_footprints(results, out_dir, threshold, which):
     pad = 15
     r0, r1 = max(rows_.min() - pad, 0), min(rows_.max() + pad, union.shape[0] - 1)
     c0, c1 = max(cols_.min() - pad, 0), min(cols_.max() + pad, union.shape[1] - 1)
-    with ts.style():
-        fig, ax = plt.subplots(figsize=ts.size(1.0, 0.75), layout="constrained")
+    # zoom on the deposit: a square of ZOOM_SIZE_M in the lower part of the
+    # affected area, placed where the outlines differ most from the reference
+    dem = ref["dem"]
+    z = dem[union]
+    low = union & (dem <= z.min() + 0.35 * (z.max() - z.min()))
+    fp_ref = footprint(ref, threshold)
+    differ = np.zeros_like(union)
+    for r in chosen[:-1]:
+        differ |= footprint(r, threshold) ^ fp_ref
+    n = max(round(ZOOM_SIZE_M / ref["cell_size"]), 1)
+    counts = np.pad((differ & low).astype(float), ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+    window = counts[n:, n:] - counts[:-n, n:] - counts[n:, :-n] + counts[:-n, :-n]
+    zr0, zc0 = np.unravel_index(np.argmax(window), window.shape)
+    # move the square up if the outlines would coincide with its upper border
+    top = np.nonzero(union[:, zc0 : zc0 + n].any(axis=1))[0].max()
+    margin = round(ZOOM_MARGIN_M / ref["cell_size"])
+    if zr0 + n - 1 - margin < top <= zr0 + n:
+        zr0 = min(top + margin - n + 1, union.shape[0] - n)
+    zr1, zc1 = zr0 + n - 1, zc0 + n - 1
+    zoom = (x[0, zc0], x[0, zc1], y[zr0, 0], y[zr1, 0])
+
+    def draw(ax, lw_scale):
         ts.hillshade(
             ax,
-            ref["dem"],
+            dem,
             extent,
             ref["cell_size"],
             contour_levels=np.arange(
-                np.floor(np.nanmin(ref["dem"]) / 100) * 100,
-                np.nanmax(ref["dem"]),
-                100.0,
+                np.floor(np.nanmin(dem) / 100) * 100, np.nanmax(dem), 100.0
             ),
         )
         handles = []
@@ -548,39 +568,63 @@ def plot_footprints(results, out_dir, threshold, which):
                 footprint(r, threshold).astype(float),
                 levels=[0.5],
                 colors=[color],
-                linewidths=lw,
+                linewidths=lw * lw_scale,
             )
             label = rf"$C_{{\mathrm{{CFL}}}} = {r['cfl']:g}$" + (
                 " (reference)" if r is ref else ""
             )
             handles.append(Line2D([], [], color=color, linewidth=lw, label=label))
+        # on top of all outlines, which partly run along the release boundary;
+        # thinner than the reference, so that its black line stays visible below
         ax.contour(
             x,
             y,
             ref["release"].astype(float),
             levels=[0.5],
-            colors=["0.25"],
-            linewidths=0.9,
-            linestyles="--",
+            colors=[ts.RELEASE_COLOR],
+            linewidths=0.8 * lw_scale,
+            zorder=5,
         )
         handles.append(
             Line2D(
                 [],
                 [],
-                color="0.25",
-                linestyle="--",
-                linewidth=0.9,
+                color=ts.RELEASE_COLOR,
+                linewidth=0.8,
                 label="release area",
             )
         )
-        ax.set_xlim(x[0, c0], x[0, c1])
-        ax.set_ylim(y[r0, 0], y[r1, 0])
         ax.set_aspect("equal")
         ax.grid(False)
         ax.set_xlabel(r"$x$ (m)")
-        ax.set_ylabel(r"$y$ (m)")
         ax.ticklabel_format(useOffset=False, style="plain")
-        fig.legend(handles=handles, loc="outside right center")
+        return handles
+
+    with ts.style():
+        fig, axes = plt.subplots(1, 2, figsize=ts.size(1.0, 0.62), layout="constrained")
+        ax = axes[0]
+        handles = draw(ax, 1.0)
+        ax.set_xlim(x[0, c0], x[0, c1])
+        ax.set_ylim(y[r0, 0], y[r1, 0])
+        ax.set_ylabel(r"$y$ (m)")
+        ax.add_patch(
+            plt.Rectangle(
+                (zoom[0], zoom[2]),
+                zoom[1] - zoom[0],
+                zoom[3] - zoom[2],
+                fill=False,
+                edgecolor=ts.BLACK,
+                linewidth=0.8,
+                zorder=10,
+            )
+        )
+        ts.panel_label(ax, "a")
+        ax = axes[1]
+        draw(ax, 1.3)
+        ax.set_xlim(zoom[0], zoom[1])
+        ax.set_ylim(zoom[2], zoom[3])
+        ts.panel_label(ax, "b")
+        fig.legend(handles=handles, loc="outside lower center", ncol=3)
         return ts.save(fig, out_dir, "cfl_convergence_footprints")
 
 

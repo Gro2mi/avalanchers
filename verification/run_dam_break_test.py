@@ -61,7 +61,7 @@ SETTINGS = {
     "release_areas_path": str(
         REPO_ROOT / "data" / "avaframe" / "avaDamBreakreleaseTexture.png"
     ),
-    "sim_model": "curvilinear",
+    "sim_model": "dampm-global-cartesian",
     # Coulomb friction: the analytic solution requires it
     "friction_model": "coulomb",
     # tan(delta), set from DAM_BREAK_CFG["delta"] in main()

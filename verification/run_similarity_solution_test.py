@@ -27,7 +27,7 @@ Usage:
     python run_similarity_solution_test.py              # run with the SETTINGS below
     python run_similarity_solution_test.py --t-end 10   # shorter run
     python run_similarity_solution_test.py --plot-sequence --show
-    python run_similarity_solution_test.py --sim-model dampm-global-cartesian
+    python run_similarity_solution_test.py --sim-model curvilinear
 
 The DAMPM global model carries the full Cartesian velocity: its momentum
 is compared in x, y AND z (h*u_z from ``grid_momentum_z``). Thesis figures
@@ -53,7 +53,7 @@ OUTPUT_DIR = REPO_ROOT / "verification" / "outputs" / "similarity_solution_test"
 SETTINGS = {
     "enable_entrainment": False,
     "dem_path": str(REPO_ROOT / "data" / "avaframe" / "avaSimilaritySol.png"),
-    "sim_model": "curvilinear",
+    "sim_model": "dampm-global-cartesian",
     "friction_model": "coulomb",
     # tan(delta); set from SIMI_SOL_CFG["delta"] in main()
     "friction_coefficient": 0.46630765815499864,
@@ -397,7 +397,7 @@ def main():
     parser.add_argument(
         "--sim-model",
         default=None,
-        help="curvilinear | terrain-following | dampm-global-cartesian | mpmdac",
+        help="dampm-global-cartesian | curvilinear | terrain-following | mpmdac",
     )
     parser.add_argument(
         "--earth-pressure",

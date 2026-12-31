@@ -740,7 +740,7 @@ def assemble_gif(png_paths, out_path, duration_ms=500, max_width=1500, cleanup=F
 
 
 # ---------------------------------------------------------------------------
-# thesis figures - 15 cm text width, Computer Modern, PDF + PNG
+# thesis figures - 15 cm text width, DejaVu Sans, PDF + PNG
 # ---------------------------------------------------------------------------
 
 
@@ -802,7 +802,7 @@ def _thesis_dam_profiles(ts, frame, dam, samples, cfg, idx):
             rotation=90,
             ha="right",
             va="bottom",
-            fontsize=7,
+            fontsize=6,
             color="0.25",
         )
         h_ana = np.where(behind, np.nan, h_ana[0])
