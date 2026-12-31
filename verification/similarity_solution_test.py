@@ -483,7 +483,9 @@ def _plot_variable_panel(
     ax2.tick_params(axis="y", labelcolor=color)
     ax2.axhline(0.0, color="grey", linewidth=0.5)
     ax2.set_ylabel(r"$h \bar{u}_i$ [" + UNIT_FTV + "]", color=color)
-    ax.legend(lns, [l.get_label() for l in lns], loc="upper right", fontsize=FS - 2)
+    ax.legend(
+        lns, [line.get_label() for line in lns], loc="upper right", fontsize=FS - 2
+    )
     text = "analytical solution (dashed line) \n numerical solution (full line)"
     ax.text(
         0.03,

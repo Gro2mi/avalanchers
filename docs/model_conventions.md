@@ -117,8 +117,9 @@ simulated time, stop flags, center-of-mass travel) and active-tile list, and
 the members are integrated in the same dispatches, with the member index as the
 workgroup z coordinate. Each member stops by its own criteria, and the run ends
 when all have stopped. A member's results equal those of the single run with
-its parameters, bit for bit with integer atomics (with float atomics, the order
-of the additions differs as between any two runs). The single run is the
+its parameters, bit for bit with integer atomics within the limits described
+under [Repeatability](#repeatability) (with float atomics, the order of the
+additions differs as between any two runs). The single run is the
 ensemble of one, with the same buffers and dispatches as before.
 
 Per-member values (`MemberParameters`) fall back to the settings where they
@@ -138,6 +139,45 @@ Seeding and relaxation run once; `restore_initial_state` copies the stored
 particles into every member. `validation/brienz_benchmark2.py` runs its 1000
 parameter pairs as ensembles of 250 (`--ensemble-size`) and writes one row per
 run to `runs.csv`.
+
+### Repeatability
+
+With float atomics no two runs are bit-identical. With integer atomics a run or
+ensemble repeats bit for bit, except on NVIDIA GPUs with Vulkan once a process
+has stepped for about 3 s. From then on, later ensembles can differ from
+earlier ones with the same parameters, and members from their single runs. A run
+that is stepping at that moment can change partway.
+
+The sums of the grid are not the cause. The driver most likely recompiles busy
+shaders in the background and swaps the new versions in one by one. They fuse
+other multiplications and additions into one rounding (`a * b + c`), which
+Vulkan allows. Measured on an RTX 2080 with driver 616.92:
+
+- The first difference came after 2.8 to 5.7 s of stepping, for 1 to 250
+  members and 500 to 31,000 steps. Idle time did not count. Some processes
+  later returned to the first results, others kept the new ones.
+- It does not depend on the particle sort or the active tiles.
+- Between two processes that each ran the 1000 Brienz runs in ensembles of 250,
+  the first 500 runs were identical and the other 500 differed. The peak fields
+  of a run differed by at most 0.3 % (relative L2 norm), and 0.006 % of the flow
+  cells by more than 0.1 m. Rounding can grow locally: single cells differed by
+  up to 2.4 m and 1.7 m/s. The outline at 0.1 m changed by at most 0.02 % of its
+  cells.
+
+This is about the difference between the float and the integer grid or less, so
+it matters for bit-for-bit comparisons, hashes and single cells, not for the
+statistics of an ensemble. For exact repeats:
+
+- compare runs from the first 2 to 3 s of stepping of a process, and split
+  longer sweeps over several processes, or
+- use DX12 (`WGPU_BACKEND=dx12`), where no change showed up in 40 s of
+  stepping, but the ensembles took more than twice as long.
+
+Building the pipelines again at intervals only makes the change rarer.
+Forbidding the fused operations (SPIR-V `NoContraction`) removed it, for about
+1 % more time per step and slightly different results. It is not used, because
+neither WGSL nor naga can express it and the shaders would have to bypass wgpu's
+own compilation.
 
 ## Benchmarks
 

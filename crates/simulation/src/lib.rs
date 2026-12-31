@@ -36,7 +36,8 @@
 
 use anyhow::{Result, bail};
 use compute_core::{
-    ComputeOrchestrator, GpuCache, ParticleState, SimInfo, SimInfoFlags, TextureRgba, TimestepData,
+    ComputeOrchestrator, GpuCache, ParticleState, RunCheckpoint, SimInfo, SimInfoFlags,
+    TextureRgba, TimestepData,
     buffers::{AtomicValues, BufferName, CenterOfMassResult, MemberParameters, TextureName},
     dem::{Bounds, Dem, StableHasher},
     evaluation::MassMovementEvaluation,
@@ -113,6 +114,28 @@ struct ReleaseConfig {
     release_slope_width: Option<f32>,
     release_slope_smoothing_length: Option<f32>,
     particle_placement: ParticlePlacement,
+}
+
+/// State of a run between two steps, kept on the GPU; see
+/// [`Simulation::save_checkpoint`]. Clones share the GPU memory.
+#[derive(Clone)]
+pub struct Checkpoint {
+    run: RunCheckpoint,
+    settings: SimSettings,
+    sim_info: SimInfo,
+    state: SimulationState,
+}
+
+impl Checkpoint {
+    /// Timestep the checkpoint was saved at.
+    pub fn timestep(&self) -> u32 {
+        self.sim_info.timestep
+    }
+
+    /// GPU memory the checkpoint takes, in bytes.
+    pub fn size(&self) -> u64 {
+        self.run.size()
+    }
 }
 
 /// Settings the stored initial particles were prepared with.
@@ -1817,6 +1840,67 @@ impl Simulation {
     /// Whether [`Self::store_initial_state`] holds particles to restore.
     pub fn has_initial_state(&self) -> bool {
         self.initial_state.is_some()
+    }
+
+    /// Keeps the current state of a started run (see [`Self::run_n_steps`]) on
+    /// the GPU, so that [`Self::restore_checkpoint`] can return to it without
+    /// computing the steps before it again.
+    pub fn save_checkpoint(&self) -> Result<Checkpoint> {
+        if self.state < SimulationState::Running {
+            bail!("A checkpoint needs a started run; call run_n_steps first");
+        }
+        Ok(Checkpoint {
+            run: self.orchestrator.save_checkpoint()?,
+            settings: self.settings,
+            sim_info: self.sim_info,
+            state: self.state,
+        })
+    }
+
+    /// Returns to the state of `checkpoint`, from any later or earlier step of
+    /// a started run on the same terrain and release areas. Fails when the
+    /// settings changed since the checkpoint was saved.
+    pub fn restore_checkpoint(&mut self, checkpoint: &Checkpoint) -> Result<()> {
+        if self.state < SimulationState::Running {
+            bail!("A checkpoint can only be restored into a started run; call run_n_steps first");
+        }
+        if bytemuck::bytes_of(&self.settings) != bytemuck::bytes_of(&checkpoint.settings) {
+            bail!("The settings changed since the checkpoint was saved");
+        }
+        self.orchestrator.restore_checkpoint(&checkpoint.run)?;
+        self.gpu_cache.reset_simulation_result();
+        self.sim_info = checkpoint.sim_info;
+        self.state = checkpoint.state;
+        Ok(())
+    }
+
+    /// Shortens the next step of a started run to at most `dt` seconds; the
+    /// steps after it follow the CFL condition again. The stop criteria that
+    /// count steps (`max_steps`, no new cells) count it as a full one.
+    pub fn shorten_next_step(&mut self, dt: f32) -> Result<()> {
+        if self.state < SimulationState::Running {
+            bail!("Only a started run has a next step; call run_n_steps first");
+        }
+        if self.ensemble_size() > 1 {
+            bail!("The members of an ensemble take steps of their own length");
+        }
+        if dt.is_nan() || dt <= 0.0 {
+            bail!("The step must take longer than 0 s, not {dt} s");
+        }
+        if dt < self.sim_info.dt {
+            let buffer = self
+                .orchestrator
+                .resources
+                .get_buffer(&BufferName::SimInfo)
+                .ok_or_else(|| anyhow::anyhow!("SimInfo buffer not found"))?;
+            self.orchestrator.queue.write_buffer(
+                buffer,
+                std::mem::offset_of!(SimInfo, dt) as u64,
+                bytemuck::bytes_of(&dt),
+            );
+            self.sim_info.dt = dt;
+        }
+        Ok(())
     }
 
     /// Advances the simulation by up to `steps` steps, automatically running
@@ -6650,28 +6734,37 @@ fn test_trajectory() {
 
     #[test_log::test]
     fn test_sorted_p2g_matches_direct_p2g() {
-        // integer grid sums do not depend on the deposit order, so the
-        // tile-sorted P2G must reproduce the direct P2G up to the rounding of
-        // single contributions (forced with integer_atomics, so this runs on
-        // float-atomic GPUs as well)
+        // the tile-sorted P2G must reproduce the direct P2G up to the rounding
+        // of single contributions, on the integer grid (forced with
+        // integer_atomics, so this runs on float-atomic GPUs as well) and on
+        // the float grid
         for model in [
             SimModel::Curvilinear,
             SimModel::TerrainFollowing,
             SimModel::GlobalCartesian,
         ] {
-            check_sorted_p2g_matches_direct_p2g(model);
+            for integer_atomics in [true, false] {
+                check_sorted_p2g_matches_direct_p2g(model, integer_atomics);
+            }
         }
     }
 
-    fn check_sorted_p2g_matches_direct_p2g(model: SimModel) {
+    fn check_sorted_p2g_matches_direct_p2g(model: SimModel, integer_atomics: bool) {
+        let supported = block_on(Simulation::new())
+            .expect("Failed to create Simulation")
+            .orchestrator
+            .float32_atomic_supported();
+        if !integer_atomics && !supported {
+            info!("{model}: no float atomics, only the integer grid is compared");
+            return;
+        }
         let run = |sort_interval: u32| {
             let mut sim = setup_simple_sim(30.0, 5.0);
-            // the integer grid, also on float-atomic GPUs
             sim.update_settings(&Settings {
-                integer_atomics: Some(true),
+                integer_atomics: Some(integer_atomics),
                 ..Default::default()
             })
-            .expect("Failed to select integer atomics");
+            .expect("Failed to select the atomic variant");
             sim.settings.sim_model = model.as_int();
             sim.particle_placement = ParticlePlacement::Random;
             sim.orchestrator.particle_sort_interval = sort_interval;
@@ -6686,11 +6779,11 @@ fn test_trajectory() {
             sim.set_release_areas(&release)
                 .expect("Failed to set release");
             block_on(sim.run_n_steps(40)).expect("Failed to run");
-            assert!(!sim.orchestrator.has_float32_atomic());
+            assert_eq!(sim.orchestrator.has_float32_atomic(), !integer_atomics);
             assert_eq!(
                 sim.orchestrator.particle_sort_enabled(),
                 sort_interval > 0,
-                "{model}: the integer grid sorts"
+                "{model}: the grid sorts with an interval"
             );
             let positions = block_on(sim.fetch_particles_position())
                 .expect("Failed to fetch positions")
@@ -6710,16 +6803,26 @@ fn test_trajectory() {
         // may contract the weights differently and flip a rounding by one
         // unit, which 40 steps grow to ~1e-5 of the node values.
         let assert_close = |direct: &[u32], sorted: &[u32], signed: bool, name: &str| {
-            let value = |v: u32| if signed { v as i32 as f64 } else { v as f64 };
+            let value = |v: u32| match (integer_atomics, signed) {
+                (false, _) => f32::from_bits(v) as f64,
+                (true, true) => v as i32 as f64,
+                (true, false) => v as f64,
+            };
             let max = direct.iter().map(|&v| value(v).abs()).fold(0.0, f64::max);
             let worst = direct
                 .iter()
                 .zip(sorted)
                 .map(|(&d, &s)| (value(d) - value(s)).abs())
                 .fold(0.0, f64::max);
+            info!(
+                "{model}, integer atomics {integer_atomics}: sorted {name} differs by {:.2e} of \
+                 the maximum",
+                worst / max
+            );
             assert!(
                 worst <= 1e-4 * max,
-                "{model}: sorted {name} differs by {worst} of {max}"
+                "{model}, integer atomics {integer_atomics}: sorted {name} differs by {worst} \
+                 of {max}"
             );
         };
         assert_close(&direct_mass, &sorted_mass, false, "mass");
@@ -7649,6 +7752,112 @@ fn test_trajectory() {
         }
     }
 
+    /// A run continued from a checkpoint must repeat the original one bit for
+    /// bit, in every buffer the steps write, no matter where the run was when
+    /// it was restored.
+    #[test_log::test]
+    fn test_checkpoint_continues_the_run_bit_for_bit() {
+        const STATE: [BufferName; 10] = [
+            BufferName::SimInfo,
+            BufferName::ParticlesPosition,
+            BufferName::ParticlesVelocity,
+            BufferName::ParticlesMass,
+            BufferName::ParticlesElevation,
+            BufferName::ParticlesState,
+            BufferName::GridMass,
+            BufferName::GridPeakVelocity,
+            BufferName::GridPeakFlowThickness,
+            BufferName::CenterOfMass,
+        ];
+        fn advance(sim: &mut Simulation, timestep: u32) -> Vec<Vec<u32>> {
+            // uneven batches: the state must not depend on where they end
+            while sim.sim_info.timestep < timestep && sim.state < SimulationState::Finished {
+                let steps = (timestep - sim.sim_info.timestep).min(7);
+                block_on(sim.run_n_steps(steps)).expect("Failed to step");
+            }
+            STATE
+                .iter()
+                .map(|name| {
+                    block_on(sim.orchestrator.read_buffer::<u32>(name.clone()))
+                        .expect("Failed to read the state")
+                })
+                .collect()
+        }
+        for model in [
+            SimModel::GlobalCartesian,
+            SimModel::TerrainFollowing,
+            SimModel::Curvilinear,
+            SimModel::MpmDaC,
+            SimModel::SlidingBlock,
+        ] {
+            let mut sim = setup_restore_sim(model);
+            // only the integer grid repeats exactly
+            sim.orchestrator
+                .set_integer_atomics(true)
+                .expect("Failed to select the integer grid");
+            assert!(sim.save_checkpoint().is_err(), "nothing has run yet");
+            block_on(sim.store_initial_state()).expect("Failed to store initial state");
+            let saved = advance(&mut sim, 33);
+            let checkpoint = sim.save_checkpoint().expect("Failed to save");
+            assert_eq!(checkpoint.timestep(), 33);
+            let later = advance(&mut sim, 80);
+            assert!(saved != later, "{model}: the run stands still");
+
+            // back from a later step
+            sim.restore_checkpoint(&checkpoint)
+                .expect("Failed to restore");
+            assert_eq!(sim.sim_info.timestep, 33);
+            assert!(advance(&mut sim, 33) == saved, "{model}: restored state");
+            assert!(advance(&mut sim, 80) == later, "{model}: continued run");
+
+            // back from a shortened step
+            sim.restore_checkpoint(&checkpoint)
+                .expect("Failed to restore");
+            let (start, dt) = (sim.sim_info.elapsed_time, sim.sim_info.dt);
+            assert!(sim.shorten_next_step(0.0).is_err());
+            sim.shorten_next_step(2.0 * dt).expect("Failed to shorten");
+            assert_eq!(sim.sim_info.dt, dt, "{model}: a step never gets longer");
+            sim.shorten_next_step(0.25 * dt).expect("Failed to shorten");
+            block_on(sim.run_n_steps(1)).expect("Failed to step");
+            let taken = sim.sim_info.elapsed_time - start;
+            assert!(
+                (taken - 0.25 * dt).abs() < 1e-3 * dt,
+                "{model}: {taken} s instead of a quarter of {dt} s"
+            );
+            assert!(
+                sim.sim_info.dt > 0.5 * dt,
+                "{model}: only one step is short"
+            );
+            sim.restore_checkpoint(&checkpoint)
+                .expect("Failed to restore");
+            assert!(
+                advance(&mut sim, 80) == later,
+                "{model}: after a short step"
+            );
+
+            // back from a finished run
+            advance(&mut sim, u32::MAX);
+            assert_eq!(sim.state, SimulationState::Finished);
+            sim.restore_checkpoint(&checkpoint)
+                .expect("Failed to restore");
+            assert_eq!(sim.state, SimulationState::Running);
+            assert!(advance(&mut sim, 80) == later, "{model}: after the end");
+
+            // forward from a rewound run
+            block_on(sim.restore_initial_state()).expect("Failed to rewind");
+            advance(&mut sim, 5);
+            sim.restore_checkpoint(&checkpoint)
+                .expect("Failed to restore");
+            assert!(advance(&mut sim, 80) == later, "{model}: after rewinding");
+
+            sim.settings.friction_coefficient += 0.1;
+            assert!(
+                sim.restore_checkpoint(&checkpoint).is_err(),
+                "{model}: other settings"
+            );
+        }
+    }
+
     #[test_log::test]
     fn test_restore_initial_state_repeats_the_run() {
         for model in [SimModel::Curvilinear, SimModel::SlidingBlock] {
@@ -8260,10 +8469,32 @@ fn test_trajectory() {
             SimModel::TerrainFollowing,
             SimModel::GlobalCartesian,
         ] {
-            let Some(loss) = light_flow_margin_loss(model, false) else {
+            let Some(loss) = light_flow_margin_loss(model, false, 1.0) else {
                 info!("{model}: no float atomics, the integer grid quantizes light deposits");
                 return;
             };
+            assert!(
+                loss <= 1e-3,
+                "{model}: a particle's velocity changed by {loss} of its uniform speed"
+            );
+        }
+    }
+
+    /// The shared tile of the sorted P2G sizes its fixed point units by the
+    /// heaviest particle of a workgroup. Particles a thousand times lighter at
+    /// the margin beside them must still keep their velocity on the float grid.
+    #[test_log::test]
+    fn test_light_margin_beside_heavy_particles_keeps_its_velocity() {
+        for model in [
+            SimModel::Curvilinear,
+            SimModel::TerrainFollowing,
+            SimModel::GlobalCartesian,
+        ] {
+            let Some(loss) = light_flow_margin_loss(model, false, 1e-3) else {
+                info!("{model}: no float atomics, the integer grid quantizes light deposits");
+                return;
+            };
+            info!("{model}: light margin change {loss:.2e} of the speed");
             assert!(
                 loss <= 1e-3,
                 "{model}: a particle's velocity changed by {loss} of its uniform speed"
@@ -8282,7 +8513,7 @@ fn test_trajectory() {
             SimModel::TerrainFollowing,
             SimModel::GlobalCartesian,
         ] {
-            let loss = light_flow_margin_loss(model, true).expect("integer grid always runs");
+            let loss = light_flow_margin_loss(model, true, 1.0).expect("integer grid always runs");
             info!("{model}: integer grid margin change {loss:.2e} of the speed");
             assert!(
                 loss <= INTEGER_MARGIN_LOSS,
@@ -8301,7 +8532,13 @@ fn test_trajectory() {
     /// Worst relative velocity change of a forceless uniform flow (0.02 m, 64
     /// particles per cell, 1.6 kg particles) after five steps, on the integer
     /// or the float grid; `None` when float atomics are asked for but missing.
-    fn light_flow_margin_loss(model: SimModel, integer_atomics: bool) -> Option<f32> {
+    /// The particles of the downstream release cells get `margin_mass` times
+    /// their mass.
+    fn light_flow_margin_loss(
+        model: SimModel,
+        integer_atomics: bool,
+        margin_mass: f32,
+    ) -> Option<f32> {
         const N: usize = 24;
         const CELL_SIZE: f32 = 5.0;
         const VELOCITY: [f32; 2] = [1.5, 0.5];
@@ -8333,6 +8570,24 @@ fn test_trajectory() {
             .expect("Failed to set release");
         block_on(sim.prepare()).expect("Failed to prepare margin test");
         let count = sim.number_particles as usize;
+        if margin_mass != 1.0 {
+            let positions = block_on(sim.fetch_particles_position())
+                .expect("Failed to read positions")
+                .clone();
+            let mut masses: Vec<f32> =
+                block_on(sim.orchestrator.read_buffer(BufferName::ParticlesMass))
+                    .expect("Failed to read masses");
+            for (mass, position) in masses.iter_mut().zip(&positions) {
+                if position[0] > 14.0 * CELL_SIZE {
+                    *mass *= margin_mass;
+                }
+            }
+            block_on(
+                sim.orchestrator
+                    .write_buffer(BufferName::ParticlesMass, &masses),
+            )
+            .expect("Failed to write the masses");
+        }
         block_on(
             sim.orchestrator
                 .write_buffer(BufferName::ParticlesVelocity, &vec![VELOCITY; count]),
@@ -8356,8 +8611,7 @@ fn test_trajectory() {
             .expect("Failed to seed vertical affine vectors");
         }
         block_on(sim.run_n_steps(5)).expect("Failed to advance margin test");
-        // the sorted tile is for the integer grid only
-        assert_eq!(sim.orchestrator.particle_sort_enabled(), integer_atomics);
+        assert!(sim.orchestrator.particle_sort_enabled());
         let speed = VELOCITY[0].hypot(VELOCITY[1]);
         let velocities =
             block_on(sim.fetch_particles_velocity()).expect("Failed to read velocities");

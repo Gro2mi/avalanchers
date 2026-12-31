@@ -38,8 +38,13 @@ OUTPUT_DIR = REPO_ROOT / "verification" / "outputs" / "double_bump_test"
 DATA_DIR = REPO_ROOT / "data" / "avaframe"
 
 _DEM_PATH, _RELEASE_PATH = case.raster_paths(DATA_DIR)
+# the analysis follows every particle by its index, so the particle sort must not
+# reorder the particle buffers: enable_timestep_data keeps them in place
 SETTINGS = dict(
-    case.MODEL_SETTINGS, dem_path=str(_DEM_PATH), release_areas_path=str(_RELEASE_PATH)
+    case.MODEL_SETTINGS,
+    dem_path=str(_DEM_PATH),
+    release_areas_path=str(_RELEASE_PATH),
+    enable_timestep_data=True,
 )
 
 THREE_D_MODELS = ("dampm-global-cartesian", "global", "3d-depth-averaged", "3d")

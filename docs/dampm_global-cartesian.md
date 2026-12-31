@@ -446,10 +446,15 @@ steps are recorded into one submission; the host reads back only the global stat
 ### Fixed-point atomics
 
 In the particle-to-grid transfer, many particles add to the same node, which needs atomic operations. Where
-the hardware supports float atomics, sums are formed directly. Otherwise WebGPU only offers 32-bit integer
+the hardware supports float atomics, the grid holds 32-bit floats. Otherwise WebGPU only offers 32-bit integer
 atomics, and contributions are rounded to fixed-point units: node mass as an unsigned integer with
-$4\times10^9$ units, each momentum component as a signed integer with $\pm2\times10^9$ units. Optionally,
-particles are sorted into $8\times8$-cell tiles at a fixed interval, which reduces conflicting writes.
+$4\times10^9$ units, each momentum component as a signed integer with $\pm2\times10^9$ units.
+
+At a fixed interval the particles are sorted into $8\times8$-cell tiles. Each group of 256 neighbouring
+particles then first sums its contributions in the fast memory of its GPU workgroup and adds only the node
+sums to the grid. This memory has integer atomics only, so with a float grid the group sums in fixed-point
+units of its own: about $4\times10^{-8}$ of its heaviest particle and $7\times10^{-8}$ of its largest particle
+momentum, close to the rounding of 32-bit floats. Contributions below 256 mass units go to the grid directly.
 
 The ranges adapt to the flow:
 

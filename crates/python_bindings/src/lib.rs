@@ -1310,8 +1310,10 @@ impl PySimulation {
     /// The members share the DEM, the terrain analysis and the seeded
     /// release, and run in the same GPU dispatches, each with its own grid,
     /// particles, time step and stop criteria: a member ends as a single run
-    /// with its parameters would (bit for bit with ``integer_atomics``). Read
-    /// the results per member with :meth:`member` or all at once with the
+    /// with its parameters would (bit for bit with ``integer_atomics``; on
+    /// NVIDIA GPUs with Vulkan only in the first seconds of stepping of a
+    /// process, see "Repeatability" in docs/model_conventions.md). Read the
+    /// results per member with :meth:`member` or all at once with the
     /// ``ensemble_*`` properties; the single-run getters (``peak_*``,
     /// :meth:`evaluate`, :meth:`save`, ...) raise for an ensemble.
     ///
@@ -1703,6 +1705,20 @@ impl PySimulation {
     #[getter]
     pub fn active_tiles_enabled(&self) -> bool {
         self.inner.active_tiles_enabled()
+    }
+
+    /// Whether the grid accumulates with float atomics: the GPU has them and
+    /// ``integer_atomics`` is off.
+    #[getter]
+    pub fn float_atomics_enabled(&self) -> bool {
+        self.inner.orchestrator().has_float32_atomic()
+    }
+
+    /// Whether the run sorts its particles (known from its first step on) and sums their grid
+    /// deposits in workgroup memory (``particle_sort_interval``).
+    #[getter]
+    pub fn particle_sort_enabled(&self) -> bool {
+        self.inner.orchestrator().particle_sort_enabled()
     }
 
     /// The GPU adapter the simulation runs on.
