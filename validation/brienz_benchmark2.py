@@ -11,7 +11,7 @@ AvaFrame com1DFA, 7.8 h for RAMMS::AVALANCHE).
 Setup, data source and the differences to the paper are described in ``brienz_benchmark_common.py``.
 
 Ensembles (default): a single run of 7700 particles leaves the GPU mostly idle, as every time step
-pays a fixed dispatch overhead. ``--ensemble-size`` runs (default 250) are therefore integrated as
+pays a fixed dispatch overhead. ``--ensemble-size`` runs (default 100) are therefore integrated as
 the members of one ensemble (``PySimulation.set_ensemble``): they share the DEM, its terrain
 analysis and the seeded release, and run in the same GPU dispatches with the member index in the
 workgroup z coordinate. Each member has its own grid, particles, mu and xi, time step and stop
@@ -40,7 +40,7 @@ velocity reaches ``--velocity-threshold`` (default 1 m/s), read from the outputs
 processes that share the GPU.
 
 Usage:
-    python validation/brienz_benchmark2.py                       # 1000 runs, 250 per ensemble
+    python validation/brienz_benchmark2.py                       # 1000 runs, 100 per ensemble
     python validation/brienz_benchmark2.py --ensemble-size 500 --center-of-mass
     python validation/brienz_benchmark2.py --npy                 # .npy files instead of zarr
     python validation/brienz_benchmark2.py --sequential --workers 2
@@ -79,7 +79,7 @@ from brienz_benchmark_common import (
 RESOLUTION = 5  # m
 # simulation steps of the profiled ensembles (--profile)
 pass_steps = [0]
-DEFAULT_ENSEMBLE_SIZE = 250
+DEFAULT_ENSEMBLE_SIZE = 100
 
 # Paper, Sec. 3.3.3 / Fig. 10, Benchmark 2 (1000 simulations, 5 m, 32 CPU threads)
 PAPER_RUNTIMES_S = {
