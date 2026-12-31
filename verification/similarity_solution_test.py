@@ -27,7 +27,7 @@ show h*u_x, h*u_y only and their momentum error is the in-plane norm, which
 equals the 3D norm for a velocity tangent to the plane.
 
 Thesis figures (``plot_thesis_figures``) are written separately with
-``thesis_style`` - 15 cm text width, Computer Modern, vector PDF + PNG.
+``thesis_style`` - 15 cm text width, DejaVu Sans, vector PDF + PNG.
 
 Deviation from the AvaFrame contour plots: the raw quantized grid field is
 per-cell noisy (a few particles per 5 m cell), unlike com1DFA's SPH-sampled
@@ -483,7 +483,9 @@ def _plot_variable_panel(
     ax2.tick_params(axis="y", labelcolor=color)
     ax2.axhline(0.0, color="grey", linewidth=0.5)
     ax2.set_ylabel(r"$h \bar{u}_i$ [" + UNIT_FTV + "]", color=color)
-    ax.legend(lns, [l.get_label() for l in lns], loc="upper right", fontsize=FS - 2)
+    ax.legend(
+        lns, [line.get_label() for line in lns], loc="upper right", fontsize=FS - 2
+    )
     text = "analytical solution (dashed line) \n numerical solution (full line)"
     ax.text(
         0.03,
@@ -746,7 +748,7 @@ def plot_simi_sol_summary(
 
 
 # ---------------------------------------------------------------------------
-# thesis figures - 15 cm text width, Computer Modern, PDF + PNG
+# thesis figures - 15 cm text width, DejaVu Sans, PDF + PNG
 # ---------------------------------------------------------------------------
 
 _TEX_COMPONENTS = {
@@ -1092,7 +1094,6 @@ def plot_thesis_figures(
                 ts.error_figure(
                     times,
                     errors,
-                    with_z,
                     r"momentum $h\,\mathbf{u}$" + (" (3D vector)" if with_z else ""),
                 ),
                 out_dir,

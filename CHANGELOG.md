@@ -2,6 +2,63 @@
 
 All notable changes to this project might be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- `avalanchers.main_deposit(sim, min_thickness=0.25, density=200.0)`: center of mass, mass and
+  cells of the main deposit, the heaviest connected area with at least this flow thickness.
+- `Simulation::save_checkpoint` and `restore_checkpoint` (Rust): keep the state of a running
+  simulation on the GPU and continue from it again. On the integer grid the continued run repeats
+  the original bit for bit. `shorten_next_step` limits the length of a single step.
+- `live_sim`: pause button (`Space`), a timeline slider that shows the run at the handle while it is
+  dragged forward or back, and an info button that lists the shortcuts. The keys `1` and `2` are
+  swapped: `1` shows the peak flow thickness, now the default, and `2` the peak flow velocity.
+- `live_sim` stays smooth in slow motion: between two steps of the run it computes the state at the
+  time of every frame, which leaves the run and its results unchanged.
+- `verification/run_float_atomics_test.py`: peak flow velocity and thickness of avaWog with the
+  tile-sorted P2G on the float grid against the direct f32 P2G, with maps of the differences. The
+  spread of repeated f32 runs is the scale: the two differ no more than two f32 runs do.
+- `PySimulation.float_atomics_enabled` and `particle_sort_enabled`, and `--float-atomics` for the
+  Brienz benchmarks.
+
+### Changed
+
+- GPUs with float atomics sort the particles too and sum the grid deposits in workgroup memory
+  first (curvilinear, terrain-following and DAMPM global model), which makes them about as fast as
+  the integer grid. On an RTX 2080 the P2G of Benchmark 2 takes 0.87 instead of 1.42 ms per step
+  (integer: 0.79) and the 1000 runs simulate in 8.4 instead of 10.5 s (integer: 8.5 s); a step of
+  avaWog with 64 particles per cell takes 0.36 instead of 0.69 ms (integer: 0.34).
+  Workgroup memory has integer atomics only, so every workgroup sums in fixed point units sized to
+  its own heaviest and fastest particle, about an f32 epsilon of it (`p2g_sorted.wgsl`), and adds
+  deposits too light for them to the grid directly. As on the integer grid, the particle buffers
+  change order during a run. `particle_sort_interval` 0 keeps the direct P2G.
+- The documentation limits the claim that ensembles on the integer grid repeat bit for bit: on
+  NVIDIA GPUs (Vulkan) results can change by rounding after about 3 s of stepping in a process, as
+  the driver recompiles the shaders. See
+  [docs/model_conventions.md](docs/model_conventions.md#repeatability).
+- `--check-sequential` of Brienz benchmark 2 allows the peak fields of a member to differ by 1 %
+  (L2 norm) from its single run and reports how many match bit for bit, as later ensembles differ by
+  rounding on NVIDIA GPUs.
+- A misspelled setting names the similar one (``unknown field `integer_atomicss`, did you mean
+  `integer_atomics`?``) instead of listing all settings, which it still does if none is similar.
+
+### Fixed
+
+- The double bump verification follows every particle by its index, which the particle reorder
+  changes during a run, so on the integer grid it counted 81 instead of 93 % of the first landings
+  on the second bump. It now sets `enable_timestep_data`, which keeps the particles in place.
+- Saving runs no longer waits until every file is on the disk. zarrs_filesystem 0.3.13 and later,
+  as in the 0.4.4 wheels, flush each file they write: on an RTX 5090 this took 1.9 of the 4.0 s of
+  the 1000 Brienz runs. The operating system now writes the files in the background, as before.
+  Runs saved in the last seconds before a power cut can be lost; a crash of the program loses
+  nothing.
+- The float-atomic determinism tests (`crates/simulation/tests/determinism.rs`,
+  `python_module/tests/test_determinism.py`) compare the peak velocity only in the cells the flow
+  reached (peak thickness above zero in either run). A lone sliding-block particle crossed a fringe
+  cell without flow in only some runs (4.75 against 3.46 m/s on an RTX 2080), which failed about
+  half of the runs although the cells with flow agreed to 1e-4 of the maximum.
+
 ## [0.4.4] - 2026-12-20
 
 ### Added

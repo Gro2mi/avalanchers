@@ -1,15 +1,19 @@
 """Bar chart of execution times for the two Brienz benchmarks.
 
 Reproduces the RAMMS / AvaFrame com1DFA / DAMPM comparison figure and adds
-avalanchers. The avalanchers bars are split into simulation and I/O time;
+avalanchers. The avalanchers bars are split into simulation and the rest
+(setup and I/O: GPU connection, loading, preparation and writing);
 the bar is split side by side, with widths proportional to the two times.
 Speed-up factors are given relative to the avalanchers total.
 
 Usage:
-    python plot_brienz_benchmarks.py [--b1 1.7] [--b1-io 0.4] [--b2 9.1] [--b2-io 0.4]
+    python plot_brienz_benchmarks.py [--b1 0.72] [--b1-io 0.26] [--b2 2.15] [--b2-io 0.18]
                                      [--out figures/brienz_benchmarks]
 
 The figure is written as both PDF and PNG; any suffix on --out is replaced.
+
+The default times are the best attempts on an RTX 5090 (2026-12-23, avalanchers
+0.4.4, zarr output without fsync, Benchmark 2 in ensembles of 100).
 """
 
 from __future__ import annotations
@@ -22,7 +26,7 @@ from matplotlib.patches import Patch
 
 MIN = 60.0
 HOUR = 3600.0
-Y_MIN = 0.5  # bottom of the y axis (s)
+Y_MIN = 0.1  # bottom of the y axis (s)
 THIN = " "  # thin space between number and unit
 
 # Reference timings (s) from the published comparison figure.
@@ -41,7 +45,7 @@ COLORS = {
 
 HARDWARE_NOTE = (
     "RAMMS, AvaFrame com1DFA, DAMPM: Intel Core i9-14900K (CPU)"
-    "   \u00b7   avalanchers: NVIDIA RTX 2080 (GPU)"
+    "   \u00b7   avalanchers: NVIDIA RTX 5090 (GPU)"
 )
 
 IO_STYLE = {
@@ -60,7 +64,8 @@ TITLES = [
 
 def format_time(seconds: float) -> str:
     if seconds < MIN:
-        value = f"{seconds:.0f}" if float(seconds).is_integer() else f"{seconds:.1f}"
+        digits = 0 if float(seconds).is_integer() else 1 if seconds >= 10 else 2
+        value = f"{seconds:.{digits}f}"
         return f"{value}{THIN}s"
     if seconds < HOUR:
         return f"{seconds / MIN:.0f}{THIN}min"
@@ -105,7 +110,7 @@ def plot(b1: float, b2: float, b1_io: float, b2_io: float, out: Path) -> None:
                        edgecolor="black", linewidth=1, zorder=3)
                 ax.bar(left + w_sim, t, width - w_sim, align="edge", **IO_STYLE)
                 ax.annotate(
-                    f"I/O {format_time(io)}\n({io / t:.0%})",
+                    f"{format_time(io)}\n({io / t:.0%})",
                     (x + width / 2, (Y_MIN * t) ** 0.5),
                     xytext=(4, 0),
                     textcoords="offset points",
@@ -148,8 +153,8 @@ def plot(b1: float, b2: float, b1_io: float, b2_io: float, out: Path) -> None:
     ax.axvline(divider, color="#999999", linestyle="--", linewidth=1, zorder=1)
 
     ax.set_yscale("log")
-    ticks = [1, 10, MIN, 10 * MIN, HOUR, 10 * HOUR]
-    ax.set_yticks(ticks, ["1 s", "10 s", "1 min", "10 min", "1 h", "10 h"])
+    ticks = [0.1, 1, 10, MIN, 10 * MIN, HOUR, 10 * HOUR]
+    ax.set_yticks(ticks, ["0.1 s", "1 s", "10 s", "1 min", "10 min", "1 h", "10 h"])
     ax.minorticks_off()
     ax.set_ylim(Y_MIN, 14 * HOUR)
     ax.set_ylabel("Execution time (log scale)")
@@ -161,7 +166,7 @@ def plot(b1: float, b2: float, b1_io: float, b2_io: float, out: Path) -> None:
         ax.spines[side].set_visible(False)
 
     handles = [Patch(facecolor=COLORS[c], edgecolor="black", label=c) for c in codes]
-    handles.append(Patch(label="avalanchers I/O", **{k: v for k, v in IO_STYLE.items()
+    handles.append(Patch(label="setup and I/O", **{k: v for k, v in IO_STYLE.items()
                                                      if k not in ("zorder", "linewidth")}))
     ax.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, -0.02),
               ncol=len(codes) + 1, frameon=False, handlelength=1.4, columnspacing=1.5)
@@ -176,10 +181,10 @@ def plot(b1: float, b2: float, b1_io: float, b2_io: float, out: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--b1", type=float, default=1.7, help="avalanchers total time, Benchmark 1 (s)")
-    parser.add_argument("--b1-io", type=float, default=0.4, help="I/O part of --b1 (s)")
-    parser.add_argument("--b2", type=float, default=9.1, help="avalanchers total time, Benchmark 2 (s)")
-    parser.add_argument("--b2-io", type=float, default=0.4, help="I/O part of --b2 (s)")
+    parser.add_argument("--b1", type=float, default=0.72, help="avalanchers total time, Benchmark 1 (s)")
+    parser.add_argument("--b1-io", type=float, default=0.26, help="setup and I/O part of --b1 (s)")
+    parser.add_argument("--b2", type=float, default=2.15, help="avalanchers total time, Benchmark 2 (s)")
+    parser.add_argument("--b2-io", type=float, default=0.18, help="setup and I/O part of --b2 (s)")
     parser.add_argument("--out", type=Path,
                         default=Path(__file__).parent / "figures" / "brienz_benchmarks",
                         help="output path; written as .pdf and .png")

@@ -141,7 +141,10 @@ def test_k_epsilon_without_contact_production_is_voellmy(sim_model):
     flow and the extra fluctuation stress slows it down. Single particles
     differ between two identical runs (the order of the GPU atomic sums is not
     fixed), so the runs are compared by their mean velocity and speed."""
-    speed = lambda velocity: np.linalg.norm(velocity, axis=1).mean()
+
+    def speed(velocity):
+        return np.linalg.norm(velocity, axis=1).mean()
+
     voellmy = k_epsilon_plane_run(sim_model, "voellmy")
     for c_mu in (0.09, 0.05):
         k_epsilon = k_epsilon_plane_run(

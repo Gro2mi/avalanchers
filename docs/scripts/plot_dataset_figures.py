@@ -37,7 +37,7 @@ BOUNDARIES_FILE = (
 )
 # cities for orientation: name -> (latitude, longitude, label alignment), the
 # alignment puts the label to the side with the fewest neighbours; English
-# names, since the thesis font cmr10 has no accented glyphs
+# names
 CITIES = {
     "Basel": (47.5596, 7.5886, "left"),
     "Zurich": (47.3769, 8.5417, "left"),
@@ -134,7 +134,7 @@ def draw_orientation(ax, evaluation_dir):
             name,
             ha=ha,
             va="center",
-            fontsize=7,
+            fontsize=6,
             color="0.1",
             path_effects=halo,
             zorder=5,

@@ -5,19 +5,20 @@
 //!
 //! Usage: `cargo run -p render_core --example live_sim -- [settings.json] [exaggeration]`
 //!
-//! Controls: left drag orbits, right drag pans, scroll zooms, `R` restarts the
-//! simulation, `V` resets the view, `0` hides the overlay, `1` peak flow velocity, `2`
-//! peak flow thickness, `3` grid mass, `4` release areas, `5` slope angle, `6` slope
-//! aspect, `7` roughness, `8` grid momentum, `9` forest damage (again: initial forest
-//! cover), `P` toggles particles, `J` the particle elevation jitter, `O` the
-//! orthophoto basemap (SWISSIMAGE in Switzerland, basemap.at in Austria; the DEM's
-//! coordinate system is detected from its coordinates and can be overridden in the
-//! panel, tiles are cached in `ortho_cache/`). The egui panel
-//! scales the particle size (1 = a sphere of the particle volume, applied at once),
-//! switches the testcase (the DEM pngs next to the configured one), the simulation
-//! model and the other simulation settings; sliders fine-tune with the arrow keys once
-//! focused (click the slider or its label, or `Tab` to it), and double-clicking a
-//! slider's label resets the value to its default.
+//! Controls: left drag orbits, right drag pans, scroll zooms, `Space` pauses and resumes
+//! the simulation, `R` restarts it, `+` / `-` change its speed, `V` resets the view, `0`
+//! hides the overlay, `1` peak flow thickness, `2` peak flow velocity, `3` grid mass, `4`
+//! release areas, `5` slope angle, `6` slope aspect, `7` roughness, `8` grid momentum,
+//! `9` forest damage (again: initial forest cover), `P` toggles particles, `J` the
+//! particle elevation jitter, `O` the orthophoto basemap (SWISSIMAGE in Switzerland,
+//! basemap.at in Austria; the DEM's coordinate system is detected from its coordinates
+//! and can be overridden in the panel, tiles are cached in `ortho_cache/`). The egui
+//! panel pauses and resumes the simulation, follows the timeline slider while it is
+//! dragged, forward and back, scales the particle size (1 = a sphere of the particle
+//! volume, applied at once), switches the testcase (the DEM pngs next to the configured
+//! one), the simulation model and the other simulation settings; sliders fine-tune with
+//! the arrow keys once focused (click the slider or its label, or `Tab` to it), and
+//! double-clicking a slider's label resets the value to its default.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -32,7 +33,7 @@ use compute_core::settings::{
 use compute_core::{ComputeOrchestrator, SimInfo, buffers::BufferName};
 use data_processor::orthophoto::{self, DemCrs, OrthoSource, Orthophoto};
 use render_core::{OrbitCamera, OverlayRamp, OverlayRange, ParticleBuffers, Renderer, TerrainData};
-use simulation::{Simulation, SimulationState};
+use simulation::{Checkpoint, Simulation, SimulationState};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -45,10 +46,29 @@ const STEPS_PER_FRAME: u32 = 1;
 const DEFAULT_SIM_SPEED: f32 = 4.0;
 /// Minimum time between rendered frames while the simulation runs. Stepping is
 /// decoupled from presenting, so fast runs are not throttled to the display rate
-/// and the GPU renders at most ~33 fps instead of once per step.
-const MIN_RENDER_INTERVAL: Duration = Duration::from_millis(30);
+/// and the GPU renders at most 40 fps instead of once per step. Timers wake up some
+/// milliseconds late, which leaves a little over 30 fps.
+const MIN_RENDER_INTERVAL: Duration = Duration::from_millis(25);
 /// Step batches drained per wake when catching up between render slots.
 const MAX_STEP_BATCHES_PER_WAKE: usize = 16;
+/// Steps per GPU submission while jumping along the timeline; small enough to keep
+/// frames coming on slow GPUs.
+const SEEK_STEPS_PER_BATCH: u32 = 16;
+/// Length of the timeline while the end of the run is unknown; doubled as the run
+/// gets close to it.
+const INITIAL_TIMELINE_STEPS: u32 = 2000;
+/// Steps between the states kept for going back along the timeline, at first; doubled
+/// whenever they fill [`KEYFRAME_MEMORY`].
+const INITIAL_KEYFRAME_INTERVAL: u32 = 16;
+/// GPU memory for the kept states in bytes.
+const KEYFRAME_MEMORY: u64 = 512 << 20;
+/// States kept even if they take more than [`KEYFRAME_MEMORY`].
+const MIN_KEYFRAMES: usize = 4;
+/// Width of the timeline slider in points.
+const TIMELINE_WIDTH: f32 = 180.0;
+/// Handle movements up to this many points neither start a jump nor lead back, so
+/// that a click on the handle or a shaky hand does not rewind the run.
+const TIMELINE_DEAD_ZONE: f32 = 8.0;
 const DEFAULT_SETTINGS: &str = "settings.json";
 /// Fallback directory the testcase dropdown scans when the configured DEM has no
 /// usable parent directory.
@@ -67,6 +87,31 @@ const ORTHO_MAX_DIM: u32 = 8192;
 const ORTHO_MEMORY_CACHE: usize = 2;
 /// How often a running orthophoto download is checked for completion.
 const ORTHO_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Mouse and keyboard controls listed by the panel's info icon.
+const SHORTCUTS: [(&str, &str); 21] = [
+    ("Left drag", "orbit"),
+    ("Right drag", "pan"),
+    ("Scroll", "zoom"),
+    ("Space", "pause / resume"),
+    ("R", "restart the simulation"),
+    ("+ / -", "double / halve the speed"),
+    ("V", "reset the view"),
+    ("0", "hide the overlay"),
+    ("1", "peak flow thickness"),
+    ("2", "peak flow velocity"),
+    ("3", "grid mass"),
+    ("4", "release areas"),
+    ("5", "slope angle"),
+    ("6", "slope aspect"),
+    ("7", "roughness"),
+    ("8", "grid momentum"),
+    ("9", "forest damage / initial forest cover"),
+    ("P", "toggle particles"),
+    ("J", "toggle particle elevation jitter"),
+    ("O", "toggle the orthophoto basemap"),
+    ("Esc", "quit"),
+];
 
 /// Grid buffers cloned from the simulation, both at startup and after a restart.
 const GRID_BUFFERS: [BufferName; 10] = [
@@ -389,6 +434,47 @@ fn clone_particle_buffers(
     ))
 }
 
+/// A jump along the timeline that is still being computed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Seek {
+    target: u32,
+    /// The run was rewound to get there: nothing is drawn until it arrives.
+    hidden: bool,
+}
+
+/// The timeline handle while it is dragged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Scrub {
+    /// Timestep of the run when the handle was grabbed.
+    start: u32,
+    /// Length of the timeline, fixed during the drag: it would grow under the
+    /// pointer while the run follows.
+    end: u32,
+    position: u32,
+    /// The handle left the dead zone around `start`.
+    moved: bool,
+    /// The handle is being pulled back, so the run follows every step back. Set once
+    /// it is more than the dead zone behind the run, cleared when it gets ahead.
+    backward: bool,
+}
+
+impl Scrub {
+    /// [`TIMELINE_DEAD_ZONE`] in timesteps.
+    fn dead_zone(&self) -> u32 {
+        (self.end as f32 * TIMELINE_DEAD_ZONE / TIMELINE_WIDTH).ceil() as u32
+    }
+}
+
+/// The buffers show the run between two of its steps, see
+/// [`SimulationView::show_between_steps`].
+struct Between {
+    /// State of the last step, from which the run continues.
+    step: Checkpoint,
+    /// Shown share of the next step, 0 to 1.
+    phase: f32,
+    info: SimInfo,
+}
+
 /// The simulation and cloned handles to its GPU state. wgpu resources are reference
 /// counted, so the renderer observes the buffers `run_n_steps` keeps writing to.
 struct SimulationView {
@@ -406,9 +492,26 @@ struct SimulationView {
     /// Radius of a sphere holding the mean particle volume, in metres; the
     /// rendered particle size at a size scale of 1.
     particle_volume_radius: f32,
+    /// Info of the last step of the run; [`Self::shown_info`] is that of the buffers.
     info: SimInfo,
+    between: Option<Between>,
     exaggeration: f32,
     failed: bool,
+    /// Stepping is suspended by the panel's pause button; restarts clear it.
+    paused: bool,
+    seek: Option<Seek>,
+    /// State when the timeline handle was last grabbed.
+    checkpoint: Option<Checkpoint>,
+    /// States every `keyframe_interval` steps from step 0 on, in order. The solver
+    /// cannot step backwards, so going back continues from the closest one before.
+    keyframes: Vec<Checkpoint>,
+    /// `u32::MAX` once saving has failed.
+    keyframe_interval: u32,
+    keyframe_memory: u64,
+    /// Furthest timestep computed with the current settings.
+    furthest_step: u32,
+    /// Last timestep of a run with the current settings, once one has finished.
+    final_step: Option<u32>,
     final_info_reported: bool,
     step_timings: Vec<(u32, Duration)>,
     sim_speed: f32,
@@ -425,7 +528,7 @@ impl SimulationView {
         let mass_factor = if is_f32 {
             1.0
         } else {
-            self.info.mass_factor(settings)
+            self.shown_info().mass_factor(settings)
         };
         let thickness =
             1.0 / (mass_factor * settings.density * settings.cell_size * settings.cell_size);
@@ -435,12 +538,20 @@ impl SimulationView {
     /// kg m/s per step of the quantized `GridMomentum` of the integer-atomic
     /// grid, for the momentum overlay.
     fn momentum_unit(&self) -> f32 {
-        1.0 / self.info.momentum_factor(&self.simulation.settings)
+        1.0 / self.shown_info().momentum_factor(&self.simulation.settings)
     }
 
-    /// The adaptive integer-atomic grid ranges of the last step.
+    /// The adaptive integer-atomic grid ranges of the shown state.
     fn quantization_scales(&self) -> (f32, f32) {
-        (self.info.mass_scale, self.info.momentum_scale)
+        let info = self.shown_info();
+        (info.mass_scale, info.momentum_scale)
+    }
+
+    /// Info of the state the buffers hold, which can lie between two steps.
+    fn shown_info(&self) -> &SimInfo {
+        self.between
+            .as_ref()
+            .map_or(&self.info, |between| &between.info)
     }
 
     fn grid(&self, name: &BufferName) -> &wgpu::Buffer {
@@ -455,7 +566,10 @@ impl SimulationView {
     /// Advances one time-gated step batch. Returns `true` when simulation state
     /// changed and the frame needs redrawing.
     fn advance_frame(&mut self) -> bool {
-        if self.failed || self.simulation.get_state() >= SimulationState::Finished {
+        if self.paused {
+            return false;
+        }
+        if !self.unfinished() {
             self.report_final_info();
             return false;
         }
@@ -465,29 +579,249 @@ impl SimulationView {
         }
 
         let scheduled_step_at = self.next_step_at;
+        self.step(STEPS_PER_FRAME);
+        if self.unfinished() {
+            self.next_step_at = scheduled_step_at + self.step_interval();
+        }
+        true
+    }
+
+    /// Time the next step takes on the screen.
+    fn step_interval(&self) -> Duration {
+        Duration::from_secs_f32((self.info.dt / self.sim_speed).max(0.001))
+    }
+
+    /// Continues playback from the shown state, now.
+    fn schedule_next_step(&mut self) {
+        let phase = self.between.as_ref().map_or(0.0, |between| between.phase);
+        self.next_step_at = Instant::now() + self.step_interval().mul_f32(1.0 - phase);
+    }
+
+    /// Whether playback is so slow that the steps alone would stutter.
+    fn needs_frames_between_steps(&self) -> bool {
+        !self.paused
+            && self.seek.is_none()
+            && self.unfinished()
+            && self.step_interval() > MIN_RENDER_INTERVAL
+    }
+
+    /// Brings the buffers to the current time between the last and the next step.
+    /// Returns `true` when they changed.
+    fn advance_between_steps(&mut self) -> bool {
+        let remaining = self.next_step_at.saturating_duration_since(Instant::now());
+        if !self.needs_frames_between_steps() || remaining.is_zero() {
+            return false;
+        }
+        let phase = 1.0 - remaining.div_duration_f32(self.step_interval());
+        let shown = self.between.as_ref().map_or(0.0, |between| between.phase);
+        if phase <= shown {
+            return false;
+        }
+        if let Err(error) = self.show_between_steps(phase) {
+            self.failed = true;
+            tracing::error!("Could not show the time between two steps: {error}");
+        }
+        true
+    }
+
+    /// Computes the share `phase` of the next step, for display only: the run itself
+    /// continues from its last step. Taking shorter steps in the run instead would
+    /// make its result, the stop criteria and the timeline, which count steps, depend
+    /// on the playback speed.
+    fn show_between_steps(&mut self, phase: f32) -> anyhow::Result<()> {
+        let step = match self.between.take() {
+            Some(between) => {
+                self.simulation.restore_checkpoint(&between.step)?;
+                between.step
+            }
+            None => self.simulation.save_checkpoint()?,
+        };
+        self.simulation.shorten_next_step(self.info.dt * phase)?;
+        let info = pollster::block_on(self.simulation.run_n_steps(1))?;
+        self.between = Some(Between { step, phase, info });
+        Ok(())
+    }
+
+    /// Runs one batch of steps right away.
+    fn step(&mut self, steps: u32) {
+        if let Some(between) = self.between.take()
+            && let Err(error) = self.simulation.restore_checkpoint(&between.step)
+        {
+            self.failed = true;
+            tracing::error!("Could not return to the last step: {error}");
+            return;
+        }
         let previous_timestep = self.info.timestep;
         let started = Instant::now();
-        match pollster::block_on(self.simulation.run_n_steps(STEPS_PER_FRAME)) {
+        match pollster::block_on(self.simulation.run_n_steps(steps)) {
             Ok(info) => {
                 self.info = info;
+                self.furthest_step = self.furthest_step.max(info.timestep);
                 self.record_step_timing(previous_timestep, started.elapsed());
-                if self.simulation.get_state() < SimulationState::Finished {
-                    let interval = (self.info.dt / self.sim_speed).max(0.001);
-                    self.next_step_at = scheduled_step_at + Duration::from_secs_f32(interval);
-                }
                 self.report_final_info();
+                self.save_keyframe();
             }
             Err(error) => {
                 self.failed = true;
                 tracing::error!("Simulation step failed: {error}");
             }
         }
-        true
+    }
+
+    /// Keeps the current state on the GPU for [`Self::seek`].
+    fn save_checkpoint(&mut self) {
+        let timestep = self.info.timestep;
+        if self.checkpoint.as_ref().map(Checkpoint::timestep) == Some(timestep) {
+            return;
+        }
+        let checkpoint = match &self.between {
+            Some(between) => Ok(between.step.clone()),
+            None => self.simulation.save_checkpoint(),
+        };
+        match checkpoint {
+            Ok(checkpoint) => self.checkpoint = Some(checkpoint),
+            // only slower: jumps back start from a keyframe
+            Err(error) => tracing::warn!("Could not save step {timestep}: {error}"),
+        }
+    }
+
+    /// Adds the current state to the keyframes if it is due. Once they fill their
+    /// memory, every second one is dropped, so that they always cover the whole run.
+    fn save_keyframe(&mut self) {
+        let timestep = self.info.timestep;
+        let due = |view: &Self| {
+            view.keyframe_interval != u32::MAX
+                && view.keyframes.last().is_none_or(|last| {
+                    timestep >= last.timestep().saturating_add(view.keyframe_interval)
+                })
+        };
+        if !due(self) {
+            return;
+        }
+        let capacity = self.keyframes.last().map_or(MIN_KEYFRAMES, |last| {
+            ((self.keyframe_memory / last.size().max(1)) as usize).max(MIN_KEYFRAMES)
+        });
+        if self.keyframes.len() >= capacity {
+            let mut index = 0;
+            self.keyframes.retain(|_| {
+                index += 1;
+                index % 2 == 1
+            });
+            self.keyframe_interval *= 2;
+            if !due(self) {
+                return;
+            }
+        }
+        match self.simulation.save_checkpoint() {
+            Ok(keyframe) => self.keyframes.push(keyframe),
+            Err(error) => {
+                self.keyframe_interval = u32::MAX;
+                tracing::warn!("Going back will be slow, could not save step {timestep}: {error}");
+            }
+        }
+    }
+
+    /// Fast-forwards to `target` in view, or stops where the run is if it is already
+    /// there.
+    fn seek_forward(&mut self, target: u32) {
+        self.seek = (target > self.info.timestep && self.unfinished()).then_some(Seek {
+            target,
+            hidden: false,
+        });
+    }
+
+    /// Starts a jump to `target`. The solver cannot step backwards, so an earlier
+    /// target is recomputed from the closest state saved before it. Returns `true`
+    /// when that replaced the GPU buffers.
+    fn seek(&mut self, target: u32) -> anyhow::Result<bool> {
+        let back = target < self.info.timestep;
+        let mut replaced = false;
+        if back {
+            let saved = self
+                .keyframes
+                .iter()
+                .chain(&self.checkpoint)
+                .filter(|saved| saved.timestep() <= target)
+                .max_by_key(|saved| saved.timestep());
+            if let Some(saved) = saved {
+                self.simulation.restore_checkpoint(saved)?;
+                self.info = pollster::block_on(self.simulation.run_n_steps(0))?;
+                self.reset_progress();
+            } else {
+                let paused = self.paused;
+                self.rewind()?;
+                self.paused = paused;
+                replaced = true;
+            }
+            tracing::debug!(
+                "Going back to step {target}, computing from step {}",
+                self.info.timestep
+            );
+        }
+        self.seek = (target > self.info.timestep && self.unfinished()).then_some(Seek {
+            target,
+            hidden: back,
+        });
+        self.schedule_next_step();
+        Ok(replaced)
+    }
+
+    /// Computes towards the target of the running jump as fast as possible, for about
+    /// one render interval so that the window stays responsive.
+    fn advance_seek(&mut self) {
+        let started = Instant::now();
+        while let Some(seek) = self.seek {
+            self.step(SEEK_STEPS_PER_BATCH.min(seek.target - self.info.timestep));
+            if self.info.timestep >= seek.target || !self.unfinished() {
+                self.seek = None;
+            }
+            if started.elapsed() >= MIN_RENDER_INTERVAL {
+                break;
+            }
+        }
+        // Normal playback continues from here instead of catching up.
+        self.schedule_next_step();
+    }
+
+    /// Last timestep on the timeline: the end of the run once it is known, an
+    /// estimate that grows with the run before that.
+    fn timeline_end(&self) -> u32 {
+        self.final_step.unwrap_or_else(|| {
+            let mut end = INITIAL_TIMELINE_STEPS;
+            while end < self.furthest_step + self.furthest_step / 10 {
+                end *= 2;
+            }
+            end.min(self.simulation.settings.max_steps)
+        })
+    }
+
+    /// Whether steps remain to be computed, paused or not.
+    fn unfinished(&self) -> bool {
+        // a state between two steps can already meet a stop criterion of the next one
+        !self.failed
+            && (self.between.is_some() || self.simulation.get_state() < SimulationState::Finished)
+    }
+
+    fn toggle_pause(&mut self) {
+        if self.seek.is_some_and(|seek| !seek.hidden) {
+            // Stops fast-forwarding right here.
+            self.seek = None;
+            self.paused = true;
+        } else {
+            self.paused = !self.paused;
+        }
+        // Continue from now instead of catching up on the time spent paused.
+        self.schedule_next_step();
+        tracing::info!(
+            "Simulation {} at step {}",
+            if self.paused { "paused" } else { "resumed" },
+            self.info.timestep
+        );
     }
 
     fn adjust_speed(&mut self, factor: f32) {
         self.sim_speed = (self.sim_speed * factor).clamp(0.25, 256.0);
-        self.next_step_at = Instant::now();
+        self.schedule_next_step();
         tracing::info!("Simulation speed: {:.2}x", self.sim_speed);
     }
 
@@ -511,19 +845,33 @@ impl SimulationView {
         self.particle_count = self.info.number_particles;
         self.particle_volume_radius =
             volume_sphere_radius(&mut self.simulation, self.particle_count);
-        self.failed = false;
-        self.final_info_reported = false;
-        self.step_timings.clear();
-        self.next_step_at = Instant::now();
+        self.paused = false;
+        self.reset_progress();
         Ok(())
     }
 
+    /// Forgets how the steps before a restart or a jump back went.
+    fn reset_progress(&mut self) {
+        self.failed = false;
+        self.seek = None;
+        self.between = None;
+        self.final_info_reported = false;
+        self.step_timings.clear();
+        self.schedule_next_step();
+    }
+
     fn restart(&mut self) -> anyhow::Result<()> {
-        self.simulation.reset();
-        self.info = pollster::block_on(self.simulation.run_n_steps(0))?;
-        self.refresh_buffers()?;
+        self.rewind()?;
         tracing::info!("Simulation restarted");
         Ok(())
+    }
+
+    /// Back to step 0 with the particles seeded at the start, which skips the terrain
+    /// analysis and the seeding.
+    fn rewind(&mut self) -> anyhow::Result<()> {
+        pollster::block_on(self.simulation.restore_initial_state())?;
+        self.info = pollster::block_on(self.simulation.run_n_steps(0))?;
+        self.refresh_buffers()
     }
 
     /// Reloads the simulation in place from `settings` (`Simulation::create`):
@@ -538,6 +886,9 @@ impl SimulationView {
             self.simulation.dem.height,
             self.simulation.dem.cell_size,
         );
+        self.checkpoint = None;
+        self.keyframes.clear();
+        self.keyframe_interval = INITIAL_KEYFRAME_INTERVAL;
         pollster::block_on(self.simulation.create(settings.clone()))?;
         self.terrain = TerrainData::new(
             self.simulation.dem.width as u32,
@@ -546,8 +897,12 @@ impl SimulationView {
             self.simulation.dem.data1d.clone(),
         )?
         .with_vertical_exaggeration(self.exaggeration);
+        self.furthest_step = 0;
+        self.final_step = None;
+        pollster::block_on(self.simulation.store_initial_state())?;
         self.info = pollster::block_on(self.simulation.run_n_steps(0))?;
         self.refresh_buffers()?;
+        self.save_keyframe();
 
         let terrain_switched = previous_dem
             != (
@@ -599,6 +954,7 @@ impl SimulationView {
             );
             tracing::debug!("Simulation info: {:?}", self.info);
             self.report_timing_summary();
+            self.final_step = Some(self.info.timestep);
             self.final_info_reported = true;
         }
     }
@@ -691,7 +1047,9 @@ fn start_simulation(settings: Settings, exaggeration: f32) -> anyhow::Result<Sim
     )?
     .with_vertical_exaggeration(exaggeration);
 
-    // Lazily prepares the simulation and incremental pipelines without advancing time.
+    // Kept for rewinding.
+    pollster::block_on(sim.store_initial_state())?;
+    // Lazily prepares the incremental pipelines without advancing time.
     let info = pollster::block_on(sim.run_n_steps(0))?;
     let particle_volume_radius = volume_sphere_radius(&mut sim, info.number_particles);
     let orchestrator = sim.orchestrator();
@@ -715,7 +1073,7 @@ fn start_simulation(settings: Settings, exaggeration: f32) -> anyhow::Result<Sim
     let adapter = orchestrator.adapter.clone();
     let instance = orchestrator.instance.clone();
 
-    Ok(SimulationView {
+    let mut view = SimulationView {
         simulation: sim,
         device,
         queue,
@@ -728,13 +1086,25 @@ fn start_simulation(settings: Settings, exaggeration: f32) -> anyhow::Result<Sim
         particle_count: info.number_particles,
         particle_volume_radius,
         info,
+        between: None,
         exaggeration,
         failed: false,
+        paused: false,
+        seek: None,
+        checkpoint: None,
+        keyframes: Vec::new(),
+        keyframe_interval: INITIAL_KEYFRAME_INTERVAL,
+        keyframe_memory: KEYFRAME_MEMORY,
+        furthest_step: 0,
+        final_step: None,
         final_info_reported: false,
         step_timings: Vec::new(),
         sim_speed: DEFAULT_SIM_SPEED,
         next_step_at: Instant::now(),
-    })
+    };
+    view.save_keyframe();
+    view.schedule_next_step();
+    Ok(view)
 }
 
 fn write_snapshot(sim: &SimulationView, overlay: Overlay, path: &str) -> anyhow::Result<()> {
@@ -784,6 +1154,84 @@ fn write_snapshot(sim: &SimulationView, overlay: Overlay, path: &str) -> anyhow:
     image::save_buffer(path, &pixels, WIDTH, HEIGHT, image::ColorType::Rgba8)?;
     tracing::info!("Saved {path} with the overlay '{}'", overlay.label());
     Ok(())
+}
+
+/// Info icon that opens and closes a window listing the [`SHORTCUTS`], placed at
+/// the left edge of the screen, clear of the simulation and the panel.
+fn shortcut_info(ui: &mut egui::Ui, open: &mut bool) {
+    let corner = ui.ctx().viewport_rect().left_top() + egui::vec2(16.0, 16.0);
+    ui.toggle_value(open, "ℹ").on_hover_text("shortcuts");
+    egui::Window::new("Shortcuts")
+        .id(egui::Id::new("shortcuts_window"))
+        .open(open)
+        .default_pos(corner)
+        .resizable(false)
+        .collapsible(false)
+        .show(ui.ctx(), |ui| {
+            egui::Grid::new("shortcuts").show(ui, |ui| {
+                for (keys, action) in SHORTCUTS {
+                    ui.strong(keys);
+                    ui.label(action);
+                    ui.end_row();
+                }
+            });
+        });
+}
+
+/// Slider over the timesteps of the run. `scrub` holds the handle while it is
+/// dragged, for the run to follow; returns the timestep to jump to once it is released,
+/// or `None` when the run is already there.
+fn timeline_slider(
+    ui: &mut egui::Ui,
+    timestep: u32,
+    end: u32,
+    scrub: &mut Option<Scrub>,
+) -> Option<u32> {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().slider_width = TIMELINE_WIDTH;
+        let mut state = scrub.unwrap_or(Scrub {
+            start: timestep,
+            end,
+            position: timestep,
+            moved: false,
+            backward: false,
+        });
+        let slider = ui
+            .add(
+                // every step can be reached: no snapping to round numbers, and the
+                // arrow keys move by one step
+                egui::Slider::new(&mut state.position, 0..=state.end)
+                    .show_value(false)
+                    .smart_aim(false)
+                    .step_by(1.0),
+            )
+            .on_hover_text(
+                "Drag to show the run at any step. Forward it is computed as fast as \
+                 possible, back it is recomputed from the last state saved before the step",
+            );
+        ui.label(format!("{} / {}", state.position, state.end));
+        if slider.drag_started() {
+            slider.request_focus();
+        }
+        let dead_zone = state.dead_zone();
+        state.moved |= state.position.abs_diff(state.start) > dead_zone;
+        if state.position > timestep {
+            state.backward = false;
+        } else if timestep - state.position > dead_zone {
+            state.backward = true;
+        }
+        *scrub = slider.dragged().then_some(state);
+
+        let jump = if slider.drag_stopped() {
+            state.moved
+                && (state.position > timestep || (state.backward && state.position < timestep))
+        } else {
+            // changed without a drag: arrow keys, which are exact
+            slider.changed() && !slider.dragged()
+        };
+        jump.then_some(state.position)
+    })
+    .inner
 }
 
 /// Slider with an interactive label. Clicking the label focuses the slider so
@@ -948,6 +1396,10 @@ struct Viewer {
     orbiting: bool,
     panning: bool,
     overlay: Overlay,
+    /// The window listing the shortcuts is open.
+    show_shortcuts: bool,
+    /// Timeline handle while it is dragged; playback waits meanwhile.
+    scrub: Option<Scrub>,
     show_particles: bool,
     /// Lift particles by a random share of the local flow thickness (visual only).
     particle_jitter: bool,
@@ -958,7 +1410,10 @@ struct Viewer {
     dirty: bool,
     /// Simulation state changed since the last rendered frame.
     pending_render: bool,
+    /// Start of the last rendered frame.
     last_render_at: Instant,
+    /// When the buffers were last brought between two steps.
+    between_steps_at: Instant,
     ortho: OrthoState,
 }
 
@@ -974,13 +1429,16 @@ impl Viewer {
             cursor: None,
             orbiting: false,
             panning: false,
-            overlay: Overlay::PeakFlowVelocity,
+            overlay: Overlay::PeakFlowThickness,
+            show_shortcuts: false,
+            scrub: None,
             show_particles: true,
             particle_jitter: true,
             particle_size_scale: DEFAULT_PARTICLE_SIZE_SCALE,
             dirty: true,
             pending_render: false,
             last_render_at: Instant::now(),
+            between_steps_at: Instant::now(),
             ortho: OrthoState::new(),
         }
     }
@@ -1127,6 +1585,20 @@ impl Viewer {
         }
     }
 
+    /// Earliest time to compute the next state between two steps. Independent of the
+    /// drawn frames: input redraws the window at any time, and a hidden one never.
+    fn next_frame_between_steps(&self) -> Instant {
+        self.between_steps_at + MIN_RENDER_INTERVAL
+    }
+
+    /// Whether an open popup or a focused text field needs the keyboard.
+    fn egui_needs_keys(&self) -> bool {
+        self.window.as_ref().is_some_and(|view| {
+            let ctx = view.egui_state.egui_ctx();
+            ctx.any_popup_open() || ctx.text_edit_focused()
+        })
+    }
+
     fn apply_overlay(&mut self) {
         let Some(view) = self.window.as_mut() else {
             return;
@@ -1206,6 +1678,30 @@ impl Viewer {
             view.renderer.particles_mut().set_radius(radius);
         }
         self.dirty = true;
+    }
+
+    /// Points the renderer at the buffers of a restarted or rewound simulation.
+    fn after_rewind(&mut self) {
+        self.apply_overlay();
+        self.apply_particles();
+        self.apply_particle_size();
+        self.mark_dirty();
+    }
+
+    fn seek(&mut self, target: u32) {
+        match self.sim.seek(target) {
+            Ok(true) => self.after_rewind(),
+            Ok(false) => {
+                // an earlier state can come with other quantization ranges
+                self.refresh_grid_encoding();
+                self.mark_dirty();
+            }
+            Err(error) => {
+                self.sim.failed = true;
+                self.mark_dirty();
+                tracing::error!("Could not rewind the simulation: {error}");
+            }
+        }
     }
 
     /// Applies `settings` to the running simulation. Every panel change needs
@@ -1354,6 +1850,18 @@ impl ApplicationHandler for Viewer {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        // Handled before egui, which would also click the focused widget on Space.
+        if let WindowEvent::KeyboardInput { event: key, .. } = &event
+            && key.logical_key == Key::Named(NamedKey::Space)
+            && !self.egui_needs_keys()
+        {
+            if key.state == ElementState::Pressed && !key.repeat && self.sim.unfinished() {
+                self.sim.toggle_pause();
+                self.mark_dirty();
+            }
+            return;
+        }
+
         // RedrawRequested is not user input: egui_winit answers it with another
         // repaint request, which would keep an idle viewer rendering forever.
         if !matches!(event, WindowEvent::RedrawRequested) {
@@ -1362,11 +1870,10 @@ impl ApplicationHandler for Viewer {
             // viewer's single-key shortcuts: egui grabs focus from any click on the panel
             // and keeps it, so keys are only consumed while a popup is open or a text
             // field is focused.
+            let egui_needs_keys = self.egui_needs_keys();
             if let Some(view) = self.window.as_mut() {
                 let response = view.egui_state.on_window_event(&view.window, &event);
                 let egui_wants_repaint = response.repaint;
-                let egui_needs_keys = view.egui_state.egui_ctx().any_popup_open()
-                    || view.egui_state.egui_ctx().text_edit_focused();
                 let consumed = match event {
                     WindowEvent::KeyboardInput { .. } => response.consumed && egui_needs_keys,
                     _ => response.consumed,
@@ -1386,6 +1893,7 @@ impl ApplicationHandler for Viewer {
         }
 
         let mut pending_settings: Option<Settings> = None;
+        let mut seek_to: Option<u32> = None;
         let mut ortho_changed = false;
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
@@ -1445,11 +1953,11 @@ impl ApplicationHandler for Viewer {
                         self.apply_overlay();
                     }
                     Key::Character("1") => {
-                        self.overlay = Overlay::PeakFlowVelocity;
+                        self.overlay = Overlay::PeakFlowThickness;
                         self.apply_overlay();
                     }
                     Key::Character("2") => {
-                        self.overlay = Overlay::PeakFlowThickness;
+                        self.overlay = Overlay::PeakFlowVelocity;
                         self.apply_overlay();
                     }
                     Key::Character("3") => {
@@ -1511,12 +2019,7 @@ impl ApplicationHandler for Viewer {
                             self.sim.failed = true;
                             tracing::error!("Could not restart the simulation: {error}");
                         } else {
-                            self.apply_overlay();
-                            self.apply_particles();
-                            self.apply_particle_size();
-                            if let Some(view) = self.window.as_ref() {
-                                view.window.request_redraw();
-                            }
+                            self.after_rewind();
                         }
                     }
                     Key::Character("v" | "V") => {
@@ -1540,7 +2043,13 @@ impl ApplicationHandler for Viewer {
                 if !self.dirty && !self.pending_render {
                     return;
                 }
+                // The buffers hold intermediate steps: keep the last frame until the
+                // jump back arrives.
+                if self.sim.seek.is_some_and(|seek| seek.hidden) {
+                    return;
+                }
 
+                let render_started_at = Instant::now();
                 let device = self.sim.device.clone();
                 let queue = self.sim.queue.clone();
 
@@ -1562,10 +2071,17 @@ impl ApplicationHandler for Viewer {
                 let overlay = self.overlay.label();
                 let title = if self.sim.failed {
                     format!("Avalanchers - Simulation Failed - overlay: {overlay}")
-                } else if self.sim.simulation.get_state() < SimulationState::Finished {
+                } else if self.sim.unfinished() {
+                    let mode = match self.sim.seek {
+                        Some(seek) => format!("Fast-forward to step {} - ", seek.target),
+                        None if self.sim.paused => "Paused - ".to_string(),
+                        None => String::new(),
+                    };
                     format!(
-                        "Avalanchers - step {} - {:.2} s - {:.2}x - overlay: {overlay}",
-                        self.sim.info.timestep, self.sim.info.elapsed_time, self.sim.sim_speed
+                        "Avalanchers - {mode}step {} - {:.2} s - {:.2}x - overlay: {overlay}",
+                        self.sim.info.timestep,
+                        self.sim.shown_info().elapsed_time,
+                        self.sim.sim_speed
                     )
                 } else {
                     format!(
@@ -1580,7 +2096,8 @@ impl ApplicationHandler for Viewer {
                 view.renderer.render(&device, &queue, &target);
 
                 // Settings panel, painted over the scene in the same frame.
-                let (timestep, elapsed) = (self.sim.info.timestep, self.sim.info.elapsed_time);
+                let timestep = self.sim.info.timestep;
+                let elapsed = self.sim.shown_info().elapsed_time;
                 let base = &self.base;
                 let cases = &self.testcases;
                 let testcase_dir = testcase_dir(base);
@@ -1590,6 +2107,14 @@ impl ApplicationHandler for Viewer {
                 let mut draft = self.draft.clone();
                 let mut draft_case = draft_case_before.clone();
                 let mut apply_clicked = false;
+                let mut pause_clicked = false;
+                let mut show_shortcuts = self.show_shortcuts;
+                // Fast-forwarding can be paused even if playback was paused before.
+                let paused = self.sim.paused && self.sim.seek.is_none();
+                let unfinished = self.sim.unfinished();
+                let mut scrub = self.scrub;
+                let timeline_end = self.sim.timeline_end();
+                let failed = self.sim.failed;
                 // Visual only: applied immediately, not through the draft settings.
                 let mut particle_size = Some(self.particle_size_scale);
                 let volume_radius = self.sim.particle_volume_radius;
@@ -1615,6 +2140,16 @@ impl ApplicationHandler for Viewer {
                         .default_width(280.0)
                         .show(root.ctx(), |ui| {
                             ui.label(format!("step {timestep} — {elapsed:.2} s"));
+                            ui.horizontal(|ui| {
+                                let label = if paused { "resume" } else { "pause" };
+                                pause_clicked = ui
+                                    .add_enabled(unfinished, egui::Button::new(label))
+                                    .clicked();
+                                shortcut_info(ui, &mut show_shortcuts);
+                            });
+                            ui.add_enabled_ui(!failed, |ui| {
+                                seek_to = timeline_slider(ui, timestep, timeline_end, &mut scrub);
+                            });
                             ui.add_space(4.0);
 
                             let scale = particle_size.unwrap_or(DEFAULT_PARTICLE_SIZE_SCALE);
@@ -2026,9 +2561,31 @@ impl ApplicationHandler for Viewer {
                             });
                         });
                 });
+                // egui lays a new window out invisibly and then fades it in, which
+                // takes further frames even if no more input arrives.
+                let egui_animating = full_output
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .is_some_and(|output| output.repaint_delay.is_zero());
                 view.egui_state
                     .handle_platform_output(&view.window, full_output.platform_output);
                 self.draft = draft;
+                self.show_shortcuts = show_shortcuts;
+                if self.scrub.is_none() && scrub.is_some() {
+                    self.sim.save_checkpoint();
+                }
+                self.scrub = scrub;
+                // The run follows the handle.
+                if let Some(scrub) = scrub.filter(|scrub| scrub.moved) {
+                    if scrub.backward && scrub.position < self.sim.info.timestep {
+                        seek_to = Some(scrub.position);
+                    } else {
+                        self.sim.seek_forward(scrub.position);
+                    }
+                }
+                if pause_clicked {
+                    self.sim.toggle_pause();
+                }
                 if apply_clicked {
                     pending_settings = Some(self.draft.clone());
                 }
@@ -2103,16 +2660,20 @@ impl ApplicationHandler for Viewer {
                 full_output.textures_delta.clear();
 
                 queue.present(frame);
-                self.dirty = particle_size_changed;
+                // The button label and title above still show the previous state.
+                self.dirty = particle_size_changed || pause_clicked || egui_animating;
                 self.pending_render = false;
-                self.last_render_at = Instant::now();
-                if particle_size_changed {
+                self.last_render_at = render_started_at;
+                if self.dirty {
                     view.window.request_redraw();
                 }
             }
             _ => {}
         }
 
+        if let Some(target) = seek_to {
+            self.seek(target);
+        }
         // Panel changes rebuild the simulation; running after the frame means the
         // fresh buffers are only drawn on the next redraw.
         if let Some(settings) = pending_settings
@@ -2135,10 +2696,24 @@ impl ApplicationHandler for Viewer {
         // fast runs are not throttled to the display rate.
         let scales = self.sim.quantization_scales();
         let mut stepped = false;
-        for _ in 0..MAX_STEP_BATCHES_PER_WAKE {
-            match self.sim.advance_frame() {
-                true => stepped = true,
-                false => break,
+        if self.sim.seek.is_some() {
+            self.sim.advance_seek();
+            stepped = true;
+        } else if self.scrub.is_some() {
+            // Hold the run, and do not catch up on the wait afterwards.
+            self.sim.schedule_next_step();
+        } else {
+            for _ in 0..MAX_STEP_BATCHES_PER_WAKE {
+                match self.sim.advance_frame() {
+                    true => stepped = true,
+                    false => break,
+                }
+            }
+            // Slow motion: every frame shows its own time between the steps.
+            let now = Instant::now();
+            if now >= self.next_frame_between_steps() && self.sim.advance_between_steps() {
+                self.between_steps_at = now;
+                stepped = true;
             }
         }
         if stepped {
@@ -2151,8 +2726,21 @@ impl ApplicationHandler for Viewer {
             return;
         };
 
-        let active =
-            !self.sim.failed && self.sim.simulation.get_state() < SimulationState::Finished;
+        if let Some(seek) = self.sim.seek.filter(|seek| seek.hidden) {
+            // No frame is drawn meanwhile, so the title is the only progress display.
+            // The short jumps while the handle is dragged back would only make it flicker.
+            if self.scrub.is_none() {
+                view.window.set_title(&format!(
+                    "Avalanchers - Recalculating - step {} of {}",
+                    self.sim.info.timestep, seek.target
+                ));
+            }
+            event_loop.set_control_flow(ControlFlow::Poll);
+            return;
+        }
+
+        let playing = self.scrub.is_none() && !self.sim.paused && self.sim.unfinished();
+        let active = self.sim.seek.is_some() || playing;
         let render_slot = self.last_render_at + MIN_RENDER_INTERVAL;
         if self.dirty || (self.pending_render && Instant::now() >= render_slot) {
             view.window.request_redraw();
@@ -2162,6 +2750,9 @@ impl ApplicationHandler for Viewer {
             let mut wake = self.sim.next_step_at;
             if self.pending_render {
                 wake = wake.min(render_slot);
+            }
+            if playing && self.sim.needs_frames_between_steps() {
+                wake = wake.min(self.next_frame_between_steps());
             }
             event_loop.set_control_flow(ControlFlow::WaitUntil(wake.max(Instant::now())));
         } else {
@@ -2340,6 +2931,474 @@ mod tests {
         .unwrap();
         let info = pollster::block_on(view.simulation.run_n_steps(5)).unwrap();
         assert_eq!(info.timestep, 5);
+    }
+
+    /// Pausing must hold the timestep, resuming must continue from it, and a
+    /// restart must run again even when it was triggered while paused.
+    #[test]
+    fn pause_holds_the_timestep_until_resumed_or_restarted() {
+        let avaframe = avaframe_dir();
+        let mut view = start_simulation(
+            Settings {
+                dem_path: Some(format!("{avaframe}/avaParabola.png")),
+                release_areas_path: Some(format!("{avaframe}/avaParabolareleaseTexture.png")),
+                max_steps: Some(10),
+                ..Settings::default()
+            },
+            1.0,
+        )
+        .unwrap();
+        view.next_step_at = Instant::now();
+        assert!(view.advance_frame());
+        let timestep = view.info.timestep;
+        assert!(timestep > 0);
+
+        view.toggle_pause();
+        // due by the clock, so only the pause can hold the step back
+        view.next_step_at = Instant::now();
+        assert!(!view.advance_frame());
+        assert_eq!(view.info.timestep, timestep);
+        assert!(view.unfinished());
+
+        view.toggle_pause();
+        view.next_step_at = Instant::now();
+        assert!(view.advance_frame());
+        assert!(view.info.timestep > timestep);
+
+        view.toggle_pause();
+        view.restart().unwrap();
+        assert_eq!(view.info.timestep, 0);
+        view.next_step_at = Instant::now();
+        assert!(view.advance_frame());
+    }
+
+    /// In slow motion the frames between two steps must show the time in between
+    /// without changing the run, whatever is done with it meanwhile.
+    #[test]
+    fn frames_between_steps_leave_the_run_unchanged() {
+        let avaframe = avaframe_dir();
+        let mut view = start_simulation(
+            Settings {
+                dem_path: Some(format!("{avaframe}/avaParabola.png")),
+                release_areas_path: Some(format!("{avaframe}/avaParabolareleaseTexture.png")),
+                max_steps: Some(40),
+                ..Settings::default()
+            },
+            1.0,
+        )
+        .unwrap();
+        let state = |view: &SimulationView| {
+            [
+                BufferName::SimInfo,
+                BufferName::ParticlesPosition,
+                BufferName::ParticlesVelocity,
+                BufferName::GridPeakVelocity,
+                BufferName::GridPeakFlowThickness,
+            ]
+            .map(|name| {
+                pollster::block_on(view.simulation.orchestrator().read_buffer::<u32>(name)).unwrap()
+            })
+        };
+        view.step(20);
+        let before = state(&view);
+        view.step(1);
+        let next = state(&view);
+        view.step(100);
+        let end = state(&view);
+        assert!(!view.unfinished());
+
+        view.seek(20).unwrap();
+        while view.seek.is_some() {
+            view.advance_seek();
+        }
+        view.sim_speed = 0.25;
+        assert!(view.needs_frames_between_steps());
+        let (start, dt) = (view.info.elapsed_time, view.info.dt);
+        for phase in [0.25, 0.5, 0.75] {
+            view.show_between_steps(phase).unwrap();
+            assert_eq!(view.info.timestep, 20);
+            let shown = (view.shown_info().elapsed_time - start) / dt;
+            assert!((shown - phase).abs() < 1e-3, "{shown} instead of {phase}");
+            assert!(state(&view) != before && state(&view) != next);
+        }
+
+        // pausing keeps the shown state, and resuming continues from its time
+        view.toggle_pause();
+        assert!(!view.advance_between_steps());
+        view.toggle_pause();
+        let remaining = (view.next_step_at - Instant::now()).div_duration_f32(view.step_interval());
+        assert!((0.1..=0.25).contains(&remaining), "{remaining}");
+
+        // a state saved now is that of the step, not the one on the screen
+        view.save_checkpoint();
+        view.step(1);
+        assert!(view.between.is_none());
+        assert!(state(&view) == next, "the next step differs");
+        view.seek(20).unwrap();
+        assert!(state(&view) == before, "the saved step differs");
+
+        // up to the end, where the time between two steps can already be the last
+        while view.unfinished() {
+            view.show_between_steps(0.5).unwrap();
+            assert!(view.unfinished());
+            view.step(1);
+        }
+        assert!(state(&view) == end, "the end differs");
+        assert!(!view.advance_between_steps(), "nothing moves after the end");
+    }
+
+    /// Jumping back must reproduce the state the run had at that step, and jumping
+    /// past the end must stop there and fix the length of the timeline.
+    #[test]
+    fn seeking_reproduces_earlier_steps_and_finds_the_end() {
+        let avaframe = avaframe_dir();
+        let mut view = start_simulation(
+            Settings {
+                dem_path: Some(format!("{avaframe}/avaParabola.png")),
+                release_areas_path: Some(format!("{avaframe}/avaParabolareleaseTexture.png")),
+                max_steps: Some(100),
+                ..Settings::default()
+            },
+            1.0,
+        )
+        .unwrap();
+        let arrive = |view: &mut SimulationView| {
+            while view.seek.is_some() {
+                view.advance_seek();
+            }
+        };
+        let state = |view: &mut SimulationView| {
+            let read = |name| {
+                pollster::block_on(view.simulation.orchestrator().read_buffer::<u32>(name)).unwrap()
+            };
+            (
+                view.info.timestep,
+                view.info.elapsed_time,
+                read(BufferName::GridPeakVelocity),
+                read(BufferName::GridPeakFlowThickness),
+            )
+        };
+
+        assert!(!view.seek(40).unwrap(), "forward must not rewind");
+        assert_eq!(
+            view.seek,
+            Some(Seek {
+                target: 40,
+                hidden: false
+            })
+        );
+        arrive(&mut view);
+        let first = state(&mut view);
+        assert_eq!(first.0, 40);
+        view.seek(50).unwrap();
+        arrive(&mut view);
+        let checkpointed = state(&mut view);
+        view.save_checkpoint();
+        view.seek(60).unwrap();
+        arrive(&mut view);
+        let second = state(&mut view);
+        view.seek(70).unwrap();
+        arrive(&mut view);
+        assert_eq!(view.info.timestep, 70);
+
+        // only the steps from the closest saved state are computed again: the
+        // checkpoint at 50 is closer to 60 than the keyframe at 48
+        assert!(!view.seek(60).unwrap(), "the buffers are kept");
+        assert_eq!(view.info.timestep, 50);
+        arrive(&mut view);
+        assert!(
+            state(&mut view) == second,
+            "step 60 differs after going back"
+        );
+        // the checkpoint itself is there at once
+        view.seek(50).unwrap();
+        assert_eq!((view.seek, view.info.timestep), (None, 50));
+        assert!(state(&mut view) == checkpointed, "step 50 was not restored");
+
+        // before the checkpoint: from a keyframe
+        view.toggle_pause();
+        view.seek(40).unwrap();
+        assert_eq!(view.info.timestep, 32);
+        assert!(view.seek.unwrap().hidden);
+        arrive(&mut view);
+        assert!(state(&mut view) == first, "step 40 differs after rewinding");
+        assert!(view.paused, "a jump keeps the run paused");
+        assert!(!view.advance_frame());
+
+        view.seek(100).unwrap();
+        view.toggle_pause();
+        assert!(view.seek.is_none() && view.paused, "pause stops the jump");
+
+        assert_eq!(view.final_step, None);
+        view.seek(100).unwrap();
+        arrive(&mut view);
+        assert!(!view.unfinished());
+        let end = view.info.timestep;
+        assert_eq!(view.timeline_end(), end);
+
+        // from the finished state back to the start, which needs no steps
+        view.seek(0).unwrap();
+        assert_eq!((view.seek, view.info.timestep), (None, 0));
+        assert_eq!(view.timeline_end(), end, "the known end is kept");
+
+        // without any saved state the run is prepared again
+        view.seek(60).unwrap();
+        arrive(&mut view);
+        view.keyframes.clear();
+        view.checkpoint = None;
+        assert!(view.seek(40).unwrap(), "the buffers are replaced");
+        arrive(&mut view);
+        assert!(state(&mut view) == first, "step 40 differs after rewinding");
+    }
+
+    /// The keyframes must cover the whole run from step 0 within their memory, also
+    /// after going back and computing steps again.
+    #[test]
+    fn keyframes_cover_the_run_within_their_memory() {
+        let avaframe = avaframe_dir();
+        let mut view = start_simulation(
+            Settings {
+                dem_path: Some(format!("{avaframe}/avaParabola.png")),
+                release_areas_path: Some(format!("{avaframe}/avaParabolareleaseTexture.png")),
+                max_steps: Some(300),
+                ..Settings::default()
+            },
+            1.0,
+        )
+        .unwrap();
+        let steps = |view: &SimulationView| -> Vec<u32> {
+            view.keyframes.iter().map(Checkpoint::timestep).collect()
+        };
+        let go_to = |view: &mut SimulationView, target| {
+            view.seek(target).unwrap();
+            while view.seek.is_some() {
+                view.advance_seek();
+            }
+            assert_eq!(view.info.timestep, target);
+        };
+        assert_eq!(steps(&view), [0]);
+        let size = view.keyframes[0].size();
+        assert!(size > 0);
+        view.keyframe_memory = 5 * size;
+
+        go_to(&mut view, 70);
+        assert_eq!(steps(&view), [0, 16, 32, 48, 64]);
+        go_to(&mut view, 80);
+        assert_eq!(
+            (steps(&view), view.keyframe_interval),
+            (vec![0, 32, 64], 32)
+        );
+        go_to(&mut view, 200);
+        assert_eq!(
+            (steps(&view), view.keyframe_interval),
+            (vec![0, 64, 128, 192], 64)
+        );
+
+        // the known steps are not saved again
+        go_to(&mut view, 10);
+        go_to(&mut view, 199);
+        view.restart().unwrap();
+        assert_eq!(steps(&view), [0, 64, 128, 192]);
+    }
+
+    /// Dragging must hold the handle and jump once on release, but neither a plain
+    /// click on the handle nor a slightly shaky hand may send the run back.
+    #[test]
+    fn timeline_jumps_on_release_but_ignores_jitter() {
+        let ctx = egui::Context::default();
+        let row = std::cell::Cell::new(egui::Rect::NOTHING);
+        let scrub = std::cell::Cell::new(None::<Scrub>);
+        let pass = |events: Vec<egui::Event>, timestep: u32| {
+            let mut target = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 200.0),
+                    )),
+                    events,
+                    ..egui::RawInput::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let mut held = scrub.get();
+                        let response = ui.scope(|ui| timeline_slider(ui, timestep, 500, &mut held));
+                        row.set(response.response.rect);
+                        // egui may lay a frame out twice
+                        target = target.or(response.inner);
+                        scrub.set(held);
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            target
+        };
+        let at = |x: f32| egui::pos2(row.get().left() + x, row.get().center().y);
+        let moved = |x: f32| egui::Event::PointerMoved(at(x));
+        let button = |x: f32, pressed| egui::Event::PointerButton {
+            pos: at(x),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let position = || scrub.get().expect("the handle is held").position;
+
+        assert_eq!(pass(vec![], 250), None);
+        // playback moves the handle without asking for a jump
+        assert_eq!(pass(vec![moved(90.0)], 251), None);
+        assert_eq!(pass(vec![], 250), None);
+
+        // grab the handle a little off its middle and let go again
+        for offset in [-5.0, 5.0] {
+            pass(vec![moved(90.0 + offset)], 250);
+            assert_eq!(pass(vec![button(90.0 + offset, true)], 250), None);
+            assert!(!scrub.get().unwrap().moved, "{offset} is still a click");
+            assert_eq!(pass(vec![button(90.0 + offset, false)], 250), None);
+            assert_eq!(scrub.get(), None);
+        }
+
+        // drag forward: the run follows, and the hand shakes back at the end
+        pass(vec![moved(90.0)], 250);
+        pass(vec![button(90.0, true)], 250);
+        assert_eq!(pass(vec![moved(140.0)], 250), None);
+        assert!(scrub.get().unwrap().moved);
+        let reached = position();
+        assert!((350..450).contains(&reached), "{reached}");
+        assert_eq!(pass(vec![moved(137.0)], reached), None);
+        assert!(position() < reached);
+        assert_eq!(pass(vec![button(137.0, false)], reached), None);
+
+        // released before the run got there: carry on to the target
+        pass(vec![button(137.0, true)], 250);
+        let target = position();
+        assert_eq!(pass(vec![button(137.0, false)], 300), Some(target));
+        assert_eq!(pass(vec![], 300), None, "one jump per release");
+
+        // a deliberate drag back: from the dead zone on, the run follows every step
+        pass(vec![button(140.0, true)], reached);
+        pass(vec![moved(135.0)], reached);
+        assert!(!scrub.get().unwrap().backward, "still in the dead zone");
+        pass(vec![moved(50.0)], reached);
+        assert!(scrub.get().unwrap().backward);
+        let target = position();
+        assert!(target < 200, "{target}");
+        pass(vec![moved(49.0)], target);
+        assert!(scrub.get().unwrap().backward && position() < target);
+        // the run is at the handle: nothing is left to do on release
+        let target = position();
+        assert_eq!(pass(vec![button(49.0, false)], target), None);
+
+        // released before the run got back
+        pass(vec![button(140.0, true)], reached);
+        pass(vec![moved(50.0)], reached);
+        let target = position();
+        assert_eq!(pass(vec![button(50.0, false)], reached), Some(target));
+
+        // turning around ends the drag back, and the dead zone applies again
+        pass(vec![button(140.0, true)], reached);
+        pass(vec![moved(50.0)], reached);
+        let target = position();
+        pass(vec![moved(60.0)], target);
+        assert!(!scrub.get().unwrap().backward);
+        let turned = position();
+        pass(vec![moved(58.0)], turned);
+        assert!(!scrub.get().unwrap().backward);
+        assert_eq!(pass(vec![button(58.0, false)], turned), None);
+
+        // the arrow keys move by single steps, without a dead zone
+        let left = vec![key_press(egui::Key::ArrowLeft)];
+        assert_eq!(pass(left, turned), Some(turned - 1));
+    }
+
+    /// Clicking the info icon must list every shortcut until it is clicked again,
+    /// and egui must stop asking for repaints so that an idle viewer stays idle.
+    #[test]
+    fn info_icon_toggles_the_shortcut_list() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let icon = std::cell::Cell::new(egui::Rect::NOTHING);
+        let open = std::cell::Cell::new(false);
+        let time = std::cell::Cell::new(0.0);
+        let pass = |events: Vec<egui::Event>| {
+            time.set(time.get() + 0.1);
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 800.0),
+                    )),
+                    time: Some(time.get()),
+                    events,
+                    ..egui::RawInput::default()
+                },
+                |ui| {
+                    // the panel sits on the right, as in the viewer
+                    egui::Window::new("panel")
+                        .fixed_pos(egui::pos2(900.0, 16.0))
+                        .show(ui.ctx(), |ui| {
+                            let mut is_open = open.get();
+                            icon.set(ui.scope(|ui| shortcut_info(ui, &mut is_open)).response.rect);
+                            open.set(is_open);
+                        });
+                },
+            );
+            output.textures_delta.clear();
+            let mut found = Vec::new();
+            for clipped in &output.shapes {
+                texts(&clipped.shape, &mut found);
+            }
+            let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            (found, !delay.is_zero())
+        };
+        // Without further input: only the repaints egui asks for.
+        let settle = || {
+            (0..20)
+                .map(|_| pass(vec![]))
+                .find(|(_, idle)| *idle)
+                .expect("egui keeps asking for repaints")
+                .0
+        };
+        let click = || {
+            let pos = icon.get().center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            pass(vec![egui::Event::PointerMoved(pos)]);
+            pass(vec![button(true)]);
+            pass(vec![button(false)]);
+            // the list must not depend on the pointer staying on the icon
+            pass(vec![egui::Event::PointerMoved(egui::pos2(5.0, 700.0))]);
+        };
+        let listed = |found: &[String], text: &str| found.iter().any(|t| t == text);
+
+        let found = settle();
+        assert!(!listed(&found, "Space"), "the list starts closed");
+
+        click();
+        let found = settle();
+        assert!(open.get());
+        for (keys, action) in SHORTCUTS {
+            assert!(listed(&found, keys), "{keys} is missing");
+            assert!(listed(&found, action), "{action} is missing");
+        }
+        let list = ctx
+            .memory(|mem| mem.area_rect(egui::Id::new("shortcuts_window")))
+            .unwrap();
+        assert_eq!(list.min, egui::pos2(16.0, 16.0), "not at the left edge");
+
+        click();
+        let found = settle();
+        assert!(!open.get());
+        assert!(!listed(&found, "Space"), "the second click closes the list");
     }
 
     /// Clicking a slider or its label must focus it, a focused slider must

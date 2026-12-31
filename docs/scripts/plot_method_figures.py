@@ -614,7 +614,7 @@ def figure_arc(out_dir):
             "snap to DEM",
             "0.25",
             ha="left",
-            fontsize=8,
+            fontsize=7,
         )
 
         # velocity before and after the rotation into the new tangent plane
@@ -627,7 +627,7 @@ def figure_arc(out_dir):
             colors["u"],
             ha="left",
             va="top",
-            fontsize=8,
+            fontsize=7,
         )
         label(
             ax,
@@ -636,7 +636,7 @@ def figure_arc(out_dir):
             colors["u"],
             ha="left",
             va="bottom",
-            fontsize=8,
+            fontsize=7,
         )
 
         # normal at r^n and the two positions
@@ -829,6 +829,9 @@ def figure_release(out_dir, evaluation_dir, avalanche_id):
     c_lo, c_hi = max(cols.min() - margin, 0), min(cols.max() + margin + 1, roi.shape[1])
     aspect = (r_hi - r_lo) / (c_hi - c_lo)
     full = (0, dem.shape[1], 0, dem.shape[0])
+    # a tall outline puts the two panels side by side with the legends below,
+    # so the figure fits on a page
+    side_by_side = aspect > 1.0
 
     colors = {
         "potential": ts.SKY,
@@ -869,6 +872,8 @@ def figure_release(out_dir, evaluation_dir, avalanche_id):
     def scale_bar(ax, length_m):
         length = length_m / cell
         x0, y0 = c_hi - length - 1.5, r_lo + 1.5
+        if side_by_side:  # top right, clear of an outline that runs down to the right
+            y0 = r_hi - 4.0
         ax.plot(
             [x0, x0 + length],
             [y0, y0],
@@ -883,14 +888,26 @@ def figure_release(out_dir, evaluation_dir, avalanche_id):
             f"{length_m:g} m",
             ha="center",
             va="bottom",
-            fontsize=8,
+            fontsize=7,
             zorder=9,
         )
 
     with ts.style():
-        fig, axes = plt.subplots(
-            2, 1, figsize=ts.size(1.0, 1.3 * aspect + 0.06), layout="constrained"
-        )
+        if side_by_side:
+            fig, axes = plt.subplots(
+                1, 2, figsize=ts.size(1.0, 0.45 * aspect + 0.3), layout="constrained"
+            )
+        else:
+            # maps in one column and legend / colorbar in a second, so both
+            # maps get the same frame and line up
+            fig = plt.figure(
+                figsize=ts.size(1.0, 1.3 * aspect + 0.06), layout="constrained"
+            )
+            grid = fig.add_gridspec(2, 2, width_ratios=[1.0, 0.3])
+            axes = [fig.add_subplot(grid[0, 0]), fig.add_subplot(grid[1, 0])]
+            sides = [fig.add_subplot(grid[0, 1]), fig.add_subplot(grid[1, 1])]
+            for side in sides:
+                side.axis("off")
         for ax in axes:
             ax.set_aspect("equal")
             ax.set_xticks([])
@@ -954,13 +971,17 @@ def figure_release(out_dir, evaluation_dir, avalanche_id):
         handles += [
             Patch(facecolor=colors[k], alpha=0.6, label=text) for k, text in kinds
         ]
-        ax.legend(
+        placement = (
+            {"loc": "upper center", "bbox_to_anchor": (0.5, -0.02), "ncol": 2}
+            if side_by_side
+            else {"loc": "upper left", "bbox_to_anchor": (0.0, 1.0)}
+        )
+        (ax if side_by_side else sides[0]).legend(
             handles=handles,
-            loc="upper left",
-            bbox_to_anchor=(1.01, 1.0),
             borderaxespad=0.0,
-            fontsize=7,
+            fontsize=6,
             handlelength=1.4,
+            **placement,
         )
         ts.panel_label(ax, "a")
 
@@ -980,10 +1001,20 @@ def figure_release(out_dir, evaluation_dir, avalanche_id):
         outline(ax, roi, lw=0.6, color="0.3")
         outline(ax, release, lw=1.4, color=ts.BLACK, zorder=7)
         cells(ax, crown, colors["crown"], zorder=6)
-        bar = fig.colorbar(
-            image, ax=ax, location="right", shrink=0.9, pad=0.01, aspect=15
-        )
-        bar.set_label(r"geodesic distance $d$ (m)")
+        if side_by_side:
+            # inside the lower left corner, so both panels keep the same size
+            bar = fig.colorbar(image, cax=ax.inset_axes([0.05, 0.05, 0.035, 0.3]))
+            bar.ax.tick_params(labelsize=6)
+            bar.set_label(r"$d$ (m)", fontsize=6)
+            placement = {"loc": "upper center", "bbox_to_anchor": (0.5, -0.02), "ncol": 2}
+        else:
+            bar = fig.colorbar(
+                image, cax=sides[1].inset_axes([0.0, 0.05, 0.1, 0.9])
+            )
+            bar.set_label(r"geodesic distance $d$ (m)")
+            placement = {
+                "loc": "lower left", "frameon": True, "framealpha": 0.9, "edgecolor": "none"
+            }
         ax.legend(
             handles=[
                 Patch(facecolor=colors["crown"], label=r"crown line $\Gamma$"),
@@ -991,13 +1022,10 @@ def figure_release(out_dir, evaluation_dir, avalanche_id):
                     [], [], color=ts.BLACK, linewidth=1.4, label=r"release area $\mathcal{R}$"
                 ),
             ],
-            loc="lower left",
             borderaxespad=0.4,
-            fontsize=7,
+            fontsize=6,
             handlelength=1.4,
-            frameon=True,
-            framealpha=0.9,
-            edgecolor="none",
+            **placement,
         )
         ts.panel_label(ax, "b")
 
@@ -1064,7 +1092,7 @@ def figure_mpm(out_dir):
                 ax.plot([v, v], [-2.5, 2.5], color="0.8", linewidth=0.5, zorder=0)
                 ax.plot([-2.5, 2.5], [v, v], color="0.8", linewidth=0.5, zorder=0)
             ax.scatter(*nodes.T, marker="s", s=6, color="0.6", zorder=1)
-            ax.set_title(title, fontsize=9)
+            ax.set_title(title, fontsize=8)
 
         def stencil(ax, weights_, center, toward_particle):
             for node, wk in zip(nodes, weights_):
@@ -1106,9 +1134,9 @@ def figure_mpm(out_dir):
         label(
             ax,
             (0.0, -2.42),
-            r"$m_i = \sum_p w_{ip}\, m_p$",
+            r"$m_i = \sum_p\, w_{ip}\, m_p$",
             va="bottom",
-            fontsize=8,
+            fontsize=7,
             bbox={"facecolor": "white", "edgecolor": "none", "pad": 1.0},
         )
         ts.panel_label(ax, "a", loc=(0.0, 1.06))
@@ -1125,7 +1153,7 @@ def figure_mpm(out_dir):
             "0.45",
             ha="right",
             va="bottom",
-            fontsize=8,
+            fontsize=7,
             bbox={"facecolor": "white", "edgecolor": "none", "pad": 1.0},
         )
         label(
@@ -1135,7 +1163,7 @@ def figure_mpm(out_dir):
             colors["node"],
             ha="left",
             va="bottom",
-            fontsize=8,
+            fontsize=7,
             bbox={"facecolor": "white", "edgecolor": "none", "pad": 1.0},
         )
         ts.panel_label(ax, "b", loc=(0.0, 1.06))
@@ -1155,9 +1183,9 @@ def figure_mpm(out_dir):
         label(
             ax,
             (0.0, -2.42),
-            r"$\mathbf{u}^{n+1}_p = \sum_i w_{ip}\, \mathbf{u}^{n+1}_i$",
+            r"$\mathbf{u}^{n+1}_p = \sum_i\, w_{ip}\, \mathbf{u}^{n+1}_i$",
             va="bottom",
-            fontsize=8,
+            fontsize=7,
             bbox={"facecolor": "white", "edgecolor": "none", "pad": 1.0},
         )
         ts.panel_label(ax, "c", loc=(0.0, 1.06))
@@ -1211,7 +1239,7 @@ def figure_mpm(out_dir):
             (0.0, -2.42),
             "arc step and rotation",
             va="bottom",
-            fontsize=8,
+            fontsize=7,
             bbox={"facecolor": "white", "edgecolor": "none", "pad": 1.0},
         )
         ts.panel_label(ax, "d", loc=(0.0, 1.06))
@@ -1311,7 +1339,7 @@ def run_simulation(evaluation_dir, avalanche_id, mu, xi):
 
 
 def footprint_metrics(run):
-    """Footprints, losses (Eqs. eq:chamfer, eq:area-loss, eq:runout-loss) and
+    """Footprints, losses (Eqs. eq:chamfer, eq:area-loss, eq:length-loss) and
     the nearest-cell links of a run, recomputed from the result rasters."""
     from scipy.ndimage import distance_transform_edt
 
@@ -1350,7 +1378,7 @@ def footprint_metrics(run):
         "L_area": 1.0 - iou,
         "L_dist": (term_sim + term_obs) / s_obs,
         "chamfer_m": term_sim + term_obs,
-        "L_runout": abs(s_sim - s_obs) / s_obs,
+        "L_len": abs(s_sim - s_obs) / s_obs,
         "iou": iou,
         "s_sim": s_sim,
         "s_obs": s_obs,
@@ -1413,7 +1441,7 @@ def map_axes(ax, dem, view, cell, bar_m=50, contour_levels=12):
         f"{bar_m:g} m",
         ha="center",
         va="bottom",
-        fontsize=8,
+        fontsize=7,
         zorder=9,
     )
 
@@ -1536,11 +1564,11 @@ def figure_loss(out_dir, evaluation_dir, avalanche_id):
                 "\n"
                 rf"$L_{{\mathrm{{area}}}} = {m['L_area']:.2f}$, "
                 rf"$L_{{\mathrm{{dist}}}} = {m['L_dist']:.3f}$, "
-                rf"$L_{{\mathrm{{runout}}}} = {m['L_runout']:.2f}$",
+                rf"$L_{{\mathrm{{len}}}} = {m['L_len']:.2f}$",
                 transform=ax.transAxes,
                 ha="left",
                 va="bottom",
-                fontsize=7,
+                fontsize=6,
                 zorder=10,
                 bbox={
                     "facecolor": "white",
@@ -1596,7 +1624,7 @@ def figure_loss(out_dir, evaluation_dir, avalanche_id):
             loc="upper left",
             bbox_to_anchor=(1.01, 1.0),
             borderaxespad=0.0,
-            fontsize=7,
+            fontsize=6,
             handlelength=1.4,
         )
         ts.save(fig, out_dir, f"method_loss_{avalanche_id}")
@@ -1679,7 +1707,7 @@ def figure_com(out_dir, evaluation_dir, avalanche_id):
             zorder=4,
         )
         for text in ax.clabel(
-            contours, fmt="%.0f", fontsize=6, inline=True, inline_spacing=2
+            contours, fmt="%.0f", fontsize=5.5, inline=True, inline_spacing=2
         ):
             text.set_zorder(5)
         mask_image(ax, m["sim"], colors["sim"], 0.6)
@@ -1751,7 +1779,7 @@ def figure_com(out_dir, evaluation_dir, avalanche_id):
             loc="upper left",
             bbox_to_anchor=(1.01, 1.0),
             borderaxespad=0.0,
-            fontsize=7,
+            fontsize=6,
             handlelength=1.6,
         )
         ts.panel_label(ax, "a")
@@ -1789,7 +1817,7 @@ def figure_com(out_dir, evaluation_dir, avalanche_id):
             rf"$\Delta Z = {drop:.0f}$ m",
             ha="left",
             va="center",
-            fontsize=8,
+            fontsize=7,
         )
         ax.text(
             0.5 * s2d[-1],
@@ -1797,7 +1825,7 @@ def figure_com(out_dir, evaluation_dir, avalanche_id):
             rf"$s_{{\mathrm{{2D}}}} = {s2d[-1]:.0f}$ m",
             ha="center",
             va="top",
-            fontsize=8,
+            fontsize=7,
         )
         radius = 0.16 * s2d[-1]
         ax.text(
@@ -1807,7 +1835,7 @@ def figure_com(out_dir, evaluation_dir, avalanche_id):
             color=colors["alpha"],
             ha="left",
             va="top",
-            fontsize=8,
+            fontsize=7,
         )
         ax.set_xlabel(r"horizontal travel distance of the COM (m)")
         ax.set_ylabel(r"elevation $Z$ (m)")
@@ -1930,7 +1958,7 @@ def figure_friction(out_dir):
             G * math.sin(math.radians(theta)) + 0.15,
             r"$g \sin\theta$",
             color="0.35",
-            fontsize=8,
+            fontsize=7,
             va="bottom",
         )
         ax.set_xlabel(r"speed $\Vert\mathbf{u}\Vert$ (m s$^{-1}$)")
@@ -1964,7 +1992,7 @@ def figure_friction(out_dir):
                 angle + 0.45 * side,
                 y,
                 text,
-                fontsize=7,
+                fontsize=6,
                 color="0.35",
                 va="top",
                 ha="left" if side > 0 else "right",
@@ -2085,12 +2113,17 @@ def figure_fraction(out_dir, evaluation_dir):
     import matplotlib.pyplot as plt
     import pandas as pd
     import thesis_style as ts
+    from matplotlib.patches import Patch
 
     # SHAPE_Ar_1 is the area of the outline polygons (EPSG:2056); Shape_Area
     # of the inventory does not match the polygons.
     inventory = pd.read_csv(evaluation_dir / "avalanche_outline_attributes_all.csv")
     areas = inventory["SHAPE_Ar_1"].to_numpy(dtype=float)
     areas = areas[np.isfinite(areas) & (areas > 0)]
+    # the avalanches selected for the study (Section sec:data), a subset of the inventory
+    selection = pd.read_csv(evaluation_dir / "avalanche_outline_selection.csv")
+    selected_areas = selection["SHAPE_Ar_1"].to_numpy(dtype=float)
+    selected_areas = selected_areas[np.isfinite(selected_areas) & (selected_areas > 0)]
     largest = inventory.loc[inventory["SHAPE_Ar_1"].idxmax()]
     a_max = float(largest["SHAPE_Ar_1"])
 
@@ -2105,7 +2138,16 @@ def figure_fraction(out_dir, evaluation_dir):
         counts = ax.twinx()
         bins = np.logspace(math.log10(a_min), math.log10(a_max), 37)
         counts.hist(
-            areas, bins=bins, color="0.85", edgecolor="0.7", linewidth=0.3, zorder=0
+            areas, bins=bins, color="0.88", edgecolor="0.7", linewidth=0.3, zorder=0
+        )
+        # the selection is a subset, so its bars lie inside those of the inventory
+        counts.hist(
+            selected_areas,
+            bins=bins,
+            color="0.62",
+            edgecolor="0.45",
+            linewidth=0.3,
+            zorder=1,
         )
         counts.grid(False)
         counts.set_ylabel("number of outlines", color=ts.NEUTRAL)
@@ -2127,7 +2169,7 @@ def figure_fraction(out_dir, evaluation_dir):
                 (a, release_area_fraction(a)),
                 xytext=(3, 4),
                 textcoords="offset points",
-                fontsize=7,
+                fontsize=6,
             )
         ax.axvline(a_max, color=ts.VERMILION, linewidth=0.8, linestyle="--")
         ax.text(
@@ -2136,7 +2178,7 @@ def figure_fraction(out_dir, evaluation_dir):
             f"largest outline\n({a_max / 1e6:.2f} km$^2$, id {int(largest['OBJECTID'])})",
             ha="right",
             va="top",
-            fontsize=7,
+            fontsize=6,
             color=ts.VERMILION,
         )
 
@@ -2148,7 +2190,23 @@ def figure_fraction(out_dir, evaluation_dir):
         ax.set_yticklabels(["0.05", "0.1", "0.25", "0.5", "1"])
         ax.set_xlabel(r"outline area $|\mathcal{M}|\,\Delta^2$ (m$^2$)")
         ax.set_ylabel("release area fraction")
+        ax.legend(
+            handles=[
+                Patch(facecolor="0.88", edgecolor="0.7", linewidth=0.3,
+                      label=f"all outlines ({areas.size})"),
+                Patch(facecolor="0.62", edgecolor="0.45", linewidth=0.3,
+                      label=f"selected ({selected_areas.size})"),
+            ],
+            loc="upper right",
+            bbox_to_anchor=(0.95, 0.72),
+            fontsize=6,
+            frameon=False,
+        )
         ts.save(fig, out_dir, "method_release_fraction")
+    print(
+        f"selected: {selected_areas.size} outlines, "
+        f"{int((selected_areas < a_min).sum())} below {a_min:g} m^2"
+    )
     print(
         f"release fraction: {areas.size} outlines ({int((areas < a_min).sum())} below "
         f"{a_min:g} m^2, not shown), largest {a_max:.0f} m^2 "

@@ -2331,8 +2331,8 @@ fn collect_shader_configs(
             &[("WG_SIZE_1D", max_compute_invocations_per_workgroup as f64)],
         )?,
     );
-    // the tile-sorted P2G sums quantized integer contributions in workgroup
-    // memory and flushes them to the integer or float grid
+    // the tile-sorted P2G sums fixed point contributions in workgroup memory
+    // and flushes them to the integer or float grid
     let storage_buffer = |read_only: bool| BindingType::Buffer {
         ty: BufferBindingType::Storage { read_only },
         has_dynamic_offset: false,
@@ -3920,8 +3920,8 @@ mod tests {
     }
 
     /// Bytes of workgroup memory each entry point of a shader statically uses.
-    fn workgroup_memory(shader: ShaderName) -> Vec<(String, u32)> {
-        let source = load_shader_source(shader, false);
+    fn workgroup_memory(shader: ShaderName, has_float32_atomic: bool) -> Vec<(String, u32)> {
+        let source = load_shader_source(shader, has_float32_atomic);
         let module = naga::front::wgsl::parse_str(source).expect("shader must parse");
         let info = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
@@ -3957,17 +3957,25 @@ mod tests {
             if !source.contains("@compute") || shader.source_file().starts_with("test_") {
                 continue;
             }
-            for (entry_point, bytes) in workgroup_memory(shader) {
-                assert!(
-                    bytes <= WEBGPU_DEFAULT,
-                    "{entry_point} uses {bytes} bytes of workgroup memory"
-                );
+            for has_float32_atomic in [false, true] {
+                for (entry_point, bytes) in workgroup_memory(shader, has_float32_atomic) {
+                    assert!(
+                        bytes <= WEBGPU_DEFAULT,
+                        "{entry_point} uses {bytes} bytes of workgroup memory"
+                    );
+                }
             }
         }
-        // four 31 x 31 tiles of 4 bytes plus the box variables
-        let sorted = workgroup_memory(ShaderName::P2G3DSorted);
-        let bytes = sorted.iter().find(|(name, _)| name == "p2g_3d_sorted");
-        assert_eq!(bytes.map(|(_, bytes)| *bytes), Some(4 * 31 * 31 * 4 + 32));
+        // four 31 x 31 tiles of 4 bytes plus the box variables, and the range
+        // and units of the workgroup on the float grid
+        for (has_float32_atomic, variables) in [(false, 32), (true, 32 + 24)] {
+            let sorted = workgroup_memory(ShaderName::P2G3DSorted, has_float32_atomic);
+            let bytes = sorted.iter().find(|(name, _)| name == "p2g_3d_sorted");
+            assert_eq!(
+                bytes.map(|(_, bytes)| *bytes),
+                Some(4 * 31 * 31 * 4 + variables)
+            );
+        }
     }
 
     /// Every entry point file brings in all the import modules it needs (the

@@ -43,7 +43,7 @@ SETTINGS = {
     "release_areas_path": str(
         REPO_ROOT / "data" / "avaframe" / "avaParabolareleaseTexture.png"
     ),
-    "sim_model": "curvilinear",
+    "sim_model": "dampm-global-cartesian",
     # Coulomb friction: the energy line then has slope mu = friction_coefficient
     "friction_model": "coulomb",
     "friction_coefficient": 0.4,
@@ -229,7 +229,7 @@ def main():
     parser.add_argument(
         "--sim-model",
         default=None,
-        help="terrain-following | dampm-global-cartesian | curvilinear | mpmdac",
+        help="dampm-global-cartesian | curvilinear | terrain-following | mpmdac",
     )
     parser.add_argument(
         "--friction-model",

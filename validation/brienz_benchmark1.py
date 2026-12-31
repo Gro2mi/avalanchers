@@ -101,6 +101,12 @@ def main() -> None:
         action="store_true",
         help="time every GPU pass and print the totals (makes the run slower)",
     )
+    parser.add_argument(
+        "--float-atomics",
+        action="store_true",
+        help="accumulate the grid with float atomics where the GPU has them (runs no longer "
+        "repeat bit for bit)",
+    )
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     parser.add_argument(
         "--out-dir", type=Path, default=REPO_ROOT / "outputs" / "brienz_benchmark1"
@@ -108,6 +114,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.profile:
         os.environ["BRIENZ_PROFILE"] = "1"
+    if args.float_atomics:
+        os.environ["BRIENZ_FLOAT_ATOMICS"] = "1"
 
     import avalanchers
 

@@ -49,7 +49,7 @@ ROTATIONS = [0.0, 120.0, 225.0]  # as in AvaFrame's rotation test
 # ---------------------------------------------------------------------------
 SETTINGS = {
     "enable_entrainment": False,
-    "sim_model": "curvilinear",
+    "sim_model": "dampm-global-cartesian",
     "friction_model": "coulomb",
     "friction_coefficient": 0.3,
     "density": 200.0,
