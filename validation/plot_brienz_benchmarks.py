@@ -173,8 +173,10 @@ def plot(b1: float, b2: float, b1_io: float, b2_io: float, out: Path) -> None:
     fig.text(0.55, 0.045, HARDWARE_NOTE, ha="center", va="bottom", fontsize=11, color="#555555")
 
     out.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out, dpi=200)
-    print(f"Saved {out}")
+    for suffix in (".pdf", ".png"):
+        path = out.with_suffix(suffix)
+        fig.savefig(path, dpi=200)
+        print(f"Saved {path}")
 
 
 def main() -> None:
@@ -184,7 +186,8 @@ def main() -> None:
     parser.add_argument("--b2", type=float, default=2.15, help="avalanchers total time, Benchmark 2 (s)")
     parser.add_argument("--b2-io", type=float, default=0.18, help="setup and I/O part of --b2 (s)")
     parser.add_argument("--out", type=Path,
-                        default=Path(__file__).parent / "figures" / "brienz_benchmarks.png")
+                        default=Path(__file__).parent / "figures" / "brienz_benchmarks",
+                        help="output path; written as .pdf and .png")
     args = parser.parse_args()
     plot(args.b1, args.b2, args.b1_io, args.b2_io, args.out)
 

@@ -178,10 +178,14 @@ define_shaders! {
     // shared import modules (each without imports of its own)
     Constants => "constants",
     ActiveTileIndex => "active_tile_index",
+    ActiveTileList => "active_tile_list",
     TileMarking => "tile_marking",
     AdvanceSimInfo => "advance_sim_info",
     SimSettingsModule => "sim_settings",
     SimInfoModule => "sim_info",
+    // ensemble members: per-member buffer slices and friction parameters
+    Ensemble => "ensemble",
+    MemberParametersModule => "member_parameters",
     ParticleState => "particle_state",
     GridIndex => "grid_index",
     BSpline => "bspline",
@@ -2854,6 +2858,11 @@ fn collect_shader_configs(
         ),
         // Binding 18: friction map (a placeholder texel without one)
         (TextureName::FrictionMap.to_string(), friction_map_binding),
+        // Binding 19: mu and xi of the ensemble members
+        (
+            BufferName::MemberParameters.to_string(),
+            storage_buffer(true),
+        ),
     ]);
     let entrain_particles_bindings = vec![
         // Binding 0:
@@ -2913,8 +2922,13 @@ fn collect_shader_configs(
         ),
         // Binding 18: friction map, for the landing friction
         (TextureName::FrictionMap.to_string(), friction_map_binding),
+        // Binding 19: mu of the ensemble members, for the landing friction
+        (
+            BufferName::MemberParameters.to_string(),
+            storage_buffer(true),
+        ),
     ]);
-    // the tiled passes: the full-grid bindings plus the active tile list
+    // the tiled passes: the full-grid bindings plus the active tile lists
     let active_tiles_binding = (BufferName::ActiveTiles.to_string(), storage_buffer(true));
     let mut reset_grid_tiled_bindings = existing_bindings(ShaderName::ResetGrid);
     // Binding 8:
@@ -2924,7 +2938,7 @@ fn collect_shader_configs(
     // Binding 10:
     center_of_mass_partials_tiled_bindings.push(active_tiles_binding.clone());
     let mut three_d_grid_physics_tiled_bindings = three_d_grid_physics_bindings.clone();
-    // Binding 19:
+    // Binding 20:
     three_d_grid_physics_tiled_bindings.push(active_tiles_binding);
     let active_tiles_bindings = vec![
         // Binding 0:
@@ -2945,16 +2959,11 @@ fn collect_shader_configs(
         ),
         // Binding 3:
         (BufferName::TileFlags.to_string(), storage_buffer(false)),
-        // Binding 4:
+        // Binding 4: dispatch arguments and tile lists
         (BufferName::ActiveTiles.to_string(), storage_buffer(false)),
         // Binding 5:
-        (
-            BufferName::ActiveTileArgs.to_string(),
-            storage_buffer(false),
-        ),
-        // Binding 6:
         (BufferName::AtomicValues.to_string(), storage_buffer(false)),
-        // Binding 7:
+        // Binding 6:
         (
             BufferName::NewCellsRollingWindow.to_string(),
             storage_buffer(false),
@@ -3013,13 +3022,11 @@ fn collect_shader_configs(
     );
     let mut three_d_g2p_mark_bindings = three_d_g2p_bindings.clone();
     three_d_g2p_mark_bindings.extend([
-        // Binding 19:
-        (BufferName::TileFlags.to_string(), storage_buffer(false)),
         // Binding 20:
-        (
-            BufferName::ActiveTileArgs.to_string(),
-            storage_buffer(false),
-        ),
+        (BufferName::TileFlags.to_string(), storage_buffer(false)),
+        // Binding 21: dispatch arguments and tile lists, whose counts the
+        // mark restarts
+        (BufferName::ActiveTiles.to_string(), storage_buffer(false)),
     ]);
     shader_configs.insert(
         ShaderName::G2P3DMark,

@@ -390,3 +390,49 @@ def test_build_info_names_the_commit_written_to_stores(tmp_path):
     assert root["avalanchers_git_commit"] == info["git_commit"]
     scenario = data.get_site(saved["site"]).get_scenario(saved["scenario"])
     assert scenario.software_versions == [info["software_version"]]
+
+
+def test_ensemble_exceedance_counts_the_runs_reaching_each_threshold(tmp_path):
+    path = str(tmp_path / "ensemble.zarr")
+    sim = avalanchers.PySimulation.new()
+    sim.create({"max_steps": 400, "released_particles_per_cell": 4})
+    x = np.arange(48, dtype=np.float32) * 4.0
+    dem = np.ascontiguousarray(
+        np.tile(1000.0 + x * np.tan(np.deg2rad(35.0)), (32, 1)), dtype=np.float32
+    )
+    release = np.zeros((32, 48), dtype=np.float32)
+    release[14:18, 38:42] = 1.0
+    sim.set_dem_with_bounds(dem, 4.0, 0.0, 192.0, 0.0, 128.0, 1.0)
+    sim.set_release_areas(release)
+    for max_steps in (50, 200, 400):
+        sim.update_settings({"max_steps": max_steps})
+        sim.run()
+        saved = sim.save(path)
+    scenario = (
+        AvalanchersOutput(path).get_site(saved["site"]).get_scenario(saved["scenario"])
+    )
+    assert scenario.number_of_runs == 3
+
+    exceedance = avalanchers.ensemble_exceedance(scenario, block=2)
+    ds = scenario.dataset
+    for name, threshold in (("peak_flow_thickness", 0.1), ("peak_flow_velocity", 1.0)):
+        values = np.asarray(ds[name].values, dtype=np.float32)
+        expected = (values >= threshold).sum(axis=0) / 3.0
+        np.testing.assert_allclose(exceedance[name], expected)
+        assert exceedance[name].max() > 0.0
+    assert exceedance["runs"] == 3
+    subset = avalanchers.ensemble_exceedance(scenario, 0.5, 5.0, runs=[0, 2])
+    assert subset["runs"] == 2
+    thickness = np.asarray(
+        ds["peak_flow_thickness"].isel(run=[0, 2]).values, np.float32
+    )
+    np.testing.assert_allclose(
+        subset["peak_flow_thickness"], (thickness >= 0.5).sum(axis=0) / 2.0
+    )
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+    fig, axes, plotted = avalanchers.plot_ensemble(scenario, 0.2, 2.0)
+    assert len(axes) == 2 and plotted["runs"] == 3
+    fig.savefig(os.environ.get("ENSEMBLE_PNG", tmp_path / "ensemble.png"))

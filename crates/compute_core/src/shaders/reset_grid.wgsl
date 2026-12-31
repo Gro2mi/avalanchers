@@ -1,18 +1,21 @@
 // bit representation of 0 is the same for u32, i32, and f32, so no differentiation needed for f32 atomic compatibility 
 @group(0) @binding(1) var<storage, read_write> grid_mass_atomic: array<u32>;
-@group(0) @binding(2) var<storage, read_write> atomic_values: AtomicValues;
+@group(0) @binding(2) var<storage, read_write> atomic_values: array<AtomicValues>;
 @group(0) @binding(3) var<storage, read_write> grid_momentum_atomic: array<i32>;
 @group(0) @binding(4) var<storage, read_write> grid_forces_atomic: array<i32>;
-@group(0) @binding(5) var<storage, read_write> sim_info: SimInfo;
+@group(0) @binding(5) var<storage, read_write> sim_info: array<SimInfo>;
 @group(0) @binding(6) var<storage, read_write> grid_momentum_z_atomic: array<i32>;
 // 3D model: cells that hold a depositing particle
 @group(0) @binding(7) var<storage, read_write> grid_occupied: array<u32>;
 // reset_grid_tiled only: the active tiles (active_tiles.wgsl)
 @group(0) @binding(8) var<storage> active_tiles: array<u32>;
 
+// The grid of the ensemble member global_id.z; its first invocation also
+// resets the member's per-step values.
 @compute @workgroup_size(WG_SIZE_2D, WG_SIZE_2D, 1)
 fn reset_grid(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    if (sim_info.flags & SIM_INFO_STOPPED) != 0u {
+    member = global_id.z;
+    if (sim_info[member].flags & SIM_INFO_STOPPED) != 0u {
         return;
     }
     reset_cell(global_id.xy);
@@ -22,11 +25,12 @@ fn reset_grid(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 // The same reset on the active tiles only: the nodes outside them hold no
-// mass or momentum (active_tiles.wgsl). The first workgroup also resets the
-// per-step values.
+// mass or momentum (active_tiles.wgsl). The first workgroup of every member
+// also resets the member's per-step values.
 @compute @workgroup_size(WG_SIZE_2D, WG_SIZE_2D, 1)
 fn reset_grid_tiled(@builtin(workgroup_id) workgroup: vec3u, @builtin(local_invocation_id) local: vec3u) {
-    if (sim_info.flags & SIM_INFO_STOPPED) != 0u {
+    member = workgroup.z;
+    if workgroup.x >= active_tile_count() || member_stopped() {
         return;
     }
     reset_cell(active_tile_cell(workgroup.x, local.xy));
@@ -37,7 +41,7 @@ fn reset_grid_tiled(@builtin(workgroup_id) workgroup: vec3u, @builtin(local_invo
 
 fn reset_cell(cell: vec2u) {
     if cell.x < sim_settings.grid_shape.x && cell.y < sim_settings.grid_shape.y {
-        let idx = xy_to_idx(cell);
+        let idx = node_index(cell);
         grid_mass_atomic[idx] = 0u; // Reset grid masses for the new timestep
         grid_momentum_atomic[idx * 2u] = 0; // Reset grid momentum (u) for the new timestep
         grid_momentum_atomic[idx * 2u + 1u] = 0; // Reset grid momentum (v) for the new timestep
@@ -55,8 +59,8 @@ fn reset_cell(cell: vec2u) {
 
 // the diagnostics of the step and the integer-atomic grid ranges
 fn reset_step_globals() {
-    atomicStore(&atomic_values.peak_velocity, 0u); // reset peak velocity for diagnostics
-    atomicStore(&atomic_values.peak_flow_thickness, 0u); // reset peak flow thickness for diagnostics
+    atomicStore(&atomic_values[member].peak_velocity, 0u); // reset peak velocity for diagnostics
+    atomicStore(&atomic_values[member].peak_flow_thickness, 0u); // reset peak flow thickness for diagnostics
     adapt_quantization(); // no_atomic_float
 }
 
@@ -65,9 +69,9 @@ fn reset_step_globals() {
 // only apply to what this step deposits; everything that decodes the grid
 // reads the scales after this pass.
 fn adapt_quantization() {
-    let mass_units = atomicExchange(&atomic_values.max_mass_units, 0u);
-    let momentum_units = atomicExchange(&atomic_values.max_momentum_units, 0u);
-    sim_info.previous_mass_scale = sim_info.mass_scale;
+    let mass_units = atomicExchange(&atomic_values[member].max_mass_units, 0u);
+    let momentum_units = atomicExchange(&atomic_values[member].max_momentum_units, 0u);
+    sim_info[member].previous_mass_scale = sim_info[member].mass_scale;
     // an empty grid (before the first step, all mass airborne) tells nothing
     if mass_units == 0u {
         return;
@@ -75,16 +79,16 @@ fn adapt_quantization() {
     let mass_fill = f32(mass_units) / QUANTIZATION_U32_RANGE;
     let momentum_fill = f32(momentum_units) / QUANTIZATION_I32_RANGE;
     if max(mass_fill, momentum_fill) > QUANTIZATION_OVERFLOW_FILL {
-        sim_info.flags |= SIM_INFO_QUANTIZATION_OVERFLOW;
+        sim_info[member].flags |= SIM_INFO_QUANTIZATION_OVERFLOW;
     }
     let mass_scale = clamp(
-        adapted_quantization_scale(sim_info.mass_scale, mass_fill),
+        adapted_quantization_scale(sim_info[member].mass_scale, mass_fill),
         MIN_MASS_SCALE,
         MAX_QUANTIZATION_SCALE
     );
-    sim_info.mass_scale = mass_scale;
-    sim_info.momentum_scale = clamp(
-        adapted_quantization_scale(sim_info.momentum_scale, momentum_fill),
+    sim_info[member].mass_scale = mass_scale;
+    sim_info[member].momentum_scale = clamp(
+        adapted_quantization_scale(sim_info[member].momentum_scale, momentum_fill),
         mass_scale * MIN_MOMENTUM_PER_MASS_SCALE,
         MAX_QUANTIZATION_SCALE
     );
@@ -94,10 +98,17 @@ fn adapt_quantization() {
 // BEGIN active_tile_index.wgsl
 // Active tiles: the grid passes of the DAMPM global model run only on the
 // WG_SIZE_2D x WG_SIZE_2D tiles that hold particles
-// (or held them in the last step), one workgroup per entry of active_tiles,
-// dispatched indirectly with the tile count that active_tiles.wgsl builds.
-// Pure library module: the importing shader declares active_tiles and imports
-// constants.wgsl and sim_settings.wgsl.
+// (or held them in the last step), one workgroup per entry of a member's
+// tile list, dispatched indirectly with the counts that active_tiles.wgsl
+// builds. The ActiveTiles buffer holds the indirect dispatch arguments in its
+// first ACTIVE_TILE_LISTS words (x = the largest tile count of the ensemble
+// members, y = 1, z = the number of members), then one list per member: its
+// tile count followed by number_of_tiles() slots for its tiles.
+// Pure library module: the importing shader imports constants.wgsl,
+// sim_settings.wgsl and sim_info.wgsl (member).
+
+// words of the indirect dispatch arguments ahead of the tile lists
+const ACTIVE_TILE_LISTS: u32 = 3u;
 
 // tiles per grid row
 fn active_tiles_per_row() -> u32 {
@@ -116,10 +127,10 @@ fn tile_coordinates(tile: u32) -> vec2u {
     return vec2u(tile % per_row, tile / per_row);
 }
 
-// grid cell of invocation `local` in the workgroup of active tile entry
-// `workgroup`; cells beyond the grid edge belong to partial edge tiles
-fn active_tile_cell(workgroup: u32, local: vec2u) -> vec2u {
-    return tile_coordinates(active_tiles[workgroup]) * WG_SIZE_2D + local;
+// word of this invocation's member's tile count in ActiveTiles; its tiles
+// follow it
+fn active_tile_list() -> u32 {
+    return ACTIVE_TILE_LISTS + member * (number_of_tiles() + 1u);
 }
 
 // END active_tile_index.wgsl
@@ -276,6 +287,14 @@ fn no_new_cells_enabled() -> bool {
 // BEGIN sim_info.wgsl
 // Simulation state shared between the passes: the SimInfo buffer with its
 // status flags and the atomic accumulators. Must mirror the Rust layouts.
+// Both buffers hold one entry per ensemble member (ensemble.wgsl), bound as
+// array<SimInfo> and array<AtomicValues> and read at [member].
+
+// Ensemble member of this invocation: the entry points of the ensemble passes
+// set it from the workgroup z coordinate before anything else; every other
+// pass works on member 0. A private variable counts as non-uniform, so no
+// branch ahead of a barrier may depend on it.
+var<private> member: u32 = 0u;
 
 struct SimInfo {
     timestep: u32,
@@ -302,7 +321,10 @@ struct SimInfo {
     // (SimSettings::no_new_cells_window), which also sizes the buffer:
     // travel / cfl on the GPU may round the other way on a tie
     no_new_cells_window: u32,
-    _pad1: u32,
+    // particles per ensemble member: member k's particles start at
+    // k * particle_stride in every particle buffer (ensemble.wgsl); set by the
+    // CPU, equal in all members
+    particle_stride: u32,
 };
 
 const SIM_INFO_OUT_OF_BOUNDS: u32 = 1u << 0u;
@@ -444,10 +466,10 @@ fn reference_node_mass() -> f32 {
 }
 // largest node mass (kg) and momentum component (kg m/s) the integers hold
 fn max_node_mass() -> f32 {
-    return sim_info.mass_scale * reference_node_mass();
+    return sim_info[member].mass_scale * reference_node_mass();
 }
 fn max_node_momentum() -> f32 {
-    return sim_info.momentum_scale * reference_node_mass() * MAX_FLOW_VELOCITY;
+    return sim_info[member].momentum_scale * reference_node_mass() * MAX_FLOW_VELOCITY;
 }
 // integer units per kg
 fn mass_factor() -> f32 {
@@ -458,7 +480,7 @@ fn inv_mass_factor() -> f32 {
 }
 // kg per unit of the last step's grid mass (MPMDAC's grid_mass_previous)
 fn previous_inv_mass_factor() -> f32 {
-    return sim_info.previous_mass_scale * reference_node_mass() / QUANTIZATION_U32_RANGE;
+    return sim_info[member].previous_mass_scale * reference_node_mass() / QUANTIZATION_U32_RANGE;
 }
 // integer units per kg m/s
 fn momentum_factor() -> f32 {
@@ -485,3 +507,74 @@ fn adapted_quantization_scale(scale: f32, fill: f32) -> f32 {
 }
 
 // END quantization.wgsl
+// import active_tile_list.wgsl;
+// BEGIN active_tile_list.wgsl
+// The active tile list of this invocation's member (active_tile_index.wgsl),
+// read by the tiled grid passes: one workgroup per entry, the member in the
+// workgroup z coordinate. The dispatch covers the longest list of the
+// ensemble, so the workgroups beyond the member's count have no tile.
+// Pure library module: the importing shader declares
+// active_tiles: array<u32> and imports active_tile_index.wgsl.
+
+// number of active tiles of this invocation's member
+fn active_tile_count() -> u32 {
+    return active_tiles[active_tile_list()];
+}
+
+// grid cell of invocation `local` in the workgroup of tile list entry `entry`;
+// cells beyond the grid edge belong to partial edge tiles
+fn active_tile_cell(entry: u32, local: vec2u) -> vec2u {
+    return tile_coordinates(active_tile(entry)) * WG_SIZE_2D + local;
+}
+
+// tile index of tile list entry `entry`
+fn active_tile(entry: u32) -> u32 {
+    return active_tiles[active_tile_list() + 1u + entry];
+}
+
+// END active_tile_list.wgsl
+// import ensemble.wgsl;
+// BEGIN ensemble.wgsl
+// Ensemble members: K runs of the DAMPM global model share the DEM, its
+// textures and the seeded release, and are integrated in the same dispatches
+// with the member index in the workgroup z coordinate (see
+// ComputeOrchestrator::set_ensemble). Every per-run buffer holds one slice per
+// member, member-major: node buffers grid_shape.x * grid_shape.y nodes,
+// particle buffers SimInfo.particle_stride particles, SimInfo and
+// AtomicValues one entry each. A single run is an ensemble of one.
+// Pure library module: the importing shader declares sim_info and imports
+// sim_settings.wgsl, sim_info.wgsl (member) and grid_index.wgsl.
+
+// nodes of one member's grid
+fn nodes_per_member() -> u32 {
+    return sim_settings.grid_shape.x * sim_settings.grid_shape.y;
+}
+
+// index of node xy of this invocation's member in a node buffer
+fn node_index(xy: vec2u) -> u32 {
+    return member * nodes_per_member() + xy_to_idx(xy);
+}
+
+// index of node (x, y) of this invocation's member in a node buffer
+fn node_index_xy(x: u32, y: u32) -> u32 {
+    return member * nodes_per_member() + x_y_to_idx(x, y);
+}
+
+// index of particle `local` of this invocation's member in a particle buffer
+fn particle_index(local: u32) -> u32 {
+    return member * sim_info[member].particle_stride + local;
+}
+
+// whether this invocation's member has stopped: its passes leave its grid,
+// particles and records as they are
+fn member_stopped() -> bool {
+    return (sim_info[member].flags & SIM_INFO_STOPPED) != 0u;
+}
+
+// index of slot `slot` of this invocation's member in the no-new-cells
+// rolling window: no_new_cells_window step slots and the running sum per member
+fn new_cells_slot(slot: u32) -> u32 {
+    return member * (sim_info[member].no_new_cells_window + 1u) + slot;
+}
+
+// END ensemble.wgsl

@@ -4,3 +4,4 @@
 *.rp linguist-vendored
 *.aabb linguist-vendored
 *.wgsl text eol=lf
+*.sh text eol=lf

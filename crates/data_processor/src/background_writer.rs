@@ -26,33 +26,66 @@ pub struct RunToSave {
     pub output: Arc<Output>,
     pub site: String,
     pub scenario: String,
-    pub dem: Dem,
-    pub release_area: Vec<f32>,
+    /// Shared: the saves of an ensemble keep one copy of the DEM and release.
+    pub dem: Arc<Dem>,
+    pub release_area: Arc<[f32]>,
     /// Cells and source of the outline, see [`Outline`].
     pub outline: Option<(Vec<bool>, String)>,
     /// `None` writes only the inputs, see [`Output::add_inputs`].
-    pub run: Option<RunRecord>,
+    pub run: Option<RunData>,
+}
+
+/// The runs of a [`RunToSave`], or how the writer thread gets them: one run,
+/// or several of one scenario (e.g. the members of an ensemble) that are
+/// written as one save with consecutive run ids, see [`Output::add_runs`].
+pub enum RunData {
+    Ready(Vec<RunRecord>),
+    /// Called on the writer thread before the runs are written, e.g. to wait
+    /// for the results that the GPU still copies; an error fails the save.
+    Deferred(Box<dyn FnOnce() -> Result<Vec<RunRecord>, String> + Send>),
+}
+
+impl From<RunRecord> for RunData {
+    fn from(run: RunRecord) -> Self {
+        Self::Ready(vec![run])
+    }
+}
+
+impl From<Vec<RunRecord>> for RunData {
+    fn from(runs: Vec<RunRecord>) -> Self {
+        Self::Ready(runs)
+    }
 }
 
 impl RunToSave {
-    /// Appends the run to its scenario and returns its run id, see
-    /// [`Output::add_run`]; without a run writes the inputs and returns
-    /// `None`.
-    pub fn save(&self) -> Result<Option<u64>, OutputError> {
+    /// Appends the runs to their scenario and returns the run id of the
+    /// first, see [`Output::add_runs`]; without a run writes the inputs and
+    /// returns `None`.
+    pub fn save(&mut self) -> Result<Option<u64>, OutputError> {
+        if let Some(RunData::Deferred(_)) = &self.run {
+            let Some(RunData::Deferred(gather)) = self.run.take() else {
+                unreachable!("matched above")
+            };
+            let runs = gather().map_err(|error| {
+                OutputError::InvalidData(format!("Failed to gather the run: {error}"))
+            })?;
+            self.run = Some(runs.into());
+        }
         let outline = self.outline.as_ref().map(|(cells, source)| Outline {
             cells: cells.as_slice(),
             source: source.as_str(),
         });
         match &self.run {
-            Some(run) => self
+            Some(RunData::Deferred(_)) => unreachable!("gathered above"),
+            Some(RunData::Ready(runs)) => self
                 .output
-                .add_run(
+                .add_runs(
                     &self.site,
                     &self.scenario,
                     &self.dem,
                     &self.release_area,
                     outline,
-                    run,
+                    runs,
                 )
                 .map(Some),
             None => self
@@ -69,7 +102,8 @@ impl RunToSave {
     }
 }
 
-/// Run id of a written run (`None` for inputs only), or why the save failed.
+/// Run id of a written run, the first of several (`None` for inputs only),
+/// or why the save failed.
 pub type WriteResult = Result<Option<u64>, String>;
 
 type Job = (RunToSave, Sender<WriteResult>);
@@ -176,7 +210,7 @@ impl Drop for BackgroundWriter {
 }
 
 fn write_jobs(receiver: Receiver<Job>, in_flight: &InFlight) {
-    for (run, reply) in receiver {
+    for (mut run, reply) in receiver {
         let result = match catch_unwind(AssertUnwindSafe(|| run.save())) {
             Ok(Ok(run_id)) => Ok(run_id),
             Ok(Err(error)) => Err(error.to_string()),
@@ -270,28 +304,32 @@ mod tests {
             output: output.clone(),
             site: site.to_string(),
             scenario: "release".to_string(),
-            dem: dem(),
-            release_area: vec![1.0; CELLS],
+            dem: Arc::new(dem()),
+            release_area: vec![1.0; CELLS].into(),
             outline: Some((vec![true; CELLS], "polygon".to_string())),
-            run: Some(RunRecord {
-                peak_flow_velocity: vec![value; CELLS],
-                peak_flow_thickness: vec![value; CELLS],
-                center_of_mass_x: vec![value; 4],
-                center_of_mass_y: vec![value; 4],
-                time: vec![value; 4],
-                release_volume_m3: value,
-                travel_length_2d: value,
-                travel_length_3d: value,
-                travel_vertical_drop: value,
-                travel_angle: value,
-                final_timestep: 4,
-                simulated_time: value,
-                number_particles: 1,
-                stop_flags: 0,
-                created_at: 1.0,
-                label: format!("label-{value}"),
-                settings: SimSettings::default(),
-            }),
+            run: Some(run_record(value).into()),
+        }
+    }
+
+    fn run_record(value: f32) -> RunRecord {
+        RunRecord {
+            peak_flow_velocity: vec![value; CELLS],
+            peak_flow_thickness: vec![value; CELLS],
+            center_of_mass_x: vec![value; 4],
+            center_of_mass_y: vec![value; 4],
+            time: vec![value; 4],
+            release_volume_m3: value,
+            travel_length_2d: value,
+            travel_length_3d: value,
+            travel_vertical_drop: value,
+            travel_angle: value,
+            final_timestep: 4,
+            simulated_time: value,
+            number_particles: 1,
+            stop_flags: 0,
+            created_at: 1.0,
+            label: format!("label-{value}"),
+            settings: SimSettings::default(),
         }
     }
 
@@ -345,13 +383,42 @@ mod tests {
         let (_tmp_dir, output) = output();
         let writer = BackgroundWriter::new(1, 1).unwrap();
         let mut bad = run_to_save(&output, "a", 1.0);
-        bad.release_area.pop();
+        bad.release_area = vec![1.0; CELLS - 1].into();
         let error = writer.submit(bad).wait().unwrap_err();
         assert!(error.contains("release_area"), "{error}");
         // The thread goes on with the next run.
         assert_eq!(
             writer.submit(run_to_save(&output, "a", 2.0)).wait(),
             Ok(Some(0))
+        );
+    }
+
+    #[test_log::test]
+    fn test_a_deferred_run_is_gathered_on_the_writer_thread() {
+        let (_tmp_dir, output) = output();
+        let writer = BackgroundWriter::new(1, 1).unwrap();
+        let caller = std::thread::current().id();
+        let deferred = RunToSave {
+            run: Some(RunData::Deferred(Box::new(move || {
+                assert_ne!(std::thread::current().id(), caller);
+                Ok(vec![run_record(1.0)])
+            }))),
+            ..run_to_save(&output, "a", 0.0)
+        };
+        assert_eq!(writer.submit(deferred).wait(), Ok(Some(0)));
+
+        let failed = RunToSave {
+            run: Some(RunData::Deferred(Box::new(|| {
+                Err("device lost".to_string())
+            }))),
+            ..run_to_save(&output, "a", 0.0)
+        };
+        let error = writer.submit(failed).wait().unwrap_err();
+        assert!(error.contains("device lost"), "{error}");
+        assert_eq!(
+            writer.submit(run_to_save(&output, "a", 2.0)).wait(),
+            Ok(Some(1)),
+            "the failed run added none"
         );
     }
 

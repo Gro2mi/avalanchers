@@ -25,7 +25,7 @@ use zarrs::array::{
     },
 };
 use zarrs::group::GroupBuilder;
-use zarrs::storage::StorageError;
+use zarrs::storage::{ReadableStorageTraits, StorageError, StoreKey};
 use zarrs_filesystem::FilesystemStore;
 
 use compute_core::dem::{Bounds, Dem};
@@ -402,9 +402,32 @@ fn tile_url(id: TileId, year: u32) -> String {
     )
 }
 
+/// Extent of the cache (Switzerland): 1 km tiles from these LV95 kilometres
+/// to the maximum ones, inclusive.
+const MIN_EASTING_KM: u64 = 2480;
+const MAX_EASTING_KM: u64 = 2840;
+const MIN_NORTHING_KM: u64 = 1060;
+const MAX_NORTHING_KM: u64 = 1300;
+/// Cells of a 1 km tile (one chunk) at [`CELL_SIZE`].
+const TILE_SIZE: u64 = 200;
+const CELL_SIZE: f32 = 5.0;
+const DTM_PATH: &str = "/dtm";
+
+/// Number of tiles (chunks) of the cache along northing and easting.
+fn dtm_chunk_grid_shape() -> [u64; 2] {
+    [
+        MAX_NORTHING_KM - MIN_NORTHING_KM + 1,
+        MAX_EASTING_KM - MIN_EASTING_KM + 1,
+    ]
+}
+
+/// Cells of the cache along northing and easting.
+fn dtm_shape() -> [u64; 2] {
+    dtm_chunk_grid_shape().map(|tiles| tiles * TILE_SIZE)
+}
+
 pub struct TileManager {
     client: Client,
-    // zarr_storage: Arc<FilesystemStore>,
     dtm: Array<FilesystemStore>,
     min_easting_km: u64,
     min_northing_km: u64,
@@ -424,24 +447,61 @@ impl TileManager {
     pub fn set_offline(&mut self, offline: bool) {
         self.offline = offline;
     }
-    /// Initializes the Tile Manager with a local Zarr filesystem store
+    /// Opens the Zarr tile cache in `cache_dir`, creating it if it does not
+    /// exist yet (or lacks the expected layout).
+    ///
+    /// An existing cache is only opened, never written: every simulation
+    /// creates a manager, and rewriting the metadata and the coordinate arrays
+    /// each time took about 0.5 s and made concurrent jobs overwrite the
+    /// files the others read.
     pub fn new(cache_dir: &str) -> Result<Self, TileManagerError> {
         let store = Arc::new(FilesystemStore::new(cache_dir)?);
+        let dtm = match Self::open_cache(&store) {
+            Some(dtm) => dtm,
+            None => Self::create_cache(store)?,
+        };
+        Ok(Self {
+            client: Client::new(),
+            dtm,
+            min_easting_km: MIN_EASTING_KM,
+            min_northing_km: MIN_NORTHING_KM,
+            cell_size: CELL_SIZE,
+            offline: tiles_offline(),
+            download_delay: download_delay(),
+        })
+    }
 
-        let array_path = "/dtm";
-        // for switzerland
-        let min_easting_km: u64 = 2480;
-        let max_easting: u64 = 2840;
-        let min_northing_km: u64 = 1060;
-        let max_northing: u64 = 1300;
-        let tile_size: u64 = 200;
-        let cell_size = 5.0;
+    /// The `dtm` array of an existing cache with the layout [`Self::create_cache`]
+    /// writes, or `None` if the cache is missing, incomplete or different.
+    fn open_cache(store: &Arc<FilesystemStore>) -> Option<Array<FilesystemStore>> {
+        let dtm = Array::open(store.clone(), DTM_PATH).ok()?;
+        if dtm.shape() != dtm_shape() || dtm.chunk_grid_shape() != dtm_chunk_grid_shape() {
+            warn!(
+                "The tile cache has a {:?} array in {:?} chunks, expected {:?} in {:?}; writing its metadata again",
+                dtm.shape(),
+                dtm.chunk_grid_shape(),
+                dtm_shape(),
+                dtm_chunk_grid_shape()
+            );
+            return None;
+        }
+        // spatial_ref is written last: without it the creation was interrupted
+        let last = StoreKey::new("spatial_ref/zarr.json").ok()?;
+        store.size_key(&last).ok().flatten()?;
+        Some(dtm)
+    }
 
-        let overall_shape = [
-            (max_northing - min_northing_km + 1) * tile_size,
-            (max_easting - min_easting_km + 1) * tile_size,
-        ];
-        let chunk_shape = [tile_size, tile_size];
+    /// Writes the metadata of the tile cache (root group, `dtm`, `x`, `y`,
+    /// `spatial_ref`) and its coordinate arrays; returns the empty `dtm` array.
+    fn create_cache(
+        store: Arc<FilesystemStore>,
+    ) -> Result<Array<FilesystemStore>, TileManagerError> {
+        let array_path = DTM_PATH;
+        let min_easting_km = MIN_EASTING_KM;
+        let min_northing_km = MIN_NORTHING_KM;
+        let cell_size = CELL_SIZE;
+        let overall_shape = dtm_shape();
+        let chunk_shape = [TILE_SIZE, TILE_SIZE];
 
         let mut root_group = GroupBuilder::new().build(store.clone(), "/")?;
         let global_attrs = json!({
@@ -586,17 +646,7 @@ impl TileManager {
             .clone(),
         );
         spatial_ref.store_metadata()?;
-        Ok(Self {
-            client: Client::new(),
-            // zarr_storage: store,
-            dtm,
-            min_easting_km,
-            min_northing_km,
-            cell_size,
-            offline: tiles_offline(),
-            download_delay: download_delay(),
-            // tile_size,
-        })
+        Ok(dtm)
     }
 
     /// GET request that waits and retries while the server throttles (HTTP 429
@@ -815,6 +865,19 @@ impl TileManager {
         output
     }
 
+    /// Whether the tile of `chunk_indices` is cached. Asks the store for the
+    /// size of the chunk instead of reading it, which `get_dem` does anyway
+    /// for the cells it needs. An empty chunk file (a write that broke off)
+    /// counts as missing, so the tile is fetched again.
+    fn has_chunk(&self, chunk_indices: &[u64]) -> Result<bool, TileManagerError> {
+        let key = self.dtm.chunk_key(chunk_indices);
+        Ok(self
+            .dtm
+            .storage()
+            .size_key(&key)?
+            .is_some_and(|size| size > 0))
+    }
+
     pub async fn get_dem(&self, bbox: &BBox) -> Result<Dem, TileManagerError> {
         // snap to 5 m grid
         let min_e = (bbox.min_easting / 5) * 5;
@@ -840,12 +903,7 @@ impl TileManager {
             .ok_or(TileManagerError::InvalidData)?;
 
         for chunk_indices in chunks.indices() {
-            if self
-                .dtm
-                .retrieve_encoded_chunk(&chunk_indices)
-                .map_err(|e| TileManagerError::Http(e.to_string()))?
-                .is_none()
-            {
+            if !self.has_chunk(&chunk_indices)? {
                 let tile = TileId {
                     easting: self.min_easting_km as u32 + chunk_indices[1] as u32,
                     northing: self.min_northing_km as u32 + chunk_indices[0] as u32,
@@ -1037,6 +1095,112 @@ mod tests {
             2174.1052, 2174.6538, 2175.4678, 2176.0383,
         ];
         assert_eq!(dem.data1d, expected_data);
+    }
+
+    /// A cache that exists is opened without writing to it: the coordinate
+    /// chunk removed after the first manager stays missing.
+    #[test]
+    fn reopening_the_cache_writes_nothing() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        TileManager::new(path).unwrap();
+        let x_chunk = dir.path().join("x").join("c").join("0");
+        assert!(x_chunk.exists());
+        std::fs::remove_file(&x_chunk).unwrap();
+        let root = dir.path().join("zarr.json");
+        let written = std::fs::metadata(&root).unwrap().modified().unwrap();
+
+        TileManager::new(path).unwrap();
+        assert!(!x_chunk.exists(), "the cache was written again");
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().modified().unwrap(),
+            written
+        );
+    }
+
+    /// A tile counts as cached when its chunk file holds data; a missing or
+    /// empty one does not, and offline that is a missing tile.
+    #[test]
+    fn a_tile_is_cached_when_its_chunk_holds_data() {
+        let dir = tempdir().unwrap();
+        let mut manager = TileManager::new(dir.path().to_str().unwrap()).unwrap();
+        manager.set_offline(true);
+        let chunk = [99u64, 186u64];
+        assert!(!manager.has_chunk(&chunk).unwrap());
+
+        let tile = vec![1500.0f32; (TILE_SIZE * TILE_SIZE) as usize];
+        manager.dtm.store_chunk(&chunk, tile).unwrap();
+        assert!(manager.has_chunk(&chunk).unwrap());
+        let bbox = BBox {
+            min_easting: 2666100,
+            max_easting: 2666150,
+            min_northing: 1159500,
+            max_northing: 1159550,
+        };
+        let dem = pollster::block_on(manager.get_dem(&bbox)).unwrap();
+        assert!(dem.data1d.iter().all(|&v| v == 1500.0));
+
+        let file = dir.path().join("dtm").join("c").join("99").join("186");
+        std::fs::write(&file, b"").unwrap();
+        assert!(!manager.has_chunk(&chunk).unwrap());
+        let error = pollster::block_on(manager.get_dem(&bbox)).unwrap_err();
+        assert!(matches!(error, TileManagerError::TileMissing(_)));
+    }
+
+    /// A cache whose creation stopped before `spatial_ref` is created again.
+    #[test]
+    fn an_incomplete_cache_is_created_again() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        TileManager::new(path).unwrap();
+        std::fs::remove_dir_all(dir.path().join("spatial_ref")).unwrap();
+        std::fs::remove_file(dir.path().join("x").join("c").join("0")).unwrap();
+
+        TileManager::new(path).unwrap();
+        assert!(dir.path().join("spatial_ref").join("zarr.json").exists());
+        assert!(dir.path().join("x").join("c").join("0").exists());
+    }
+
+    /// Cutting a box out of a loaded DEM gives the DEM `get_dem` loads for
+    /// that box, across a tile border: cells, bounds, coordinates and hash.
+    #[test]
+    fn a_cropped_dem_equals_the_dem_loaded_for_its_box() {
+        let dir = tempdir().unwrap();
+        let mut manager = TileManager::new(dir.path().to_str().unwrap()).unwrap();
+        manager.set_offline(true);
+        // tiles 2666/1159 and 2667/1159 with distinct values in every cell
+        for (chunk, offset) in [([99u64, 186u64], 0.0f32), ([99, 187], 1e5)] {
+            let tile: Vec<f32> = (0..TILE_SIZE * TILE_SIZE)
+                .map(|i| 1000.0 + offset + i as f32 * 0.25)
+                .collect();
+            manager.dtm.store_chunk(&chunk, tile).unwrap();
+        }
+        let bbox = BBox {
+            min_easting: 2666100,
+            max_easting: 2667300,
+            min_northing: 1159100,
+            max_northing: 1159600,
+        };
+        let dem = pollster::block_on(manager.get_dem(&bbox)).unwrap();
+        assert_eq!((dem.width, dem.height), (240, 100));
+
+        let (x0, y0, x1, y1) = (7, 11, 213, 73);
+        let cropped = dem.crop(x0, y0, x1, y1).unwrap();
+        let box_of = |x: usize, y: usize| (2666100 + 5 * x as u32, 1159100 + 5 * y as u32);
+        let ((min_easting, min_northing), (max_easting, max_northing)) =
+            (box_of(x0, y0), box_of(x1, y1));
+        let loaded = pollster::block_on(manager.get_dem(&BBox {
+            min_easting,
+            max_easting,
+            min_northing,
+            max_northing,
+        }))
+        .unwrap();
+        assert_eq!(cropped, loaded);
+        assert_eq!(cropped.calculate_hash(), loaded.calculate_hash());
+
+        assert!(dem.crop(0, 0, 241, 100).is_none());
+        assert!(dem.crop(5, 0, 5, 100).is_none());
     }
 
     /// 1. Test the Zarr Cache Initialization

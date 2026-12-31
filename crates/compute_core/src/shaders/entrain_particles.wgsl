@@ -6,7 +6,7 @@
 // m_i = sum_p w_ip m_p, so the particles gain exactly sum_i dm_i. The grid
 // physics already slowed the nodes to conserve momentum, so g2p hands the
 // heavier particles the slower velocity.
-@group(0) @binding(1) var<storage, read_write> sim_info: SimInfo;
+@group(0) @binding(1) var<storage, read_write> sim_info: array<SimInfo>;
 @group(0) @binding(2) var<storage> particles_position: array<vec2<f32>>;
 @group(0) @binding(3) var<storage> particles_state: array<u32>;
 @group(0) @binding(4) var<storage, read_write> particles_mass: array<f32>;
@@ -17,7 +17,7 @@ override WG_SIZE_1D: u32 = 1u;
 
 @compute @workgroup_size(WG_SIZE_1D, 1, 1)
 fn entrain_particles(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= sim_info.number_particles || (sim_info.flags & SIM_INFO_STOPPED) != 0u {
+    if id.x >= sim_info[member].number_particles || (sim_info[member].flags & SIM_INFO_STOPPED) != 0u {
         return;
     }
     // the particles p2g_3d deposits (and p2g_3d_sorted)
@@ -188,6 +188,14 @@ fn no_new_cells_enabled() -> bool {
 // BEGIN sim_info.wgsl
 // Simulation state shared between the passes: the SimInfo buffer with its
 // status flags and the atomic accumulators. Must mirror the Rust layouts.
+// Both buffers hold one entry per ensemble member (ensemble.wgsl), bound as
+// array<SimInfo> and array<AtomicValues> and read at [member].
+
+// Ensemble member of this invocation: the entry points of the ensemble passes
+// set it from the workgroup z coordinate before anything else; every other
+// pass works on member 0. A private variable counts as non-uniform, so no
+// branch ahead of a barrier may depend on it.
+var<private> member: u32 = 0u;
 
 struct SimInfo {
     timestep: u32,
@@ -214,7 +222,10 @@ struct SimInfo {
     // (SimSettings::no_new_cells_window), which also sizes the buffer:
     // travel / cfl on the GPU may round the other way on a tie
     no_new_cells_window: u32,
-    _pad1: u32,
+    // particles per ensemble member: member k's particles start at
+    // k * particle_stride in every particle buffer (ensemble.wgsl); set by the
+    // CPU, equal in all members
+    particle_stride: u32,
 };
 
 const SIM_INFO_OUT_OF_BOUNDS: u32 = 1u << 0u;

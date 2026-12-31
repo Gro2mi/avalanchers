@@ -14,8 +14,14 @@
 //   tile into tile_partials, so the final stage reduces a few
 //   hundred partial sums instead of every cell on a single workgroup.
 // - compute_center_of_mass: the final reduction stage, dispatched as exactly
-//   one workgroup after seed and propagate have filled the label buffer
-//   (both early-out when the whole-grid mode is selected).
+//   one workgroup per ensemble member after seed and propagate have filled
+//   the label buffer (both early-out when the whole-grid mode is selected).
+//
+// Ensemble members (ensemble.wgsl): the whole-grid mode runs per member, the
+// member in the workgroup z coordinate, with one slice of tile_partials
+// (number_of_tiles() entries) and of the center_of_mass records
+// (num_steps + 1 slots) per member. The biggest-blob mode works on member 0
+// only; ensembles reject it.
 //
 // Two modes, selected with sim_settings flag bit 4 (the
 // center_of_mass_biggest_blob setting, off by default):
@@ -57,17 +63,18 @@ const PROPAGATION_ROUNDS: u32 = 16u;
 @group(0) @binding(1) var<storage, read> mass_buffer: array<u32>; // no_atomic_float
 // atomic_float @group(0) @binding(1) var<storage, read> mass_buffer: array<f32>;
 @group(0) @binding(2) var<storage, read_write> center_of_mass: array<CenterOfMassResult>;
-@group(0) @binding(3) var<storage, read_write> sim_info: SimInfo;
+@group(0) @binding(3) var<storage, read_write> sim_info: array<SimInfo>;
 @group(0) @binding(4) var dem_texture: texture_2d<f32>;
 @group(0) @binding(5) var tex_sampler: sampler;
-@group(0) @binding(6) var<storage, read_write> atomic_values: AtomicValues;
+@group(0) @binding(6) var<storage, read_write> atomic_values: array<AtomicValues>;
 @group(0) @binding(7) var<storage, read_write> blob_labels: array<u32>;
 @group(0) @binding(8) var<storage, read_write> blob_mass: array<atomic<u32>>; // no_atomic_float
 // atomic_float @group(0) @binding(8) var<storage, read_write> blob_mass: array<atomic<f32>>;
 // per-tile (mass, moment x, moment y, unused) of the whole-grid mode, one per
-// workgroup of center_of_mass_partials in row-major tile order
+// workgroup of center_of_mass_partials in row-major tile order, one slice of
+// number_of_tiles() per member
 @group(0) @binding(9) var<storage, read_write> tile_partials: array<vec4f>;
-// center_of_mass_partials_tiled only: the active tiles (active_tiles.wgsl)
+// center_of_mass_partials_tiled only: the active tile lists (active_tiles.wgsl)
 @group(0) @binding(10) var<storage> active_tiles: array<u32>;
 
 var<workgroup> wg_mass: array<f32, WG_SIZE>;
@@ -112,67 +119,91 @@ fn trajectory_distance(delta: vec3f) -> f32 {
     return scale * length(absolute / scale);
 }
 
+// index of this invocation's member's record of `timestep` in center_of_mass:
+// slots 0..num_steps per member (slot 0 unused, as timestep starts at 1)
+fn center_of_mass_record(timestep: u32) -> u32 {
+    return member * (sim_settings.num_steps + 1u) + timestep;
+}
+
+// whether the whole workgroup returns before its barriers: thread 0's `skip`,
+// staged through workgroup memory, as Tint counts a value that depends on the
+// member or on storage as non-uniform
+fn workgroup_skips(li: u32, skip: bool) -> bool {
+    if li == 0u {
+        wg_uniform_flag = select(0u, 1u, skip);
+    }
+    return workgroupUniformLoad(&wg_uniform_flag) != 0u;
+}
+
 fn update_trajectory(timestep: u32) {
-    let current = center_of_mass[timestep];
+    let current = center_of_mass[center_of_mass_record(timestep)];
     let mass_bits = bitcast<u32>(current.total_mass);
     if (mass_bits & 0x80000000u) != 0u || mass_bits == 0u || mass_bits > 0x7f800000u
         || !is_finite(current.com.x) || !is_finite(current.com.y) || !is_finite(current.com.z) {
         return;
     }
-    let previous_timestep = sim_info._last_center_of_mass_timestep;
+    let previous_timestep = sim_info[member]._last_center_of_mass_timestep;
     if previous_timestep == 0xffffffffu {
-        sim_info._first_center_of_mass_timestep = timestep;
-        sim_info.travel_length_2d = 0.0;
-        sim_info.travel_length_3d = 0.0;
+        sim_info[member]._first_center_of_mass_timestep = timestep;
+        sim_info[member].travel_length_2d = 0.0;
+        sim_info[member].travel_length_3d = 0.0;
     } else {
         if timestep <= previous_timestep {
             return;
         }
-        let delta = current.com - center_of_mass[previous_timestep].com;
-        sim_info.travel_length_2d += trajectory_distance(vec3f(delta.xy, 0.0));
-        sim_info.travel_length_3d += trajectory_distance(delta);
+        let delta = current.com - center_of_mass[center_of_mass_record(previous_timestep)].com;
+        sim_info[member].travel_length_2d += trajectory_distance(vec3f(delta.xy, 0.0));
+        sim_info[member].travel_length_3d += trajectory_distance(delta);
     }
-    sim_info._last_center_of_mass_timestep = timestep;
-    sim_info.travel_vertical_drop =
-        center_of_mass[sim_info._first_center_of_mass_timestep].com.z - current.com.z;
-    sim_info.travel_angle = 0.0;
-    if sim_info.travel_length_2d > 0.0 {
-        sim_info.travel_angle = degrees(atan2(sim_info.travel_vertical_drop, sim_info.travel_length_2d));
+    sim_info[member]._last_center_of_mass_timestep = timestep;
+    sim_info[member].travel_vertical_drop =
+        center_of_mass[center_of_mass_record(sim_info[member]._first_center_of_mass_timestep)].com.z - current.com.z;
+    sim_info[member].travel_angle = 0.0;
+    if sim_info[member].travel_length_2d > 0.0 {
+        sim_info[member].travel_angle = degrees(atan2(sim_info[member].travel_vertical_drop, sim_info[member].travel_length_2d));
     }
 }
 
 // Whole-grid mode: mass and moment of one tile of the grid, reduced in
 // workgroup memory (WG_SIZE_2D^2 == WG_SIZE threads). No early return before
-// the barriers: cells outside the grid contribute nothing.
+// the barriers but a uniform one: cells outside the grid contribute nothing.
+// A stopped member keeps its partials, which its reduction no longer reads.
 @compute @workgroup_size(WG_SIZE_2D, WG_SIZE_2D, 1)
 fn center_of_mass_partials(
     @builtin(global_invocation_id) id: vec3u,
     @builtin(local_invocation_index) li: u32,
     @builtin(workgroup_id) tile: vec3u,
-    @builtin(num_workgroups) tiles: vec3u,
 ) {
-    center_of_mass_tile(id.xy, li, tile.y * tiles.x + tile.x);
+    member = tile.z;
+    if workgroup_skips(li, member_stopped()) {
+        return;
+    }
+    center_of_mass_tile(id.xy, li, tile.y * active_tiles_per_row() + tile.x);
 }
 
-// The same partial sums on the active tiles only (active_tiles.wgsl). Tiles
-// without particles keep the partial they had last: zero, as a tile stays
-// active for one step after its particles left.
+// The same partial sums on the member's active tiles only (active_tiles.wgsl).
+// Tiles without particles keep the partial they had last: zero, as a tile
+// stays active for one step after its particles left.
 @compute @workgroup_size(WG_SIZE_2D, WG_SIZE_2D, 1)
 fn center_of_mass_partials_tiled(
     @builtin(workgroup_id) workgroup: vec3u,
     @builtin(local_invocation_id) local: vec3u,
     @builtin(local_invocation_index) li: u32,
 ) {
-    center_of_mass_tile(active_tile_cell(workgroup.x, local.xy), li, active_tiles[workgroup.x]);
+    member = workgroup.z;
+    if workgroup_skips(li, workgroup.x >= active_tile_count() || member_stopped()) {
+        return;
+    }
+    center_of_mass_tile(active_tile_cell(workgroup.x, local.xy), li, active_tile(workgroup.x));
 }
 
-// mass and moment of the tile `tile_index` into tile_partials; `cell` is the
-// invocation's cell
+// mass and moment of the tile `tile_index` of this invocation's member into
+// tile_partials; `cell` is the invocation's cell
 fn center_of_mass_tile(cell: vec2u, li: u32, tile_index: u32) {
     var mass = 0.0;
     var moment = vec2f(0.0, 0.0);
     if cell.x < sim_settings.grid_shape.x && cell.y < sim_settings.grid_shape.y {
-        let i = xy_to_idx(cell);
+        let i = node_index(cell);
         let m = f32(mass_buffer[i]) * inv_mass_factor(); // no_atomic_float
         // atomic_float let m = mass_buffer[i];
         if m > 0.0 && is_finite(m) {
@@ -196,13 +227,13 @@ fn center_of_mass_tile(cell: vec2u, li: u32, tile_index: u32) {
         stride_size = stride_size >> 1u;
     }
     if li == 0u {
-        tile_partials[tile_index] = vec4f(wg_mass[0], wg_moment[0], 0.0);
+        tile_partials[member * number_of_tiles() + tile_index] = vec4f(wg_mass[0], wg_moment[0], 0.0);
     }
 }
 
 @compute @workgroup_size(WG_SIZE_2D, WG_SIZE_2D, 1)
 fn center_of_mass_seed(@builtin(global_invocation_id) id: vec3u) {
-    if (sim_info.flags & SIM_INFO_STOPPED) != 0u {
+    if (sim_info[member].flags & SIM_INFO_STOPPED) != 0u {
         return;
     }
     if (sim_settings.flags & CENTER_OF_MASS_BIGGEST_BLOB) == 0u {
@@ -219,7 +250,7 @@ fn center_of_mass_seed(@builtin(global_invocation_id) id: vec3u) {
 
 @compute @workgroup_size(WG_SIZE_2D, WG_SIZE_2D, 1)
 fn center_of_mass_propagate(@builtin(global_invocation_id) id: vec3u) {
-    if (sim_info.flags & SIM_INFO_STOPPED) != 0u {
+    if (sim_info[member].flags & SIM_INFO_STOPPED) != 0u {
         return;
     }
     if (sim_settings.flags & CENTER_OF_MASS_BIGGEST_BLOB) == 0u {
@@ -244,9 +275,13 @@ fn center_of_mass_propagate(@builtin(global_invocation_id) id: vec3u) {
 }
 
 @compute @workgroup_size(WG_SIZE, 1, 1)
-fn compute_center_of_mass(@builtin(local_invocation_index) li: u32) {
+fn compute_center_of_mass(
+    @builtin(local_invocation_index) li: u32,
+    @builtin(workgroup_id) workgroup: vec3u,
+) {
+    member = workgroup.z;
     if li == 0u {
-        wg_uniform_flag = sim_info.flags & SIM_INFO_STOPPED;
+        wg_uniform_flag = sim_info[member].flags & SIM_INFO_STOPPED;
     }
     if workgroupUniformLoad(&wg_uniform_flag) != 0u {
         return;
@@ -360,9 +395,9 @@ fn compute_center_of_mass(@builtin(local_invocation_index) li: u32) {
     } else {
         // whole-grid mode: every mass cell contributes, summed per tile by
         // center_of_mass_partials
-        let tiles = (sim_settings.grid_shape + vec2u(WG_SIZE_2D - 1u)) / WG_SIZE_2D;
-        for (var i = li; i < tiles.x * tiles.y; i = i + WG_SIZE) {
-            let partial = tile_partials[i];
+        let tiles = number_of_tiles();
+        for (var i = li; i < tiles; i = i + WG_SIZE) {
+            let partial = tile_partials[member * tiles + i];
             mass = mass + partial.x;
             moment = moment + partial.yz;
         }
@@ -387,15 +422,16 @@ fn compute_center_of_mass(@builtin(local_invocation_index) li: u32) {
     }
 
     if li == 0u {
-        let timestep = sim_info.timestep;
+        let timestep = sim_info[member].timestep;
         let total_mass = wg_mass[0];
         let x = wg_moment[0].x / total_mass;
         let y = wg_moment[0].y / total_mass;
         // new_position = p_star;
         var elevation = get_elevation(vec2f(x, y));
-        center_of_mass[timestep].total_mass = total_mass;
-        center_of_mass[timestep].time = sim_info.elapsed_time;
-        center_of_mass[timestep].com = select(vec3f(0.0, 0.0, 0.0), vec3f(x, y, elevation), total_mass > 0.0);
+        let record = center_of_mass_record(timestep);
+        center_of_mass[record].total_mass = total_mass;
+        center_of_mass[record].time = sim_info[member].elapsed_time;
+        center_of_mass[record].com = select(vec3f(0.0, 0.0, 0.0), vec3f(x, y, elevation), total_mass > 0.0);
         update_trajectory(timestep);
     }
 }
@@ -404,10 +440,17 @@ fn compute_center_of_mass(@builtin(local_invocation_index) li: u32) {
 // BEGIN active_tile_index.wgsl
 // Active tiles: the grid passes of the DAMPM global model run only on the
 // WG_SIZE_2D x WG_SIZE_2D tiles that hold particles
-// (or held them in the last step), one workgroup per entry of active_tiles,
-// dispatched indirectly with the tile count that active_tiles.wgsl builds.
-// Pure library module: the importing shader declares active_tiles and imports
-// constants.wgsl and sim_settings.wgsl.
+// (or held them in the last step), one workgroup per entry of a member's
+// tile list, dispatched indirectly with the counts that active_tiles.wgsl
+// builds. The ActiveTiles buffer holds the indirect dispatch arguments in its
+// first ACTIVE_TILE_LISTS words (x = the largest tile count of the ensemble
+// members, y = 1, z = the number of members), then one list per member: its
+// tile count followed by number_of_tiles() slots for its tiles.
+// Pure library module: the importing shader imports constants.wgsl,
+// sim_settings.wgsl and sim_info.wgsl (member).
+
+// words of the indirect dispatch arguments ahead of the tile lists
+const ACTIVE_TILE_LISTS: u32 = 3u;
 
 // tiles per grid row
 fn active_tiles_per_row() -> u32 {
@@ -426,10 +469,10 @@ fn tile_coordinates(tile: u32) -> vec2u {
     return vec2u(tile % per_row, tile / per_row);
 }
 
-// grid cell of invocation `local` in the workgroup of active tile entry
-// `workgroup`; cells beyond the grid edge belong to partial edge tiles
-fn active_tile_cell(workgroup: u32, local: vec2u) -> vec2u {
-    return tile_coordinates(active_tiles[workgroup]) * WG_SIZE_2D + local;
+// word of this invocation's member's tile count in ActiveTiles; its tiles
+// follow it
+fn active_tile_list() -> u32 {
+    return ACTIVE_TILE_LISTS + member * (number_of_tiles() + 1u);
 }
 
 // END active_tile_index.wgsl
@@ -586,6 +629,14 @@ fn no_new_cells_enabled() -> bool {
 // BEGIN sim_info.wgsl
 // Simulation state shared between the passes: the SimInfo buffer with its
 // status flags and the atomic accumulators. Must mirror the Rust layouts.
+// Both buffers hold one entry per ensemble member (ensemble.wgsl), bound as
+// array<SimInfo> and array<AtomicValues> and read at [member].
+
+// Ensemble member of this invocation: the entry points of the ensemble passes
+// set it from the workgroup z coordinate before anything else; every other
+// pass works on member 0. A private variable counts as non-uniform, so no
+// branch ahead of a barrier may depend on it.
+var<private> member: u32 = 0u;
 
 struct SimInfo {
     timestep: u32,
@@ -612,7 +663,10 @@ struct SimInfo {
     // (SimSettings::no_new_cells_window), which also sizes the buffer:
     // travel / cfl on the GPU may round the other way on a tie
     no_new_cells_window: u32,
-    _pad1: u32,
+    // particles per ensemble member: member k's particles start at
+    // k * particle_stride in every particle buffer (ensemble.wgsl); set by the
+    // CPU, equal in all members
+    particle_stride: u32,
 };
 
 const SIM_INFO_OUT_OF_BOUNDS: u32 = 1u << 0u;
@@ -774,10 +828,10 @@ fn reference_node_mass() -> f32 {
 }
 // largest node mass (kg) and momentum component (kg m/s) the integers hold
 fn max_node_mass() -> f32 {
-    return sim_info.mass_scale * reference_node_mass();
+    return sim_info[member].mass_scale * reference_node_mass();
 }
 fn max_node_momentum() -> f32 {
-    return sim_info.momentum_scale * reference_node_mass() * MAX_FLOW_VELOCITY;
+    return sim_info[member].momentum_scale * reference_node_mass() * MAX_FLOW_VELOCITY;
 }
 // integer units per kg
 fn mass_factor() -> f32 {
@@ -788,7 +842,7 @@ fn inv_mass_factor() -> f32 {
 }
 // kg per unit of the last step's grid mass (MPMDAC's grid_mass_previous)
 fn previous_inv_mass_factor() -> f32 {
-    return sim_info.previous_mass_scale * reference_node_mass() / QUANTIZATION_U32_RANGE;
+    return sim_info[member].previous_mass_scale * reference_node_mass() / QUANTIZATION_U32_RANGE;
 }
 // integer units per kg m/s
 fn momentum_factor() -> f32 {
@@ -815,3 +869,74 @@ fn adapted_quantization_scale(scale: f32, fill: f32) -> f32 {
 }
 
 // END quantization.wgsl
+// import active_tile_list.wgsl;
+// BEGIN active_tile_list.wgsl
+// The active tile list of this invocation's member (active_tile_index.wgsl),
+// read by the tiled grid passes: one workgroup per entry, the member in the
+// workgroup z coordinate. The dispatch covers the longest list of the
+// ensemble, so the workgroups beyond the member's count have no tile.
+// Pure library module: the importing shader declares
+// active_tiles: array<u32> and imports active_tile_index.wgsl.
+
+// number of active tiles of this invocation's member
+fn active_tile_count() -> u32 {
+    return active_tiles[active_tile_list()];
+}
+
+// grid cell of invocation `local` in the workgroup of tile list entry `entry`;
+// cells beyond the grid edge belong to partial edge tiles
+fn active_tile_cell(entry: u32, local: vec2u) -> vec2u {
+    return tile_coordinates(active_tile(entry)) * WG_SIZE_2D + local;
+}
+
+// tile index of tile list entry `entry`
+fn active_tile(entry: u32) -> u32 {
+    return active_tiles[active_tile_list() + 1u + entry];
+}
+
+// END active_tile_list.wgsl
+// import ensemble.wgsl;
+// BEGIN ensemble.wgsl
+// Ensemble members: K runs of the DAMPM global model share the DEM, its
+// textures and the seeded release, and are integrated in the same dispatches
+// with the member index in the workgroup z coordinate (see
+// ComputeOrchestrator::set_ensemble). Every per-run buffer holds one slice per
+// member, member-major: node buffers grid_shape.x * grid_shape.y nodes,
+// particle buffers SimInfo.particle_stride particles, SimInfo and
+// AtomicValues one entry each. A single run is an ensemble of one.
+// Pure library module: the importing shader declares sim_info and imports
+// sim_settings.wgsl, sim_info.wgsl (member) and grid_index.wgsl.
+
+// nodes of one member's grid
+fn nodes_per_member() -> u32 {
+    return sim_settings.grid_shape.x * sim_settings.grid_shape.y;
+}
+
+// index of node xy of this invocation's member in a node buffer
+fn node_index(xy: vec2u) -> u32 {
+    return member * nodes_per_member() + xy_to_idx(xy);
+}
+
+// index of node (x, y) of this invocation's member in a node buffer
+fn node_index_xy(x: u32, y: u32) -> u32 {
+    return member * nodes_per_member() + x_y_to_idx(x, y);
+}
+
+// index of particle `local` of this invocation's member in a particle buffer
+fn particle_index(local: u32) -> u32 {
+    return member * sim_info[member].particle_stride + local;
+}
+
+// whether this invocation's member has stopped: its passes leave its grid,
+// particles and records as they are
+fn member_stopped() -> bool {
+    return (sim_info[member].flags & SIM_INFO_STOPPED) != 0u;
+}
+
+// index of slot `slot` of this invocation's member in the no-new-cells
+// rolling window: no_new_cells_window step slots and the running sum per member
+fn new_cells_slot(slot: u32) -> u32 {
+    return member * (sim_info[member].no_new_cells_window + 1u) + slot;
+}
+
+// END ensemble.wgsl

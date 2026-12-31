@@ -85,13 +85,59 @@ earlier run. The results are the same as with the whole grid, bit for bit for a
 single run. Only `GridVelocity` and `GridVelocityZ` keep stale values outside
 the listed tiles, where nothing reads them.
 
-The tiled grid physics binds 15 storage buffers, so the device is requested
-with up to 16 per stage. On GPUs that allow fewer, the passes fall back to the
-whole grid.
+The tiled grid physics and the grid-to-particle pass that marks the tiles bind
+16 storage buffers each, so the device is requested with up to 16 per stage. On
+GPUs that allow fewer, the passes fall back to the whole grid.
 
 `profile_gpu_passes` times every pass with GPU timestamp queries (Python
 `sim.gpu_pass_times`; the run logs a table at info level). It runs each
 dispatch in its own compute pass, which adds some overhead.
+
+## Ensembles
+
+An ensemble runs K variants of one simulation together: same DEM, terrain
+analysis and seeded release, but its own friction coefficient mu and drag
+coefficient xi per member. Only the DAMPM global model supports it.
+
+```python
+sim.store_initial_state()
+sim.set_ensemble(friction_coefficient=mus, drag_coefficient=xis)
+sim.restore_initial_state()
+sim.run()
+for k in range(sim.ensemble_size):
+    member = sim.member(k)
+    member.sim_info.flags, member.run_summary(), member.evaluate()["iou"]
+member.save("out.zarr", label=f"mu={member.friction_coefficient}")
+sim.ensemble_peak_flow_thickness  # (K, height, width)
+sim.set_ensemble()  # back to single runs
+```
+
+Every member has its own grid, particles, simulation info (time step,
+simulated time, stop flags, center-of-mass travel) and active-tile list, and
+the members are integrated in the same dispatches, with the member index as the
+workgroup z coordinate. Each member stops by its own criteria, and the run ends
+when all have stopped. A member's results equal those of the single run with
+its parameters, bit for bit with integer atomics (with float atomics, the order
+of the additions differs as between any two runs). The single run is the
+ensemble of one, with the same buffers and dispatches as before.
+
+Per-member values (`MemberParameters`) fall back to the settings where they
+are NaN, and a friction map cell overrides both. The single-run getters
+(`peak_*`, `evaluate`, `save`, `run_summary`, `sim_info`, ...) raise for K > 1;
+read through `sim.member(k)` or the `ensemble_*` properties instead.
+
+Buffer layout: each per-run buffer holds K slices, member-major, with a stride
+of `grid_shape.x * grid_shape.y` nodes for the grid and
+`SimInfo.particle_stride` (the release particle count) for the particles. On
+the 5 m Brienz DEM a member takes about 3.5 MB, so 250 members need about
+0.9 GB; the host checks the size against the device's buffer limits.
+
+Not supported with K > 1: entrainment, the forest model, the weak-form
+pressure, the biggest-blob center of mass and `enable_timestep_data`.
+Seeding and relaxation run once; `restore_initial_state` copies the stored
+particles into every member. `validation/brienz_benchmark2.py` runs its 1000
+parameter pairs as ensembles of 250 (`--ensemble-size`) and writes one row per
+run to `runs.csv`.
 
 ## Benchmarks
 

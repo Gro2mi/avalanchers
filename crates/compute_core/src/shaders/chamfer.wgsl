@@ -203,19 +203,29 @@ fn chamfer_reduce(@builtin(local_invocation_index) li: u32) {
 // evaluation_params.min_peak_velocity. The peak fields themselves are never
 // modified, so a stored run can be re-evaluated with other thresholds.
 //
+// The peak fields hold one grid per ensemble member (ensemble.wgsl);
+// evaluation_params.member selects the evaluated one, 0 for a single run.
+//
 // The importing shader declares the evaluation_params uniform
 // (EvaluationParams) and the grid_peak_flow_thickness / grid_peak_velocity
-// storage buffers at its own binding slots.
+// storage buffers at its own binding slots, and imports sim_settings.wgsl.
 
 struct EvaluationParams {
     min_peak_flow_thickness: f32,
     min_peak_velocity: f32,
-    _padding: vec2<f32>,
+    member: u32,
+    _padding: u32,
+}
+
+// index of cell idx of the evaluated member in the peak fields
+fn peak_index(idx: u32) -> u32 {
+    return evaluation_params.member * sim_settings.grid_shape.x * sim_settings.grid_shape.y + idx;
 }
 
 fn is_simulated_cell(idx: u32) -> bool {
-    return grid_peak_flow_thickness[idx] >= evaluation_params.min_peak_flow_thickness
-        && grid_peak_velocity[idx] >= evaluation_params.min_peak_velocity;
+    let i = peak_index(idx);
+    return grid_peak_flow_thickness[i] >= evaluation_params.min_peak_flow_thickness
+        && grid_peak_velocity[i] >= evaluation_params.min_peak_velocity;
 }
 
 // END evaluation_mask.wgsl

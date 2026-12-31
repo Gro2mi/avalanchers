@@ -54,6 +54,12 @@ once the release areas are computed (after `sim.store_initial_state()`); the run
 GPU, so the next run can start while a slow (network) filesystem is written. Its `result()` waits and returns what
 `sim.save` returns; `sim.wait_for_saves()` waits for all queued saves.
 
+An ensemble (`sim.set_ensemble`) is saved with `sim.save_ensemble(path, labels=[...])`: every member becomes a run of
+the scenario with its friction parameters, in member order (`result["runs"]` holds their run ids), as one save that
+stores all members or none. It reads the results from the GPU at once, updates the scenario once and compresses the
+members' chunks side by side on all cores, so it is much faster than `sim.member(k).save(...)` per member.
+`sim.save_ensemble_in_background(path, labels=[...])` does the same on the writer thread while the next ensemble runs.
+
 See [model conventions](model_conventions.md#center-of-mass-travel-metrics) for how the travel metrics are computed.
 
 ### Grid orientation

@@ -123,6 +123,45 @@ impl Dem {
         self.hash(&mut hasher);
         hasher.finish()
     }
+    /// The cells `x0..x1` (columns) and `y0..y1` (rows, row 0 at
+    /// `bounds.ymin`) as a DEM of their own, with the bounds, cell centres and
+    /// minimum elevation it would have if it had been loaded for that box.
+    /// `None` for an empty or out-of-range box.
+    pub fn crop(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> Option<Dem> {
+        if x0 >= x1 || y0 >= y1 || x1 > self.width || y1 > self.height {
+            return None;
+        }
+        let (width, height) = (x1 - x0, y1 - y0);
+        let mut data1d = Vec::with_capacity(width * height);
+        for row in self.data1d.chunks_exact(self.width).take(y1).skip(y0) {
+            data1d.extend_from_slice(&row[x0..x1]);
+        }
+        // in f64: exact for whole-metre bounds of any map, like those of a loaded box
+        let edge = |min: f32, cells: usize| {
+            (f64::from(min) + cells as f64 * f64::from(self.cell_size)) as f32
+        };
+        let bounds = Bounds {
+            xmin: edge(self.bounds.xmin, x0),
+            xmax: edge(self.bounds.xmin, x1),
+            ymin: edge(self.bounds.ymin, y0),
+            ymax: edge(self.bounds.ymin, y1),
+        };
+        Some(Dem {
+            width,
+            height,
+            data: to_2d(&data1d, width, height),
+            x: cell_centers(bounds.xmin, bounds.xmax, width),
+            y: cell_centers(bounds.ymin, bounds.ymax, height),
+            minimum_elevation: Self::calculate_minimum_elevation(&data1d),
+            data1d,
+            bounds,
+            cell_size: self.cell_size,
+            map_factor: self.map_factor,
+            source: self.source.clone(),
+            projection: self.projection.clone(),
+        })
+    }
+
     pub fn calculate_minimum_elevation(data1d: &[f32]) -> f32 {
         data1d
             .iter()

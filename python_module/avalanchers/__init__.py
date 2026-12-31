@@ -761,6 +761,222 @@ def plot_scenario(
     return ax, surf
 
 
+def _ensemble_runs(scenario, runs=None, label=None):
+    """Run indices of an ensemble: ``runs`` if given, else those with
+    ``label``, else all runs of ``scenario``."""
+    if runs is not None:
+        return [int(run) for run in runs]
+    if label is not None:
+        labeled = scenario.runs_labeled(label)
+        if not labeled:
+            raise ValueError(f"no run labelled {label!r} in {scenario.name}")
+        return labeled
+    return list(range(scenario.number_of_runs))
+
+
+def ensemble_exceedance(
+    scenario,
+    thickness_threshold=0.1,
+    velocity_threshold=1.0,
+    runs=None,
+    label=None,
+    dataset=None,
+    block=64,
+):
+    """Share of the runs of an ensemble that reach each threshold, per cell.
+
+    Args:
+        scenario: an ``AvalanchersScenario`` whose runs form the ensemble,
+            e.g. one release area run with many friction parameters.
+        thickness_threshold: peak flow thickness in m a run must reach in a
+            cell to count there (default 0.1 m).
+        velocity_threshold: peak flow velocity in m/s a run must reach in a
+            cell to count there (default 1 m/s).
+        runs, label: the runs of the ensemble: the indices ``runs``, else the
+            runs labelled ``label``, else all runs.
+        dataset: the already opened ``scenario.dataset``.
+        block: runs read from the store at a time, which bounds the memory.
+
+    Returns:
+        dict with ``peak_flow_thickness`` and ``peak_flow_velocity``: ``(y, x)``
+        float32 arrays of the share of runs in [0, 1]; ``runs``: the number
+        of runs; ``x`` and ``y``: the cell centres.
+    """
+    ds = scenario.dataset if dataset is None else dataset
+    runs = _ensemble_runs(scenario, runs, label)
+    if not runs:
+        raise ValueError(f"{scenario.name} has no runs")
+    thresholds = {
+        "peak_flow_thickness": thickness_threshold,
+        "peak_flow_velocity": velocity_threshold,
+    }
+    counts = {}
+    for name, threshold in thresholds.items():
+        variable = ds[name]
+        count = np.zeros(variable.shape[-2:], dtype=np.uint32)
+        for start in range(0, len(runs), block):
+            values = np.asarray(
+                variable.isel(run=runs[start : start + block]).values,
+                dtype=np.float32,
+            )
+            # NaN (no data) compares False, so it never counts
+            count += (values >= threshold).sum(axis=0, dtype=np.uint32)
+        counts[name] = count
+    result = {
+        name: count.astype(np.float32) / len(runs) for name, count in counts.items()
+    }
+    result.update(runs=len(runs), x=ds["x"].values, y=ds["y"].values)
+    return result
+
+
+def plot_ensemble(
+    scenario,
+    thickness_threshold=0.1,
+    velocity_threshold=1.0,
+    runs=None,
+    label=None,
+    axes=None,
+    cmap="inferno_r",
+    outline=True,
+    release_area=True,
+    contour_label_size=10,
+    title=None,
+):
+    """Heatmaps of an ensemble over the hillshaded DEM: per cell, the share of
+    runs whose peak flow thickness reaches ``thickness_threshold`` (left) and
+    whose peak flow velocity reaches ``velocity_threshold`` (right). Cells no
+    run reaches are left transparent.
+
+    Args:
+        scenario: an ``AvalanchersScenario`` whose runs form the ensemble.
+        thickness_threshold: in m, default 0.1.
+        velocity_threshold: in m/s, default 1.
+        runs, label: the runs of the ensemble, see ``ensemble_exceedance``.
+        axes: two matplotlib axes to draw on; default a new figure.
+        outline, release_area: draw the mapped outline (red) and the release
+            area (cyan) when the scenario has them.
+
+    Returns:
+        (fig, axes, exceedance): the figure, its two axes and the result of
+        ``ensemble_exceedance``.
+    """
+    from .output import AvalancherSite
+
+    ds = scenario.dataset
+    exceedance = ensemble_exceedance(
+        scenario,
+        thickness_threshold,
+        velocity_threshold,
+        runs=runs,
+        label=label,
+        dataset=ds,
+    )
+    dem = AvalancherSite(scenario.path, scenario.site).dem.values
+    release_mask = None
+    if release_area and "release_area" in ds:
+        release_mask = np.nan_to_num(ds["release_area"].values) > 0
+    outline_mask = None
+    if outline and "outline" in ds:
+        outline_mask = ds["outline"].values > 0
+    fig, axes = plot_exceedance(
+        exceedance["x"],
+        exceedance["y"],
+        dem,
+        exceedance,
+        thickness_threshold,
+        velocity_threshold,
+        axes=axes,
+        cmap=cmap,
+        release_area=release_mask,
+        outline=outline_mask,
+        contour_label_size=contour_label_size,
+        title=title
+        if title is not None
+        else f"{scenario.site.split('_')[0]}: ensemble of {exceedance['runs']} runs",
+    )
+    return fig, axes, exceedance
+
+
+def plot_exceedance(
+    x,
+    y,
+    dem,
+    shares,
+    thickness_threshold=0.1,
+    velocity_threshold=1.0,
+    axes=None,
+    cmap="inferno_r",
+    release_area=None,
+    outline=None,
+    contour_label_size=10,
+    title=None,
+):
+    """Draws the shares of ``ensemble_exceedance`` (or any ``(y, x)`` arrays of
+    shares in [0, 1] under the keys ``peak_flow_thickness`` and
+    ``peak_flow_velocity``) as two heatmaps over the hillshaded ``dem``.
+
+    Args:
+        x, y: cell centres (1d, either order); row ``i`` of ``dem`` and of
+            the shares lies at ``y[i]``.
+        thickness_threshold, velocity_threshold: only for the panel titles.
+        release_area, outline: optional ``(y, x)`` boolean masks, drawn in
+            cyan and red.
+
+    Returns:
+        (fig, axes)
+    """
+    import_plt()
+    dem = np.asarray(dem, dtype=np.float32)
+    if axes is None:
+        fig, axes = plt.subplots(1, 2, figsize=(16, 7), sharex=True, sharey=True)
+    else:
+        fig = axes[0].figure
+    panels = [
+        ("peak_flow_thickness", f"Peak flow thickness ≥ {thickness_threshold:g} m"),
+        ("peak_flow_velocity", f"Peak flow velocity ≥ {velocity_threshold:g} m/s"),
+    ]
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    for ax, (name, panel_title) in zip(axes, panels):
+        xx, yy = plot_dem_geo(ax, x, y, dem, label_size=contour_label_size)
+        share = np.asarray(shares[name], dtype=np.float32) * 100.0
+        share = np.where(np.isfinite(dem) & (share > 0.0), share, np.nan)
+        mesh = ax.pcolormesh(
+            xx,
+            yy,
+            share,
+            cmap=cmap,
+            vmin=0.0,
+            vmax=100.0,
+            shading="nearest",
+            alpha=0.85,
+        )
+        handles = []
+        for mask, color, width, text in (
+            (release_area, "cyan", 1.0, "Release area"),
+            (outline, "red", 1.2, "Mapped outline"),
+        ):
+            if mask is not None and np.any(mask):
+                ax.contour(
+                    xx,
+                    yy,
+                    np.asarray(mask, dtype=np.float32),
+                    levels=[0.5],
+                    colors=color,
+                    linewidths=width,
+                )
+                handles.append(plt.Line2D([0], [0], color=color, lw=width, label=text))
+        if handles:
+            ax.legend(handles=handles, loc="lower right", fontsize="small")
+        cbar = fig.colorbar(mesh, ax=ax, shrink=0.8)
+        cbar.set_label("Runs reaching the threshold [%]")
+        ax.set(title=panel_title, xlim=(x.min(), x.max()), ylim=(y.min(), y.max()))
+        ax.ticklabel_format(useOffset=False, style="plain")
+    if title is not None:
+        fig.suptitle(title)
+    return fig, axes
+
+
 def calculate_dice(model_a, model_b):
     """
     Calculates the Sørensen-Dice coefficient for two binary numpy arrays.

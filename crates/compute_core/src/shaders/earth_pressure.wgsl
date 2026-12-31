@@ -2,8 +2,8 @@
 // physics of the depth-averaged models.
 // Pure library module: it is textually imported and relies on the importing
 // module providing grid_mass_atomic, grid_momentum_atomic, sim_settings.wgsl,
-// grid_index.wgsl (x_y_to_idx) and quantization.wgsl (inv_mass_factor(),
-// inv_momentum_factor()).
+// grid_index.wgsl and ensemble.wgsl (node_index_xy) and quantization.wgsl
+// (inv_mass_factor(), inv_momentum_factor()).
 
 struct EarthPressure {
     // pressure gradient weighted with k_x along the fall line, k_y across it
@@ -34,7 +34,7 @@ fn earth_pressure(xy: vec2u, slope: vec2f, q: vec2f, grad_h: vec2f) -> EarthPres
 // z = 1 when the node holds mass, 0 when it holds none (on the integer grid:
 // below the p2g mass quantum, where q is meaningless).
 fn node_velocity(x: u32, y: u32) -> vec3f {
-    let idx = x_y_to_idx(x, y);
+    let idx = node_index_xy(x, y);
     let mass = f32(grid_mass_atomic[idx]) * inv_mass_factor(); // no_atomic_float
     // atomic_float let mass = grid_mass_atomic[idx];
     let node_is_empty = mass < min_node_mass(); // no_atomic_float
